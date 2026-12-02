@@ -43,11 +43,13 @@ import {
     notifyOverLimit as notifyOutOfBandOverLimit,
     removeDcpNotices,
     runOutOfBandAgent,
+    type OutOfBandResult,
     type OutOfBandToolHost,
 } from "../compress/oob"
 import { createOobGate, isCompressionCommand } from "../compress/oob-guard"
 import { rpc } from "./rpc"
 import { getPluginIdentity } from "../plugin-identity"
+import { registerV2CommandHost } from "./command-host"
 
 // Extension point for future model-invisible V2 reports. Never use synthetic()
 // here: its text would enter the model's context, unlike V1 ignored messages.
@@ -399,6 +401,46 @@ export async function setup(ctx: Plugin.Context) {
     }
     const oobToolDefinitions = createOutOfBandTools(oobHost)
 
+    async function executeOutOfBandCommand(input: {
+        sessionID: string
+        instruction: string
+        state: SessionState
+        messages: WithParts[]
+    }): Promise<OutOfBandResult | undefined> {
+        const entry = compressionGate.enterOob(input.sessionID, input.instruction)
+        if (!entry.ok) {
+            const message =
+                entry.reason === "active"
+                    ? `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`
+                    : `${DCP_NOTICE_PREFIX}compression request ignored: an identical out-of-band compression completed recently; retry in ${Math.max(1, Math.ceil(entry.retryAfterMs / 1000))}s.`
+            await ctx.session.synthetic({
+                sessionID: input.sessionID,
+                text: message,
+                description: "DCP command output",
+                resume: false,
+            })
+            return
+        }
+        let completed = false
+        try {
+            const result = await runOutOfBandAgent({
+                session: ctx.session as any,
+                host: oobHost,
+                state: input.state,
+                messages: input.messages,
+                sessionID: input.sessionID,
+                directory: ctx.location.directory,
+                instruction: input.instruction,
+                onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
+                onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
+            })
+            completed = !(result.stopped === "failed" && result.chunks === 0)
+            return result
+        } finally {
+            entry.release(completed)
+        }
+    }
+
     await ctx.tool.transform((editor) => {
         if (config.compress.permission !== "deny") {
             const definition = define(createSessionState("compact"))
@@ -469,6 +511,25 @@ export async function setup(ctx: Plugin.Context) {
                     entry.definition.execute(input as any, context as any) as any,
             })
         }
+    })
+    registerV2CommandHost(ctx.location.directory, {
+        runOutOfBand: async ({ sessionID, instruction }) =>
+            serial(sessionID, async () => {
+                const { state, messages } = await load(sessionID)
+                const params = getCurrentParams(state, messages, logger)
+                if (params.providerId && params.modelId) {
+                    const limit = limits.get(`${params.providerId}/${params.modelId}`)
+                    if (limit) {
+                        state.modelContextLimit = limit
+                    }
+                }
+                return executeOutOfBandCommand({
+                    sessionID,
+                    instruction,
+                    state,
+                    messages,
+                })
+            }),
     })
     if (config.commands.enabled)
         await ctx.command.transform((editor) => {
@@ -541,52 +602,13 @@ export async function setup(ctx: Plugin.Context) {
                                                 resume: false,
                                             })
                                         },
-                                        runOutOfBand: async ({
-                                            sessionID,
-                                            instruction,
-                                            messages,
-                                        }) => {
-                                            const entry = compressionGate.enterOob(
+                                        runOutOfBand: ({ sessionID, instruction, messages }) =>
+                                            executeOutOfBandCommand({
                                                 sessionID,
                                                 instruction,
-                                            )
-                                            if (!entry.ok) {
-                                                const message =
-                                                    entry.reason === "active"
-                                                        ? `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`
-                                                        : `${DCP_NOTICE_PREFIX}compression request ignored: an identical out-of-band compression completed recently; retry in ${Math.max(1, Math.ceil(entry.retryAfterMs / 1000))}s.`
-                                                await ctx.session.synthetic({
-                                                    sessionID,
-                                                    text: message,
-                                                    description: "DCP command output",
-                                                    resume: false,
-                                                })
-                                                return
-                                            }
-                                            let completed = false
-                                            try {
-                                                const result = await runOutOfBandAgent({
-                                                    session: ctx.session as any,
-                                                    host: oobHost,
-                                                    state,
-                                                    messages,
-                                                    sessionID,
-                                                    directory: ctx.location.directory,
-                                                    instruction,
-                                                    onChildSessionCreated: (childSessionID) =>
-                                                        oobSessions.add(childSessionID),
-                                                    onChildSessionRemoved: (childSessionID) =>
-                                                        oobSessions.delete(childSessionID),
-                                                })
-                                                completed = !(
-                                                    result.stopped === "failed" &&
-                                                    result.chunks === 0
-                                                )
-                                                return result
-                                            } finally {
-                                                entry.release(completed)
-                                            }
-                                        },
+                                                state,
+                                                messages,
+                                            }),
                                     },
                                 )(
                                     {
@@ -664,5 +686,6 @@ export async function setup(ctx: Plugin.Context) {
         compressionGate.clear()
         oobRuntime.runs.clear()
         oobSessions.clear()
+        registerV2CommandHost(ctx.location.directory, undefined)
     }
 }

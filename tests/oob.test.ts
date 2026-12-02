@@ -19,6 +19,7 @@ import {
     selectOutOfBandRange,
 } from "../lib/compress/oob"
 import { createCommandExecuteHandler } from "../lib/hooks"
+import { createV1CommandHost, registerV2CommandHost } from "../lib/v2/command-host"
 import { assignMessageRefs } from "../lib/message-ids"
 import { createSessionState } from "../lib/state"
 import { countTokens } from "../lib/token-utils"
@@ -758,4 +759,85 @@ test("OOB projection trusts a stale reported total only as a fresh bound", () =>
     const fresh = build(1)
     const freshProjection = projectContextTokens(fresh.state, fresh.messages, 10_000)
     assert.equal(freshProjection.projectedContextTokens, 407_100 - 10_000)
+})
+
+test("v1 command host routes out-of-band through the registered V2 host", async () => {
+    const directory = "/tmp/dcp-v1-oob-host"
+    const calls = { ran: 0, instruction: "", sessionID: "" }
+    registerV2CommandHost(directory, {
+        runOutOfBand: async ({ sessionID, instruction }) => {
+            calls.ran += 1
+            calls.sessionID = sessionID
+            calls.instruction = instruction
+            return {
+                chunks: 0,
+                rounds: 0,
+                before: 0,
+                after: 0,
+                stopped: "completed",
+                blocks: 0,
+            }
+        },
+    })
+
+    try {
+        const state = createSessionState()
+        const handler = createCommandExecuteHandler(
+            commandClient([
+                message("m1", "user", 1, "first"),
+                message("m2", "assistant", 2, "second"),
+            ]),
+            state,
+            logger(),
+            commandConfig("allow"),
+            directory,
+            { global: undefined, agents: {} },
+            createV1CommandHost(directory),
+        )
+
+        const output = { parts: [] as any[] }
+        await handler(
+            {
+                command: "dcp-compress",
+                sessionID: "session-v1-oob",
+                arguments: "--oob keep auth decisions",
+            },
+            output,
+        )
+
+        assert.equal(calls.ran, 1)
+        assert.equal(calls.sessionID, "session-v1-oob")
+        assert.equal(calls.instruction, "keep auth decisions")
+        assert.equal(output.parts.length, 1)
+        assert.equal(output.parts[0].ignored, true)
+        assert.equal(output.parts[0].synthetic, true)
+        assert.match(output.parts[0].text, /out-of-band compression is running/)
+    } finally {
+        registerV2CommandHost(directory, undefined)
+    }
+})
+
+test("v1 command host reports a clear error when no V2 host is registered", async () => {
+    const directory = "/tmp/dcp-v1-oob-host-missing"
+    const handler = createCommandExecuteHandler(
+        commandClient([message("m1", "user", 1, "first"), message("m2", "assistant", 2, "second")]),
+        createSessionState(),
+        logger(),
+        commandConfig("allow"),
+        directory,
+        { global: undefined, agents: {} },
+        createV1CommandHost(directory),
+    )
+
+    await assert.rejects(
+        handler(
+            {
+                command: "dcp-compress",
+                sessionID: "session-v1-oob-missing",
+                arguments: "--oob",
+            },
+            { parts: [] },
+        ),
+        /OpenCode 2 command host/,
+    )
 })

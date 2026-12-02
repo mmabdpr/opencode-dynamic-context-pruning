@@ -19,6 +19,7 @@ import {
 import { configureClientAuth, isSecureMode } from "./lib/auth"
 import { startAutoUpdate } from "./lib/update"
 import { setup } from "./lib/v2"
+import { createV1CommandHost } from "./lib/v2/command-host"
 
 const server: Plugin = (async (ctx) => {
     const config = getConfig(ctx)
@@ -77,6 +78,7 @@ const server: Plugin = (async (ctx) => {
             config,
             ctx.directory,
             hostPermissions,
+            createV1CommandHost(ctx.directory),
         ),
         event: createEventHandler(state, logger),
         tool: {
