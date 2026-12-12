@@ -1,7 +1,8 @@
+// Must stay first: points persistence at a throwaway XDG data directory.
+import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
 import test, { after } from "node:test"
 import { existsSync, unlinkSync } from "node:fs"
-import { homedir } from "node:os"
 import { join } from "node:path"
 import {
     buildTranscript,
@@ -26,7 +27,10 @@ import { allocateBlockId, wrapCompressedSummary } from "../lib/compress/state"
 import { syncCompressionBlocks } from "../lib/messages"
 
 const sessionsToClean = new Set<string>()
-const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
+const dataHome = process.env.XDG_DATA_HOME ?? ""
+if (!dataHome) {
+    throw new Error("tests must set XDG_DATA_HOME via tests/helpers/isolate-data-home")
+}
 
 after(() => {
     for (const sessionID of sessionsToClean) {

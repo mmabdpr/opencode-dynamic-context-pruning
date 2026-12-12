@@ -1,4 +1,8 @@
+// Must stay first: points persistence at a throwaway XDG data directory.
+import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
 import test from "node:test"
 import { finalizeSession } from "../lib/compress/pipeline"
 import type { PluginConfig } from "../lib/config"
@@ -74,6 +78,16 @@ test("finalizeSession resets compress-pending to auto mode", async () => {
 
     const persisted = await loadManualModeSetting(sessionId, new Logger(false))
     assert.equal(persisted, false)
+})
+
+test("manual mode persistence lands inside the isolated test data directory", async () => {
+    const sessionId = `finalize-isolation-${Date.now()}`
+    await saveManualModeSetting(sessionId, true, new Logger(false))
+
+    const dataHome = process.env.XDG_DATA_HOME ?? ""
+    assert.equal(dataHome.includes("dcp-test-home-"), true)
+    const filePath = join(dataHome, "opencode", "storage", "plugin", "dcp", `${sessionId}.json`)
+    assert.equal(existsSync(filePath), true)
 })
 
 test("finalizeSession restores persisted manual mode after compression", async () => {
