@@ -5376,7 +5376,9 @@ test("a stalled cleanup queue admission is bounded by the operator deadline", as
         async create() {
             return { id: "child-serialize-deadline" }
         },
-        async prompt() {},
+        async prompt() {
+            throw new Error("worker failed")
+        },
         async wait() {},
         async context() {
             return []
@@ -5394,6 +5396,7 @@ test("a stalled cleanup queue admission is bounded by the operator deadline", as
     }
 
     const started = Date.now()
+    const clock = 1_000
     const result = await runOutOfBandAgent({
         session: session as any,
         host,
@@ -5404,6 +5407,10 @@ test("a stalled cleanup queue admission is bounded by the operator deadline", as
         instruction: "compress",
         timeoutMs: 120,
         cleanupTimeoutMs: 20,
+        // Pin the wall clock before the deadline so the only thing that can
+        // stop the queued callback is the admission bound itself, not a later
+        // validation-time expiry check.
+        now: () => clock,
         storage: storage.storage,
         suppressSyntheticNotice: true,
         serialize: async (_sessionID, operation) => {
@@ -5420,7 +5427,7 @@ test("a stalled cleanup queue admission is bounded by the operator deadline", as
     })
     const elapsed = Date.now() - started
 
-    assert.equal(result.stopped, "timeout")
+    assert.equal(result.stopped, "failed")
     assert.ok(elapsed < 1_000, `the deadline must bound queue admission (took ${elapsed}ms)`)
     assert.equal(result.chunks, 0)
     assert.equal(result.after, result.before)
