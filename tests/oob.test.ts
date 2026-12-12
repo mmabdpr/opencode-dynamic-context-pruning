@@ -4,6 +4,7 @@ import {
     applyRecompressedBlock,
     buildOutOfBandAgentPrompt,
     buildTranscript,
+    createOutOfBandRuntime,
     extractAssistantText,
     extractProtectedTail,
     isolateOutOfBandTools,
@@ -15,9 +16,19 @@ import {
     PROTECTED_CONTENT_HEADINGS,
     removeDcpNotices,
     resolveOutOfBandDecision,
+    runOutOfBandAgent,
     selectOutOfBandBlock,
     selectOutOfBandRange,
+    type OutOfBandToolHost,
 } from "../lib/compress/oob"
+import {
+    createOobSessionLock,
+    OOB_ALREADY_RUNNING_NOTICE,
+    OobLockedError,
+    type OobLockFileSystem,
+    type OobSessionLock,
+} from "../lib/compress/oob-lock"
+import { runOobCommandWithLockNotice } from "../lib/v2/index"
 import { createCommandExecuteHandler } from "../lib/hooks"
 import { createV1CommandHost, registerV2CommandHost } from "../lib/v2/command-host"
 import { assignMessageRefs } from "../lib/message-ids"
@@ -817,6 +828,645 @@ test("v1 command host routes out-of-band through the registered V2 host", async 
     }
 })
 
+class MemoryLockFileSystem implements OobLockFileSystem {
+    files = new Map<string, string>()
+
+    async mkdir(): Promise<unknown> {
+        return undefined
+    }
+
+    async readFile(path: string): Promise<string> {
+        const value = this.files.get(path)
+        if (value === undefined) {
+            const error = new Error("ENOENT") as NodeJS.ErrnoException
+            error.code = "ENOENT"
+            throw error
+        }
+        return value
+    }
+
+    async writeFile(path: string, data: string, options?: { flag?: string }): Promise<unknown> {
+        if (options?.flag === "wx" && this.files.has(path)) {
+            const error = new Error("EEXIST") as NodeJS.ErrnoException
+            error.code = "EEXIST"
+            throw error
+        }
+        this.files.set(path, data)
+        return undefined
+    }
+
+    async unlink(path: string): Promise<void> {
+        if (!this.files.delete(path)) {
+            const error = new Error("ENOENT") as NodeJS.ErrnoException
+            error.code = "ENOENT"
+            throw error
+        }
+    }
+
+    async rename(from: string, to: string): Promise<void> {
+        const value = this.files.get(from)
+        if (value === undefined) {
+            const error = new Error("ENOENT") as NodeJS.ErrnoException
+            error.code = "ENOENT"
+            throw error
+        }
+        this.files.delete(from)
+        this.files.set(to, value)
+    }
+
+    async stat(path: string): Promise<{ mtimeMs: number }> {
+        if (!this.files.has(path)) {
+            const error = new Error("ENOENT") as NodeJS.ErrnoException
+            error.code = "ENOENT"
+            throw error
+        }
+        return { mtimeMs: Date.now() }
+    }
+}
+
+let agentLockCounter = 0
+
+function agentLockTarget(options: { permission?: string } = {}) {
+    const sessionID = `ses_oob_lock_${Date.now()}_${agentLockCounter++}`
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = options.permission ?? "allow"
+    state.modelContextLimit = 100_000
+    const messages = [message("m1", "user", 1, "hello"), message("m2", "assistant", 2, "done")]
+    assignMessageRefs(state, messages)
+
+    let prompted = 0
+    let created = 0
+    let notifyPrompt: () => void = () => {}
+    const firstPrompt = new Promise<void>((resolve) => {
+        notifyPrompt = resolve
+    })
+    let releaseWait: () => void = () => {}
+    const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve
+    })
+
+    const session = {
+        async create() {
+            created++
+            return { id: `child-lock-${created}` }
+        },
+        async prompt() {
+            prompted++
+            notifyPrompt()
+        },
+        async wait() {
+            await waitGate
+        },
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-lock-1",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+        async remove() {},
+    }
+
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async (id) => {
+            if (id !== sessionID) {
+                throw new Error("unexpected target")
+            }
+            assignMessageRefs(state, messages)
+            return { state, messages }
+        },
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+
+    return {
+        sessionID,
+        state,
+        messages,
+        host,
+        session,
+        firstPrompt,
+        resolveWait: () => releaseWait(),
+        counts: () => ({ prompted, created }),
+    }
+}
+
+function scriptedLock(
+    heartbeat: () => Promise<boolean>,
+    onRelease: () => void = () => {},
+): OobSessionLock {
+    return {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-scripted",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                heartbeat,
+                async release() {
+                    onRelease()
+                },
+            }
+        },
+    }
+}
+
+test("two concurrent out-of-band runs for one session yield exactly one active run", async () => {
+    const fileSystem = new MemoryLockFileSystem()
+    const lock = createOobSessionLock({
+        directory: "/locks",
+        fileSystem,
+        pid: () => 1,
+        hostname: () => "host",
+        isProcessAlive: () => true,
+    })
+    const harness = agentLockTarget()
+    const input = {
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+    }
+
+    const first = runOutOfBandAgent(input)
+    await harness.firstPrompt
+
+    await assert.rejects(
+        runOutOfBandAgent({ ...input }),
+        (error: unknown) => error instanceof OobLockedError,
+    )
+    assert.equal(harness.counts().created, 1)
+
+    harness.resolveWait()
+    const result = await first
+    assert.equal(result.stopped, "completed")
+    assert.equal(fileSystem.files.size, 0)
+})
+
+test("a failed target still releases a host-provided lock", async () => {
+    const fileSystem = new MemoryLockFileSystem()
+    const lock = createOobSessionLock({
+        directory: "/locks",
+        fileSystem,
+        pid: () => 1,
+        hostname: () => "host",
+        isProcessAlive: () => true,
+    })
+    const harness = agentLockTarget({ permission: "deny" })
+    harness.host.lock = lock
+
+    const result = await runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(harness.counts().created, 0)
+    assert.equal(fileSystem.files.size, 0)
+})
+
+test("runOutOfBandAgent creates its default lock from injected options", async () => {
+    const fileSystem = new MemoryLockFileSystem()
+    const harness = agentLockTarget()
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lockOptions: {
+            directory: "/locks",
+            fileSystem,
+            pid: () => 1,
+            hostname: () => "host",
+            isProcessAlive: () => true,
+        },
+    })
+
+    await harness.firstPrompt
+    assert.equal(fileSystem.files.size, 1)
+    harness.resolveWait()
+    const result = await run
+    assert.equal(result.stopped, "completed")
+    assert.equal(fileSystem.files.size, 0)
+})
+
+test("runOutOfBandAgent refreshes the lock while a run is live", async () => {
+    const harness = agentLockTarget()
+    let beats = 0
+    let releases = 0
+    let resolveBeat: () => void = () => {}
+    const firstBeat = new Promise<void>((resolve) => {
+        resolveBeat = resolve
+    })
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-heartbeat",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                async heartbeat() {
+                    beats++
+                    resolveBeat()
+                    throw new Error("heartbeat failed")
+                },
+                async release() {
+                    releases++
+                },
+            }
+        },
+    }
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    await harness.firstPrompt
+    await firstBeat
+    harness.resolveWait()
+    const result = await run
+
+    assert.equal(result.stopped, "completed")
+    assert.ok(beats >= 1)
+    assert.equal(releases, 1)
+})
+
+test("runOutOfBandAgent stops exactly once when the lock heartbeat reports takeover", async () => {
+    const harness = agentLockTarget()
+    let interrupts = 0
+    let releases = 0
+    harness.session.interrupt = async () => {
+        interrupts++
+    }
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-lost",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                async heartbeat() {
+                    return false
+                },
+                async release() {
+                    releases++
+                },
+            }
+        },
+    }
+
+    const result = await runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(result.rounds, 1)
+    assert.equal(harness.counts().created, 1)
+    assert.equal(harness.counts().prompted, 1)
+    assert.equal(interrupts, 1)
+    assert.equal(releases, 1)
+})
+
+test("keeps the run alive while the lock heartbeat stays held", async () => {
+    const harness = agentLockTarget()
+    let beats = 0
+    let resolveBeat: () => void = () => {}
+    const firstBeat = new Promise<void>((resolve) => {
+        resolveBeat = resolve
+    })
+    const lock = scriptedLock(async () => {
+        beats++
+        resolveBeat()
+        return true
+    })
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    await harness.firstPrompt
+    await firstBeat
+    harness.resolveWait()
+    const result = await run
+    assert.equal(result.stopped, "completed")
+    assert.ok(beats >= 1)
+})
+
+test("stops the run when the lock is lost even if interrupting the child fails", async () => {
+    const harness = agentLockTarget()
+    let interrupts = 0
+    harness.session.interrupt = async () => {
+        interrupts++
+        throw new Error("interrupt failed")
+    }
+    const lock = scriptedLock(async () => false)
+
+    const result = await runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(interrupts, 1)
+})
+
+test("a second lost-lock signal does not stop the run twice", async () => {
+    const harness = agentLockTarget()
+    let interrupts = 0
+    harness.session.interrupt = async () => {
+        interrupts++
+    }
+    let beats = 0
+    let resolveSlowBeat: (value: boolean) => void = () => {}
+    const lock = scriptedLock(async () => {
+        beats++
+        if (beats === 1) {
+            return new Promise<boolean>((resolve) => {
+                resolveSlowBeat = resolve
+            })
+        }
+        return false
+    })
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    await harness.firstPrompt
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    resolveSlowBeat(false)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const result = await run
+    assert.equal(result.stopped, "failed")
+    assert.equal(interrupts, 1)
+})
+
+test("stops before the first round when the lock is lost during the initial load", async () => {
+    const harness = agentLockTarget()
+    const originalLoadTarget = harness.host.loadTarget
+    let releaseLoad: () => void = () => {}
+    const loadGate = new Promise<void>((resolve) => {
+        releaseLoad = resolve
+    })
+    harness.host.loadTarget = async (id) => {
+        await loadGate
+        return originalLoadTarget(id)
+    }
+    let resolveBeat: () => void = () => {}
+    const firstBeat = new Promise<void>((resolve) => {
+        resolveBeat = resolve
+    })
+    const lock = scriptedLock(async () => {
+        resolveBeat()
+        return false
+    })
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    // The production heartbeat timer is unref'd; keep the loop alive like a real run does.
+    const keepAlive = setInterval(() => {}, 5)
+    try {
+        await firstBeat
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        releaseLoad()
+        const result = await run
+        assert.equal(result.stopped, "failed")
+        assert.equal(harness.counts().created, 0)
+    } finally {
+        clearInterval(keepAlive)
+    }
+})
+
+test("stops before starting a round when the lock is lost during the target load", async () => {
+    const harness = agentLockTarget()
+    const originalLoadTarget = harness.host.loadTarget
+    let loadCalls = 0
+    let roundReached = false
+    let releaseRound: () => void = () => {}
+    const roundGate = new Promise<void>((resolve) => {
+        releaseRound = resolve
+    })
+    let resolveRound: () => void = () => {}
+    const roundStarted = new Promise<void>((resolve) => {
+        resolveRound = resolve
+    })
+    harness.host.loadTarget = async (id) => {
+        loadCalls++
+        if (loadCalls === 2) {
+            roundReached = true
+            resolveRound()
+            await roundGate
+        }
+        return originalLoadTarget(id)
+    }
+    const lock = scriptedLock(async () => (roundReached ? false : true))
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    const keepAlive = setInterval(() => {}, 5)
+    try {
+        await roundStarted
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        releaseRound()
+        const result = await run
+        assert.equal(result.stopped, "failed")
+        assert.equal(harness.counts().created, 0)
+    } finally {
+        clearInterval(keepAlive)
+    }
+})
+
+test("does not register or prompt a child created after the lock heartbeat reports takeover", async () => {
+    const harness = agentLockTarget()
+    let creationGated = false
+    let releaseCreate: () => void = () => {}
+    const createGate = new Promise<void>((resolve) => {
+        releaseCreate = resolve
+    })
+    let resolveCreateStarted: () => void = () => {}
+    const createStarted = new Promise<void>((resolve) => {
+        resolveCreateStarted = resolve
+    })
+    const originalCreate = harness.session.create
+    harness.session.create = async () => {
+        creationGated = true
+        resolveCreateStarted()
+        await createGate
+        return originalCreate()
+    }
+
+    let resolveLostBeat: () => void = () => {}
+    const lostBeat = new Promise<void>((resolve) => {
+        resolveLostBeat = resolve
+    })
+    let beats = 0
+    const lock = scriptedLock(async () => {
+        beats++
+        if (!creationGated) {
+            return true
+        }
+        resolveLostBeat()
+        return false
+    })
+
+    let registered = 0
+    const originalRegister = harness.host.runtime.register
+    harness.host.runtime.register = (run) => {
+        registered++
+        originalRegister(run)
+    }
+    let revokes = 0
+    const originalRevoke = harness.host.runtime.revoke
+    harness.host.runtime.revoke = (childSessionID, status) => {
+        revokes++
+        originalRevoke(childSessionID, status)
+    }
+    let removes = 0
+    const originalRemove = harness.session.remove
+    harness.session.remove = async () => {
+        removes++
+        await originalRemove()
+    }
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    // The production heartbeat timer is unref'd; keep the loop alive like a real run does.
+    const keepAlive = setInterval(() => {}, 5)
+    try {
+        await createStarted
+        await lostBeat
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        releaseCreate()
+        const result = await run
+
+        assert.equal(result.stopped, "failed")
+        assert.equal(result.rounds, 0)
+        assert.equal(result.runId, undefined)
+        assert.equal(harness.counts().created, 1)
+        assert.equal(harness.counts().prompted, 0)
+        assert.equal(registered, 0)
+        assert.equal(revokes, 1)
+        assert.equal(removes, 1)
+        assert.equal(harness.host.runtime.findActiveForTarget(harness.sessionID), undefined)
+        assert.ok(beats >= 1)
+    } finally {
+        clearInterval(keepAlive)
+    }
+})
+
 test("v1 command host reports a clear error when no V2 host is registered", async () => {
     const directory = "/tmp/dcp-v1-oob-host-missing"
     const handler = createCommandExecuteHandler(
@@ -840,4 +1490,65 @@ test("v1 command host reports a clear error when no V2 host is registered", asyn
         ),
         /OpenCode 2 command host/,
     )
+})
+
+test("v2 command path turns a lost OOB lock race into the already-running notice", async () => {
+    const calls: any[] = []
+    const settled: boolean[] = []
+    const result = await runOobCommandWithLockNotice({
+        run: async () => {
+            throw new OobLockedError("busy", "ses_lock_notice", "/locks/ses_lock_notice.lock")
+        },
+        session: {
+            async synthetic(input) {
+                calls.push(input)
+                return undefined
+            },
+        },
+        sessionID: "ses_lock_notice",
+        onSettled: (completed) => settled.push(completed),
+    })
+
+    assert.equal(result, undefined)
+    assert.deepEqual(settled, [false])
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].sessionID, "ses_lock_notice")
+    assert.equal(calls[0].text, `DCP internal notice: ${OOB_ALREADY_RUNNING_NOTICE}`)
+    assert.equal(calls[0].description, "DCP command output")
+    assert.equal(calls[0].resume, false)
+})
+
+test("v2 command seam reports completion and rethrows non-lock failures", async () => {
+    const settled: boolean[] = []
+    const result = await runOobCommandWithLockNotice({
+        run: async () => ({ stopped: "completed", chunks: 2 }) as any,
+        session: { async synthetic() {} },
+        sessionID: "ses_lock_notice",
+        onSettled: (completed) => settled.push(completed),
+    })
+    assert.equal((result as any).stopped, "completed")
+    assert.deepEqual(settled, [true])
+
+    const emptyFailure: boolean[] = []
+    await runOobCommandWithLockNotice({
+        run: async () => ({ stopped: "failed", chunks: 0 }) as any,
+        session: { async synthetic() {} },
+        sessionID: "ses_lock_notice",
+        onSettled: (completed) => emptyFailure.push(completed),
+    })
+    assert.deepEqual(emptyFailure, [false])
+
+    await assert.rejects(
+        () =>
+            runOobCommandWithLockNotice({
+                run: async () => {
+                    throw new Error("not a lock race")
+                },
+                session: { async synthetic() {} },
+                sessionID: "ses_lock_notice",
+                onSettled: (completed) => settled.push(completed),
+            }),
+        /not a lock race/,
+    )
+    assert.deepEqual(settled, [true, false])
 })
