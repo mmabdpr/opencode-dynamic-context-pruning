@@ -61,6 +61,7 @@ import {
     type OobSessionLock,
 } from "../compress/oob-lock"
 import { rpc, type CompressInput } from "./rpc"
+import { assertTargetLocation as assertTargetLocationIn } from "./location"
 import {
     createCompressRpcHandler,
     createOutOfBandRunAdapter,
@@ -337,8 +338,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     ) {
         const session = await ctx.session.get({ sessionID })
         // A record for another id must never be initialized or saved while
-        // this request holds the requested session's lock (R-0003). Reject it
-        // before any context lookup, agent lookup, or state initialization.
+        // this request holds the requested session's lock. Reject it before
+        // any context lookup, agent lookup, or state initialization.
         if (session.id !== sessionID) {
             throw new OobTargetLocationError(
                 "The target session record does not match the requested session.",
@@ -376,32 +377,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 : "allow"
     }
 
-    /**
-     * Reject a target that belongs to another directory/workspace before any
-     * permission lookup, lock, or worker launch can use this plugin's rules.
-     * Workspace IDs are required on both sides and must match exactly: an
-     * absent or unknown workspace is not evidence that the target is local,
-     * so the check fails closed.
-     */
     function assertTargetLocation(session: {
         location?: { directory?: string; workspaceID?: string }
     }): void {
-        const target = session.location
-        if (!target || target.directory !== ctx.location.directory) {
-            throw new OobTargetLocationError(
-                "The target session is outside this plugin's workspace directory.",
-            )
-        }
-        const targetWorkspace = target.workspaceID
-        const pluginWorkspace = ctx.location.workspaceID
-        if (!targetWorkspace || !pluginWorkspace) {
-            throw new OobTargetLocationError(
-                "The target session workspace is unknown; refusing to compress it.",
-            )
-        }
-        if (targetWorkspace !== pluginWorkspace) {
-            throw new OobTargetLocationError("The target session belongs to a different workspace.")
-        }
+        assertTargetLocationIn(session.location, ctx.location)
     }
 
     async function verifyCompressTarget(sessionID: string): Promise<SessionRecord> {

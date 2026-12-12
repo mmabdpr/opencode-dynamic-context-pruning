@@ -155,7 +155,7 @@ export const compressResult = object(
 
 const phase = {
     type: "string",
-    enum: ["preparing", "locked", "persisting"],
+    enum: ["preparing", "locked"],
 } as const satisfies Rpc.PortableValueSchema
 
 export const compressProgressEvent = object(
@@ -226,7 +226,7 @@ export interface CompressResult {
 
 export interface CompressProgressEvent {
     sessionID: string
-    phase: "preparing" | "locked" | "persisting"
+    phase: "preparing" | "locked"
     message: string
 }
 

@@ -44,6 +44,7 @@ import {
     type CompressRunInput,
 } from "../lib/v2/compress-rpc"
 import { rpc, type CompressInput, type CompressResult } from "../lib/v2/rpc"
+import { getV2CommandHost } from "../lib/v2/command-host"
 import { setup } from "../lib/v2/index"
 
 const SESSION_ID = "ses_rpc_compress"
@@ -232,6 +233,14 @@ test("the RPC definition keeps existing methods and adds compress streaming", ()
         "permissionDenied",
         "runFailed",
     ])
+})
+
+test("the progress event advertises only phases the handler emits", () => {
+    // A caller must not be able to wait for a state the handler never sends.
+    const schema = rpc.events.compressProgress.schema as {
+        properties?: { phase?: { enum?: string[] } }
+    }
+    assert.deepEqual(schema.properties?.phase?.enum, ["preparing", "locked"])
 })
 
 test("RPC request schemas tolerate unknown keys like the legacy Zod inputs", () => {
@@ -1739,12 +1748,14 @@ test("the registered compress handler runs end to end and keeps raw text off the
         assert.equal(h.created.length, createdBefore)
         assert.equal(h.events.at(-1)?.data.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
 
-        // The plugin knows its workspace, but the target does not: fail closed.
+        // The installed host omits the workspace ID for local sessions. A
+        // same-directory target with no workspace ID must still be accepted.
         const missingWorkspace = await h.handlers.compress!(
-            { sessionID: "ses_rpc_ws_missing" },
+            { sessionID: "ses_rpc_ws_missing", dryRun: true },
             rpcCallContext(),
         )
-        assert.equal(missingWorkspace.type, "runFailed")
+        assert.equal(missingWorkspace.dryRun, true)
+        assert.equal(missingWorkspace.plan.sessionID, "ses_rpc_ws_missing")
         assert.equal(h.created.length, createdBefore)
 
         // A target that moves after the preflight verify must be rejected by
@@ -2688,7 +2699,7 @@ test("a real run falls back to the assistant agent when the session has none", a
     }
 })
 
-test("a target with a workspace ID is rejected when the plugin has none", async () => {
+test("a target workspace ID is accepted when the plugin has none", async () => {
     process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
     const sessionID = "ses_rpc_ctx_ws_missing"
@@ -2709,16 +2720,17 @@ test("a target with a workspace ID is rejected when the plugin has none", async 
     })
     const cleanup = await setup(h.ctx as any, { storage: h.storage, config: h.config.options })
     try {
-        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
-        assert.equal(output.type, "runFailed")
-        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
+        assert.equal(output.dryRun, true)
+        assert.equal(output.plan.sessionID, sessionID)
         assert.equal(h.created.length, 0)
+        assert.deepEqual(h.memory.writes, [])
     } finally {
         await cleanup?.()
     }
 })
 
-test("both missing workspace IDs are rejected before planning", async () => {
+test("both missing workspace IDs are accepted for a local dry run", async () => {
     process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
     const sessionID = "ses_rpc_no_workspace_pair"
@@ -2740,13 +2752,175 @@ test("both missing workspace IDs are rejected before planning", async () => {
     const cleanup = await setup(h.ctx as any, { storage: h.storage, config: h.config.options })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
+        assert.equal(output.dryRun, true)
+        assert.equal(output.plan.sessionID, sessionID)
+        assert.deepEqual(
+            h.events.map((event) => event.name),
+            ["compressProgress", "compressResult"],
+        )
+        assert.deepEqual(h.memory.writes, [])
+        assert.equal(h.lockCalls.acquire, 0)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a local live run succeeds when no workspace ID is present", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_local_live_no_workspace"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.equal(output.dryRun, false)
+        assert.equal(output.stopped, "completed")
+        assert.equal(h.created.length, 1)
+        assert.deepEqual(h.removed, h.created)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a genuine workspace mismatch is rejected before planning with zero writes", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_workspace_mismatch"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    location: { directory, workspaceID: "ws-2" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+    })
+    const cleanup = await setup(h.ctx as any, { storage: h.storage, config: h.config.options })
+    try {
+        const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
         assert.equal(output.type, "runFailed")
         assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.deepEqual(h.memory.writes, [])
+        assert.equal(h.agentGets(), 0)
+        assert.equal(h.lockCalls.acquire, 0)
         assert.equal(h.created.length, 0)
         assert.deepEqual(
             h.events.map((event) => event.name),
             ["compressError"],
         )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a directory mismatch is rejected before planning with zero writes", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    for (const [sessionID, workspaceID] of [
+        ["ses_rpc_dir_mismatch_absent", undefined],
+        ["ses_rpc_dir_mismatch_present", "ws-1"],
+    ] as const) {
+        const h = pluginHarness({
+            directory,
+            workspaceID,
+            sessions: new Map([
+                [
+                    sessionID,
+                    {
+                        id: sessionID,
+                        agent: "build",
+                        location: { directory: join(directory, "other"), workspaceID },
+                        permissions: [],
+                    },
+                ],
+            ]),
+            entries: () => [],
+        })
+        const cleanup = await setup(h.ctx as any, {
+            storage: h.storage,
+            config: h.config.options,
+        })
+        try {
+            const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
+            assert.equal(output.type, "runFailed")
+            assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+            assert.deepEqual(h.memory.writes, [])
+            assert.equal(h.agentGets(), 0)
+            assert.equal(h.lockCalls.acquire, 0)
+            assert.equal(h.created.length, 0)
+        } finally {
+            await cleanup?.()
+        }
+    }
+})
+
+test("the /dcp-compress out-of-band path runs for a local session without workspace IDs", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_oob_no_workspace"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
+
+        const output = await host.runOutOfBand!({ sessionID, instruction: "focus on logs" })
+
+        assert.equal(output?.stopped, "completed")
+        assert.equal(h.created.length, 1)
+        assert.deepEqual(h.removed, h.created)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
     } finally {
         await cleanup?.()
     }
