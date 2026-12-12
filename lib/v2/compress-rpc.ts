@@ -1,6 +1,7 @@
 import type { PluginConfig } from "../config"
 import { compressPermission } from "../compress-permission"
 import {
+    OOB_CLEANUP_TIMEOUT_MS,
     OOB_DEFAULT_INSTRUCTION,
     OOB_WALL_CLOCK_MS,
     OobPermissionDeniedError,
@@ -224,6 +225,8 @@ export interface CompressRpcDeps {
     emit: CompressEmit
     /** Monotonic clock for the single request deadline (injected in tests). */
     now?: () => number
+    /** Bound for awaiting the real lock release in the finally (tests). */
+    releaseTimeoutMs?: number
     onChildSessionCreated: (childSessionID: string) => void
     onChildSessionRemoved: (childSessionID: string) => void
 }
@@ -539,6 +542,11 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 deps.loadPlan(sessionID),
                 remainingMs(deadline, now),
             )
+            if (lockedPlan.kind === "timeout") {
+                // The post-lock plan ran out of the absolute deadline. Return
+                // the caller's verified partial and start no further stage.
+                return timeoutPartial()
+            }
             if (lockedPlan.kind !== "value") {
                 return reportFailure(
                     deps.emit,
@@ -585,6 +593,13 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             ) {
                 // The storage fence stopped the load's write after the
                 // deadline. Return the verified partial without another load.
+                return timeoutPartial()
+            }
+            if (loadOutcome.kind === "timeout") {
+                // The write-capable load did not settle inside the deadline.
+                // Cancel it so it cannot persist later, and report the
+                // caller's verified baseline without starting the runner.
+                loadAbort.abort()
                 return timeoutPartial()
             }
             if (
@@ -754,7 +769,13 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             emitBestEffort(deps.emit, "compressResult", output)
             return output
         } finally {
-            await held.release()
+            // Release exactly once, under a bounded cleanup wait. A stalled
+            // adapter must not strand the caller, and a rejecting release must
+            // never replace the outcome already mapped above.
+            await withinDeadline(
+                Promise.resolve().then(() => held.release()),
+                Math.max(1, deps.releaseTimeoutMs ?? OOB_CLEANUP_TIMEOUT_MS),
+            )
         }
     }
 }

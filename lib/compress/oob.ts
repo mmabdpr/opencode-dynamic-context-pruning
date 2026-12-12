@@ -1522,6 +1522,37 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
             let reclaimedTokens: number
             let afterLoad = loaded
 
+            /**
+             * Record the committed write's metrics before any post-commit
+             * await. The write has already mutated `loaded.state` in place, so
+             * the timeout fallback can read one coherent {tokens, blocks,
+             * chunks} snapshot even when the immediate reload that follows
+             * stalls or fails. Without this, a persistence success followed by
+             * a stalled reload reports the previous projection and omits the
+             * committed chunk.
+             */
+            const recordCommit = (reclaimed: number): void => {
+                run.writes += 1
+                run.reclaimedTokens += reclaimed
+                const projection = projectContextTokens(
+                    loaded.state,
+                    loaded.messages,
+                    run.reclaimedTokens,
+                )
+                run.lastProjectedTokens = projection.projectedContextTokens
+                run.committed = {
+                    tokens: projection.projectedContextTokens,
+                    blocks: loaded.state.prune.messages.activeBlockIds.size,
+                    chunks: run.writes,
+                }
+                run.revision = targetRevision(loaded.state, loaded.messages)
+                if (reclaimed <= 0) {
+                    run.consecutiveNoProgress++
+                } else {
+                    run.consecutiveNoProgress = 0
+                }
+            }
+
             if (start.kind === "compressed-block" || end.kind === "compressed-block") {
                 if (
                     start.kind !== "compressed-block" ||
@@ -1574,6 +1605,7 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 blockRef = formatBlockRef(replaced.blockId, loaded.state.idFormat)
                 summaryTokens = replaced.summaryTokens
                 reclaimedTokens = replaced.reclaimedTokens
+                recordCommit(reclaimedTokens)
                 afterLoad = await loadRunTarget(host, run, true)
             } else {
                 const startMessageId = loaded.state.messageIds.byRef.get(start.ref)
@@ -1665,53 +1697,38 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                         },
                     )
 
-                afterLoad = await loadRunTarget(host, run, true)
                 const created =
-                    [...afterLoad.state.prune.messages.blocksById.values()].find(
+                    [...loaded.state.prune.messages.blocksById.values()].find(
                         (block) => block.compressCallId === callId,
                     ) ??
-                    [...afterLoad.state.prune.messages.blocksById.values()]
+                    [...loaded.state.prune.messages.blocksById.values()]
                         .filter((block) => !beforeBlockIds.has(block.blockId))
                         .sort((left, right) => right.blockId - left.blockId)[0]
                 if (!created) {
                     throw new Error("The range compressor did not create a compression block.")
                 }
-                blockRef = activeBlockRef(created, afterLoad.state)
+                blockRef = activeBlockRef(created, loaded.state)
                 summaryTokens = created.summaryTokens
                 const consumedSummaryTokens = created.consumedBlockIds.reduce(
                     (sum, blockId) =>
                         sum +
-                        (afterLoad.state.prune.messages.blocksById.get(blockId)?.summaryTokens ??
-                            0),
+                        (loaded.state.prune.messages.blocksById.get(blockId)?.summaryTokens ?? 0),
                     0,
                 )
                 reclaimedTokens =
                     created.compressedTokens + consumedSummaryTokens - created.summaryTokens
+                recordCommit(reclaimedTokens)
+                afterLoad = await loadRunTarget(host, run, true)
             }
 
-            run.writes++
-            run.reclaimedTokens += reclaimedTokens
+            // The commit snapshot was recorded before the reload. Recompute a
+            // read-only projection only for the tool response; never let it
+            // replace the committed metrics the timeout fallback reads.
             const projection = projectContextTokens(
                 afterLoad.state,
                 afterLoad.messages,
                 run.reclaimedTokens,
             )
-            run.lastProjectedTokens = projection.projectedContextTokens
-            // Publish one coherent commit snapshot. A later read-only
-            // projection (for example the overview tool) may refresh
-            // `lastProjectedTokens`, but it must never be paired with this
-            // commit's block count in a timeout partial.
-            run.committed = {
-                tokens: projection.projectedContextTokens,
-                blocks: afterLoad.state.prune.messages.activeBlockIds.size,
-                chunks: run.writes,
-            }
-            run.revision = targetRevision(afterLoad.state, afterLoad.messages)
-            if (reclaimedTokens <= 0) {
-                run.consecutiveNoProgress++
-            } else {
-                run.consecutiveNoProgress = 0
-            }
 
             let budgetLine = `writesRemaining: ${Math.max(0, run.maxWrites - run.writes)}`
             if (run.consecutiveNoProgress >= OOB_CONSECUTIVE_NO_PROGRESS_LIMIT) {
@@ -2454,20 +2471,39 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     }
                 }
             } catch (roundError: any) {
-                roundFailed = true
-                errorText = roundError?.message ?? String(roundError)
-                if (run.status === "running") {
-                    run.status = "failed"
+                // A worker write fence that expired sets the run status to
+                // `timeout` before rejecting. A prompt or wait rejection that
+                // carries the typed deadline error must be routed through the
+                // timeout path; the generic failure path would turn the fence
+                // into a failed round and drop the timeout partial.
+                if (roundError instanceof OobDeadlineExceededError || run.status === "timeout") {
+                    roundTimedOut = true
+                    run.status = "timeout"
+                    run.ownership.active = false
+                    run.ownership.controller.abort()
+                    host.runtime.revoke(childSessionID, "timeout")
+                    stopped = "timeout"
+                    stopDetail = "wall-clock limit reached during a worker write"
+                    errorText = stopDetail
+                } else {
+                    roundFailed = true
+                    errorText = roundError?.message ?? String(roundError)
+                    if (run.status === "running") {
+                        run.status = "failed"
+                    }
+                    logger.warn("Out-of-band worker round failed", {
+                        sessionID,
+                        round: roundNumber,
+                        error: errorText,
+                    })
+                    stopped = "failed"
+                    stopDetail = "a worker round failed"
                 }
-                logger.warn("Out-of-band worker round failed", {
-                    sessionID,
-                    round: roundNumber,
-                    error: errorText,
-                })
-                stopped = "failed"
-                stopDetail = "a worker round failed"
             } finally {
-                totalWrites += run.writes
+                // Count committed chunk writes from the same snapshot the
+                // fallback reads. A write whose reload stalls after the commit
+                // must not disappear from the partial result.
+                totalWrites += run.committed?.chunks ?? run.writes
                 totalReadTokens += run.readTokens
                 totalToolCalls += run.toolCalls
                 totalReclaimed = run.reclaimedTokens
@@ -2476,10 +2512,10 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 }
                 if (run.committed) {
                     // A successful write recorded its verified projection,
-                    // block count, and chunk count together. Report that one
-                    // snapshot if the post-round projection later times out or
-                    // fails, so a newer read-only projection can never be
-                    // paired with an older commit's blocks.
+                    // block count, and chunk count together before the reload.
+                    // Report that one snapshot if the post-round projection
+                    // later times out or fails, so a newer read-only projection
+                    // can never be paired with an older commit's blocks.
                     after = run.committed.tokens
                     blocks = run.committed.blocks
                 }

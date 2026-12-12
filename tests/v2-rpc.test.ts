@@ -112,6 +112,7 @@ interface HarnessOptions {
     run?: (input: CompressRunInput) => Promise<OutOfBandResult>
     emit?: CompressEmit
     now?: () => number
+    releaseTimeoutMs?: number
 }
 
 function failWith(
@@ -190,6 +191,7 @@ function harness(options: HarnessOptions = {}) {
             return result()
         },
         now: options.now,
+        releaseTimeoutMs: options.releaseTimeoutMs,
         emit,
         onChildSessionCreated: (childSessionID) => calls.created.push(childSessionID),
         onChildSessionRemoved: (childSessionID) => calls.removed.push(childSessionID),
@@ -584,7 +586,7 @@ test("a load failure under the acquired lock releases it and starts no run", asy
     )
 })
 
-test("a load that stalls under the lock is bounded, cancelled, and releases the lock", async () => {
+test("a load that stalls under the lock is bounded, cancelled, and returns the timeout partial", async () => {
     let loadSignal: AbortSignal | undefined
     const h = harness({
         load: (_sessionID, options) => {
@@ -592,19 +594,46 @@ test("a load that stalls under the lock is bounded, cancelled, and releases the 
             return new Promise(() => {})
         },
     })
-    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
+    const output = (await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)) as CompressResult
 
-    assert.equal(failureType(output), "runFailed")
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.dryRun, false)
+    assert.equal(output.chunks, 0)
+    assert.equal(output.rounds, 0)
+    assert.equal(output.before, output.after, "the caller's verified baseline is reported")
+    assert.equal(output.blocks, output.blocksBefore)
     assert.equal(h.calls.load, 1)
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.calls.run, 0)
     assert.equal(loadSignal?.aborted, true, "the stalled load must be cancelled")
-    assert.equal((h.events.at(-1)?.data as { code: string }).code, "run-failed")
-    assert.equal(
-        (h.events.at(-1)?.data as { message: string }).message,
-        COMPRESS_PUBLIC_ERRORS.loadFailed,
-    )
+    assert.equal(h.events.at(-1)?.name, "compressResult")
+    assert.equal((h.events.at(-1)?.data as CompressResult).stopped, "timeout")
+})
+
+test("a post-lock plan that stalls is bounded and returns the verified timeout partial", async () => {
+    let plans = 0
+    const h = harness({
+        loadPlan: async () => {
+            plans += 1
+            if (plans === 2) return new Promise(() => {})
+            return { state: h.state, messages: [] }
+        },
+    })
+    const output = (await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.chunks, 0)
+    assert.equal(output.rounds, 0)
+    assert.equal(output.before, output.after)
+    assert.equal(output.blocks, output.blocksBefore)
+    assert.equal(h.calls.loadPlan, 2)
+    assert.equal(h.calls.load, 0, "no write-capable load may start after the plan stalls")
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal(h.events.at(-1)?.name, "compressResult")
+    assert.equal((h.events.at(-1)?.data as CompressResult).stopped, "timeout")
 })
 
 test("a permission revoked between planning and the lock is denied before any write-capable load", async () => {
@@ -885,6 +914,47 @@ test("a late lock acquisition failure after the deadline is ignored", async () =
     await new Promise((resolve) => setImmediate(resolve))
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(h.lockCalls.release, 0)
+})
+
+test("a release that never settles is bounded and cannot replace the mapped outcome", async () => {
+    const h = harness({
+        tryAcquire: async () => ({
+            ...lockHandle({ acquire: 1, release: 0, heartbeat: 0, held: true }),
+            release: () => new Promise<never>(() => {}),
+        }),
+        releaseTimeoutMs: 20,
+    })
+    const started = Date.now()
+    const output = (await h.handler(input(), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "completed")
+    assert.ok(Date.now() - started < 1_000, "the bounded release must settle the RPC")
+    assert.equal(h.calls.run, 1)
+})
+
+test("a rejecting release leaves the mapped failure intact and runs exactly once", async () => {
+    let releases = 0
+    const h = harness({
+        tryAcquire: async () => ({
+            ...lockHandle({ acquire: 1, release: 0, heartbeat: 0, held: true }),
+            release: async () => {
+                releases += 1
+                throw new Error("release adapter exploded")
+            },
+        }),
+        run: async () => {
+            throw new Error("worker exploded")
+        },
+    })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal(
+        (output as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.runFailed,
+        "the release failure must not replace the mapped response",
+    )
+    assert.equal(releases, 1, "release runs exactly once")
 })
 
 test("an unexpected lock acquisition error fails the request", async () => {

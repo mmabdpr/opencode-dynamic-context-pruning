@@ -3315,6 +3315,287 @@ test("a successful write followed by a stalled projection reports committed metr
     )
 })
 
+test("a worker persistence fence that expires reports a timeout with zero writes", async () => {
+    const sessionID = "ses_oob_worker_persistence_fence_timeout"
+    const { state, messages, block } = buildActiveBlockState("old summary ".repeat(60))
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    state.modelContextLimit = 100_000
+    const storage = memoryStorage()
+    let clock = 0
+    // The first pre-write fence passes. Directory preparation then crosses the
+    // absolute deadline, so the real persistence adapter's second fence throws
+    // the typed deadline error before `writeFile`.
+    storage.storage.io = {
+        ...storage.storage.io,
+        mkdir: async () => {
+            clock = 200
+        },
+    }
+    const runtime = createOutOfBandRuntime()
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 10 }),
+        logger: logger(),
+        runtime,
+        storage: storage.storage,
+        loadTarget: async () => {
+            assignMessageRefs(state, messages)
+            return { state, messages }
+        },
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const compress = createOutOfBandTools(host).find(
+        (entry) => entry.name === "dcp_oob_compress",
+    )!.definition
+    const originalRegister = runtime.register.bind(runtime)
+    runtime.register = (run) => {
+        originalRegister(run)
+        // The worker already read the block; drive the real write path directly.
+        run.blockReads.set(1, block.summary)
+    }
+    const session = {
+        async create() {
+            return { id: "child-fence-timeout" }
+        },
+        async prompt({ sessionID: childSessionID }: { sessionID: string }) {
+            // No fake catch here: the real fence rejection must reach the round.
+            await compress.execute(
+                {
+                    topic: "replacement",
+                    startId: "@b1@",
+                    endId: "@b1@",
+                    summary: "[Compressed conversation section]\nshort",
+                },
+                { sessionID: childSessionID, messageID: "m2", id: "call-write" } as any,
+            )
+        },
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-fence-timeout",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+    const baseline = projectContextTokens(state, messages, 0).projectedContextTokens
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 100,
+        now: () => clock,
+        timeoutMs: 100_000,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout", "the typed fence expiry is a timeout, not a failure")
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0, "a fenced write never becomes a committed chunk")
+    assert.equal(result.after, baseline, "no projection is reported for an uncommitted write")
+    assert.equal(result.blocks, result.blocksBefore)
+    assert.deepEqual(storage.writes, [], "the fenced write must never reach the filesystem")
+})
+
+test("a round rejection after the fence marked the run timed out is a timeout partial", async () => {
+    const sessionID = "ses_oob_round_rejected_after_timeout_status"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const messages = [message("m1", "user", 1, "keep this context")]
+    assignMessageRefs(state, messages)
+    const runtime = createOutOfBandRuntime()
+    let registered: any
+    const originalRegister = runtime.register.bind(runtime)
+    runtime.register = (run) => {
+        originalRegister(run)
+        registered = run
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime,
+        loadTarget: async () => ({ state, messages }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        async create() {
+            return { id: "child-timeout-status" }
+        },
+        async prompt() {
+            // A worker fence can mark the run timed out before a later,
+            // non-typed rejection surfaces from the round.
+            registered.status = "timeout"
+            throw new Error("worker transport failed after the fence")
+        },
+    })
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 1000,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0)
+    assert.equal(result.after, result.before)
+})
+
+test("a round rejection with a non-error value reports a failed partial", async () => {
+    const sessionID = "ses_oob_round_rejected_non_error"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const messages = [message("m1", "user", 1, "keep this context")]
+    assignMessageRefs(state, messages)
+    const runtime = createOutOfBandRuntime()
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime,
+        loadTarget: async () => ({ state, messages }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        async create() {
+            return { id: "child-non-error" }
+        },
+        async prompt() {
+            throw "worker transport failed"
+        },
+    })
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 1000,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0)
+})
+
+test("a successful write whose first post-write reload stalls reports the committed metrics", async () => {
+    const sessionID = "ses_oob_write_then_stalled_reload"
+    const { state, messages, block } = buildActiveBlockState("old summary ".repeat(60))
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    state.modelContextLimit = 100_000
+    const storage = memoryStorage()
+    const runtime = createOutOfBandRuntime()
+    let loads = 0
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 10 }),
+        logger: logger(),
+        runtime,
+        storage: storage.storage,
+        loadTarget: async () => {
+            loads += 1
+            assignMessageRefs(state, messages)
+            // Loads 1-3 are the initial, pre-round, and pre-write loads. The
+            // fourth is the first write-capable reload after the commit; stall
+            // it so only the pre-await commit snapshot can supply the result.
+            if (loads === 4) return new Promise(() => {}) as any
+            return { state, messages }
+        },
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const compress = createOutOfBandTools(host).find(
+        (entry) => entry.name === "dcp_oob_compress",
+    )!.definition
+    let registered: any
+    const originalRegister = runtime.register.bind(runtime)
+    runtime.register = (run) => {
+        originalRegister(run)
+        registered = run
+        run.blockReads.set(1, block.summary)
+    }
+    const session = {
+        async create() {
+            return { id: "child-stalled-reload" }
+        },
+        async prompt({ sessionID: childSessionID }: { sessionID: string }) {
+            await compress.execute(
+                {
+                    topic: "replacement",
+                    startId: "@b1@",
+                    endId: "@b1@",
+                    summary: "[Compressed conversation section]\nshort",
+                },
+                { sessionID: childSessionID, messageID: "m2", id: "call-write" } as any,
+            )
+        },
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-stalled-reload",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+    const baseline = projectContextTokens(state, messages, 0).projectedContextTokens
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 60,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.ok(registered.committed, "the commit snapshot must predate the stalled reload")
+    assert.equal(result.chunks, 1, "the committed chunk survives the stalled reload")
+    assert.ok(registered.committed.tokens < baseline, "the write reduced the projection")
+    assert.equal(result.after, registered.committed.tokens)
+    assert.equal(result.blocks, registered.committed.blocks)
+    assert.equal(result.chunks, registered.committed.chunks)
+})
+
 test("an initial projection timeout reports the caller's verified baseline, not zero", async () => {
     const sessionID = "ses_oob_initial_projection_timeout"
     const state = createSessionState("compact")

@@ -609,6 +609,78 @@ test("concurrent target changes are rejected before a write", async () => {
     assert.equal(harness.legacyCalls.length, 1)
 })
 
+function rangeWriter(consumedBlockIds: number[], withCallId: boolean) {
+    return (state: SessionState, hooks?: { assertOwnership?: () => void }) => ({
+        async execute(args: any, toolCtx: any) {
+            hooks?.assertOwnership?.()
+            const entry = args.content[0]
+            const blockId = allocateBlockId(state)
+            const summary = wrapCompressedSummary(blockId, entry.summary, state.idFormat)
+            state.prune.messages.blocksById.set(blockId, {
+                blockId,
+                runId: 1,
+                active: true,
+                deactivatedByUser: false,
+                compressedTokens: 1000,
+                summaryTokens: countTokens(summary),
+                durationMs: 1,
+                topic: args.topic,
+                startId: entry.startId,
+                endId: entry.endId,
+                anchorMessageId: "m1",
+                compressMessageId: "m1",
+                compressCallId: withCallId ? toolCtx.callID : undefined,
+                includedBlockIds: [],
+                consumedBlockIds,
+                parentBlockIds: [],
+                directMessageIds: ["m1", "m2", "m3"],
+                directToolIds: [],
+                effectiveMessageIds: ["m1", "m2", "m3"],
+                effectiveToolIds: [],
+                createdAt: Date.now(),
+                summary,
+            } as any)
+            state.prune.messages.activeBlockIds.add(blockId)
+            state.prune.messages.activeByAnchorMessageId.set("m1", blockId)
+            return "Compressed messages."
+        },
+    })
+}
+
+test("a range writer without a call-id stamp is matched by the new-block diff", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const run = harness.registerRun()
+    run.rangeReads.set("@1@:@3@", buildTranscript(harness.target.messages, 0, 2))
+    // The diff fallback must find a new block when the writer does not stamp
+    // the call ID, and a consumed block that is already gone contributes zero.
+    harness.host.legacyFor = rangeWriter([999], false) as any
+
+    const output = await harness.call("dcp_oob_compress", {
+        topic: "diff fallback",
+        startId: "@1@",
+        endId: "@3@",
+        summary: "short",
+    })
+    assert.match(output, /write applied/)
+    assert.equal(run.writes, 1)
+})
+
+test("a range write that consumes an existing block subtracts its summary tokens", async () => {
+    const harness = createHarness({ maxWrites: 3, withBlock: true })
+    const run = harness.registerRun()
+    run.rangeReads.set("@1@:@3@", buildTranscript(harness.target.messages, 0, 2))
+    harness.host.legacyFor = rangeWriter([1], false) as any
+
+    const output = await harness.call("dcp_oob_compress", {
+        topic: "consumed block",
+        startId: "@1@",
+        endId: "@3@",
+        summary: "short",
+    })
+    assert.match(output, /write applied/)
+    assert.equal(run.writes, 1)
+})
+
 test("only one active out-of-band run is allowed per target", () => {
     const harness = createHarness()
     harness.registerRun()
