@@ -217,7 +217,7 @@ test("redacts credentials, userinfo, and long errors before streaming them", () 
     assert.equal(safeErrorMessage(new Error("x".repeat(1200))).length, 1000)
 })
 
-test("round observer delegates to the shared runtime and never breaks it", () => {
+test("round observer delegates to the shared runtime and never breaks it", async () => {
     const runs = new Map<string, OobRun>()
     const runtime: OutOfBandRuntime = {
         runs,
@@ -257,6 +257,19 @@ test("round observer delegates to the shared runtime and never breaks it", () =>
             status: "running",
         } as OobRun),
     )
+
+    const rejecting = createRoundObservingRuntime(runtime, async () => {
+        throw new Error("async progress listener failed")
+    })
+    assert.doesNotThrow(() =>
+        rejecting.register({
+            targetSessionID: "target-3",
+            childSessionID: "child-3",
+            runId: "run-3",
+            status: "running",
+        } as OobRun),
+    )
+    await new Promise((resolve) => setImmediate(resolve))
 })
 
 test("run adapter binds the plugin runner, shared runtime, and held lock", async () => {

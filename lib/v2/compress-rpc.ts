@@ -151,7 +151,11 @@ export function createRoundObservingRuntime(
         register(run) {
             runtime.register(run)
             try {
-                void onRound({ runId: run.runId, childSessionID: run.childSessionID })
+                void Promise.resolve(
+                    onRound({ runId: run.runId, childSessionID: run.childSessionID }),
+                ).catch(() => {
+                    // Progress reporting must never break the run itself.
+                })
             } catch {
                 // Progress reporting must never break the run itself.
             }
