@@ -2865,3 +2865,32 @@ test("a worker registration failure still clears the round timer and releases th
     assert.equal(result.stopped, "failed")
     assert.equal(result.rounds, 0)
 })
+
+test("a child without an id fails the run without prompting", async () => {
+    for (const created of [{}, { data: {} }, { id: "" }]) {
+        const target = completingTarget(async () => ({
+            state: createSessionState(),
+            messages: [],
+        }))
+        target.host.loadTarget = async () => ({ state: target.state, messages: [] })
+        const session = stalledSession({
+            async create() {
+                return created
+            },
+        })
+        const result = await runOutOfBandAgent({
+            session: session as any,
+            host: target.host,
+            state: target.state,
+            messages: [],
+            sessionID: target.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            lock: scriptedLock(async () => true),
+            storage: memoryStorage().storage,
+            suppressSyntheticNotice: true,
+        })
+        assert.equal(result.stopped, "failed")
+        assert.equal(result.rounds, 0)
+    }
+})
