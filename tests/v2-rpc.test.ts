@@ -3376,6 +3376,11 @@ test("snapshot and manual keep working for a target outside this workspace", asy
 
         const after = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
         assert.equal(after.manualMode, true)
+
+        const disabled = await h.handlers.manual!({ sessionID, enabled: false }, rpcCallContext())
+        assert.deepEqual(disabled, {})
+        const cleared = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        assert.equal(cleared.manualMode, false)
     } finally {
         await cleanup?.()
     }
