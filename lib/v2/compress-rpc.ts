@@ -119,6 +119,10 @@ export function createOutOfBandRunAdapter(
             lock: input.lock,
             onChildSessionCreated: input.onChildSessionCreated,
             onChildSessionRemoved: input.onChildSessionRemoved,
+            // The RPC channel owns the outcome and error reporting. The legacy
+            // synthetic notice carries raw error text and the worker report
+            // into the public transcript, so RPC-driven runs suppress it.
+            suppressSyntheticNotice: true,
         })
 }
 

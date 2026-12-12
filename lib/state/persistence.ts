@@ -56,6 +56,12 @@ export interface StorageOptions {
     baseDir?: string
     /** Overrides any subset of the filesystem seam. */
     io?: Partial<StorageIo>
+    /**
+     * Rethrow write failures instead of swallowing them. Callers that must
+     * report a failed save (compression RPC) opt in; every legacy caller keeps
+     * the best-effort behavior.
+     */
+    throwOnError?: boolean
 }
 
 const nodeStorageIo: StorageIo = {
@@ -143,6 +149,9 @@ export async function saveSessionState(
             sessionId: sessionState.sessionId,
             error: error?.message,
         })
+        if (options?.throwOnError) {
+            throw error
+        }
     }
 }
 

@@ -715,11 +715,17 @@ function pluginHarness(options: {
     entries: (sessionID: string) => unknown[]
     permissionEffect?: "allow" | "deny" | "ask"
     permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>
+    /** Overrides a session lookup; `attempt` counts reads per session. */
+    getSession?: (sessionID: string, attempt: number) => FakeSessionInfo | undefined
+    /** Returns an agent record with no permissions list. */
+    agentWithoutPermissions?: boolean
 }) {
     const handlers: Record<string, (input: any, context: any) => Promise<any>> = {}
     const events: Array<{ name: string; data: any }> = []
     const created: string[] = []
     const removed: string[] = []
+    const synthetics: string[] = []
+    const getAttempts = new Map<string, number>()
 
     const ctx = {
         location: {
@@ -740,7 +746,11 @@ function pluginHarness(options: {
         session: {
             hook: async () => ({ dispose: async () => {} }),
             get: async ({ sessionID }: { sessionID: string }) => {
-                const info = options.sessions.get(sessionID)
+                const attempt = getAttempts.get(sessionID) ?? 0
+                getAttempts.set(sessionID, attempt + 1)
+                const info = options.getSession
+                    ? options.getSession(sessionID, attempt)
+                    : options.sessions.get(sessionID)
                 if (!info) throw new Error("unknown session")
                 return info
             },
@@ -752,29 +762,34 @@ function pluginHarness(options: {
             },
             prompt: async () => {},
             wait: async () => {},
-            synthetic: async () => {},
+            synthetic: async (input: { text: string }) => {
+                synthetics.push(input.text)
+            },
             interrupt: async () => {},
             remove: async ({ sessionID }: { sessionID: string }) => {
                 removed.push(sessionID)
             },
         },
         agent: {
-            get: async ({ agentID }: { agentID: string }) => ({
-                data: {
-                    id: agentID,
-                    permissions:
-                        options.permissions ??
-                        (options.permissionEffect
-                            ? [
-                                  {
-                                      action: "compress",
-                                      resource: "*",
-                                      effect: options.permissionEffect,
-                                  },
-                              ]
-                            : []),
-                },
-            }),
+            get: async ({ agentID }: { agentID: string }) =>
+                options.agentWithoutPermissions
+                    ? { data: { id: agentID } }
+                    : {
+                          data: {
+                              id: agentID,
+                              permissions:
+                                  options.permissions ??
+                                  (options.permissionEffect
+                                      ? [
+                                            {
+                                                action: "compress",
+                                                resource: "*",
+                                                effect: options.permissionEffect,
+                                            },
+                                        ]
+                                      : []),
+                          },
+                      },
         },
         permission: {},
         command: {
@@ -804,7 +819,7 @@ function pluginHarness(options: {
         },
     }
 
-    return { ctx, handlers, events, created, removed }
+    return { ctx, handlers, events, created, removed, synthetics }
 }
 
 function rpcCallContext() {
@@ -819,6 +834,7 @@ test("the registered compress handler runs end to end and keeps raw text off the
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
     const sessionID = `ses_rpc_registration_${Date.now()}`
     let entries: unknown[] = []
+    const stateWrites: string[] = []
     const sessions = new Map<string, FakeSessionInfo>([
         [
             sessionID,
@@ -848,6 +864,24 @@ test("the registered compress handler runs end to end and keeps raw text off the
                 permissions: [],
             },
         ],
+        [
+            "ses_rpc_ws_missing",
+            {
+                id: "ses_rpc_ws_missing",
+                agent: "build",
+                location: { directory },
+                permissions: [],
+            },
+        ],
+        [
+            "ses_rpc_moving",
+            {
+                id: "ses_rpc_moving",
+                agent: "build",
+                location: { directory, workspaceID: "ws-1" },
+                permissions: [],
+            },
+        ],
     ])
     const h = pluginHarness({
         directory,
@@ -855,8 +889,25 @@ test("the registered compress handler runs end to end and keeps raw text off the
         sessions,
         entries: (id) => (id === sessionID ? entries : []),
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        getSession: (id, attempt) =>
+            id === "ses_rpc_moving" && attempt > 0
+                ? {
+                      id,
+                      agent: "build",
+                      location: { directory: join(directory, "moved") },
+                      permissions: [],
+                  }
+                : sessions.get(id),
     })
-    const cleanup = await setup(h.ctx as any)
+    const storage = {
+        io: {
+            writeFile: async (path: string, content: string, encoding: "utf-8") => {
+                stateWrites.push(path)
+                writeFileSync(path, content, encoding)
+            },
+        },
+    }
+    const cleanup = await setup(h.ctx as any, { storage })
 
     try {
         const output = await h.handlers.compress!(
@@ -878,6 +929,10 @@ test("the registered compress handler runs end to end and keeps raw text off the
         assert.equal(h.created.length, 1)
         assert.deepEqual(h.removed, h.created)
         assert.ok(!JSON.stringify(h.events).includes("compress the auth decisions"))
+        // RPC-driven runs must not copy worker text, instructions, paths, or
+        // credentials into the public synthetic transcript.
+        assert.deepEqual(h.synthetics, [])
+        assert.ok(stateWrites.length > 0, "the injected writer must observe the real save")
 
         const stateFile = join(
             process.env.XDG_DATA_HOME!,
@@ -890,9 +945,11 @@ test("the registered compress handler runs end to end and keeps raw text off the
         assert.ok(existsSync(stateFile))
         const persistedBefore = readFileSync(stateFile, "utf-8")
 
-        // A completed compaction newer than the cached state would make the
+        // A real user turn plus a completed compaction would make the
         // write-capable loader reset and save. The dry-run planner must not.
+        stateWrites.length = 0
         entries = [
+            { id: "u-1", type: "user", text: "hello", time: { created: 1 } },
             {
                 id: "cmp-1",
                 type: "compaction",
@@ -908,6 +965,7 @@ test("the registered compress handler runs end to end and keeps raw text off the
         assert.equal(dry.dryRun, true)
         assert.equal(dry.plan.instruction, "raw planner instruction")
         assert.equal(readFileSync(stateFile, "utf-8"), persistedBefore)
+        assert.deepEqual(stateWrites, [])
         assert.ok(!JSON.stringify(h.events).includes("raw planner instruction"))
         assert.deepEqual(h.events.at(-1)?.data, { sessionID, dryRun: true })
 
@@ -931,6 +989,170 @@ test("the registered compress handler runs end to end and keeps raw text off the
         assert.equal(workspaceMismatch.type, "runFailed")
         assert.equal(h.created.length, createdBefore)
         assert.equal(h.events.at(-1)?.data.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+
+        // The plugin knows its workspace, but the target does not: fail closed.
+        const missingWorkspace = await h.handlers.compress!(
+            { sessionID: "ses_rpc_ws_missing" },
+            rpcCallContext(),
+        )
+        assert.equal(missingWorkspace.type, "runFailed")
+        assert.equal(h.created.length, createdBefore)
+
+        // A target that moves between the verify read and the loader's own
+        // refetch must be rejected before agent/permission resolution.
+        const moving = await h.handlers.compress!({ sessionID: "ses_rpc_moving" }, rpcCallContext())
+        assert.equal(moving.type, "runFailed")
+        assert.equal(moving.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.equal(h.created.length, createdBefore)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a target with a workspace ID is rejected when the plugin has none", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_ctx_ws_missing"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    location: { directory, workspaceID: "ws-target" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+    })
+    const cleanup = await setup(h.ctx as any)
+    try {
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+        assert.equal(output.type, "runFailed")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.equal(h.created.length, 0)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a failed production save reports the typed persistence failure", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_persist_failure"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    })
+    const storage = {
+        io: {
+            writeFile: async () => {
+                throw new Error("disk full at /private/state token=super-secret")
+            },
+        },
+    }
+    const cleanup = await setup(h.ctx as any, { storage })
+    try {
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.equal(output.type, "runFailed")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.persistFailed)
+        assert.equal(h.events.at(-1)?.name, "compressError")
+        assert.equal(h.events.at(-1)?.data.code, "run-failed")
+        assert.equal(h.events.at(-1)?.data.message, COMPRESS_PUBLIC_ERRORS.persistFailed)
+        assert.ok(!JSON.stringify(h.events).includes("disk full"))
+        assert.ok(!JSON.stringify(h.events).includes("super-secret"))
+        assert.equal(h.created.length, 1)
+        assert.deepEqual(h.removed, h.created)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("the dry-run planner covers agent and permission fallbacks", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_agent_fallback"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([
+            [
+                sessionID,
+                // No session agent and no session permissions.
+                { id: sessionID, location: { directory } },
+            ],
+        ]),
+        entries: () => [
+            {
+                id: "asst-1",
+                type: "assistant",
+                agent: "fallback",
+                time: { created: 1 },
+                content: [],
+            },
+        ],
+        // The agent has no permissions list either.
+        agentWithoutPermissions: true,
+    })
+    const cleanup = await setup(h.ctx as any)
+    try {
+        const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
+        assert.equal(output.dryRun, true)
+        assert.equal(output.plan.permission, "allow")
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a target without a selected agent is rejected before planning", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_no_agent"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([[sessionID, { id: sessionID, location: { directory } }]]),
+        entries: () => [],
+    })
+    const cleanup = await setup(h.ctx as any)
+    try {
+        const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
+        assert.equal(output.type, "runFailed")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a target without a location is rejected before planning", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_no_location"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([[sessionID, { id: sessionID, agent: "build" }]]),
+        entries: () => [],
+    })
+    const cleanup = await setup(h.ctx as any)
+    try {
+        const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
+        assert.equal(output.type, "runFailed")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
     } finally {
         await cleanup?.()
     }

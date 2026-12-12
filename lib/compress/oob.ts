@@ -175,6 +175,11 @@ export interface OutOfBandAgentInput {
     onChildSessionCreated?: (childSessionID: string) => void
     /** Called after a child is removed, so cached isolation can be dropped. */
     onChildSessionRemoved?: (childSessionID: string) => void
+    /**
+     * Skip the legacy synthetic summary. RPC-driven runs stream their own
+     * result and must never copy worker text into the public transcript.
+     */
+    suppressSyntheticNotice?: boolean
     /** Test-only override for the wall-clock watchdog. */
     timeoutMs?: number
     /** Test-only override for the per-round write budget. */
@@ -1536,6 +1541,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     const roundToolCallBudget = Math.max(1, input.roundToolCallBudget ?? OOB_ROUND_TOOL_CALL_BUDGET)
 
     let previousManualMode = input.state.manualMode
+    /** A manual-mode value the user set while the run was active. */
+    let userManualMode: SessionState["manualMode"] | undefined
     let loaded:
         | { state: SessionState; messages: WithParts[]; allMessages?: WithParts[] }
         | undefined
@@ -1594,6 +1601,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             )
         }
         if (activate) {
+            // After the first round, a reloaded mode that is not our marker is
+            // the user's explicit toggle made through the manual RPC. Remember
+            // it before reinstalling the marker so cleanup cannot clobber it.
+            if (roundsStarted > 0 && current.state.manualMode !== "compress-pending") {
+                userManualMode = current.state.manualMode
+            }
             current.state.manualMode = "compress-pending"
         }
         return current
@@ -2019,9 +2032,13 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
             await disposeActiveWorker(activeRun?.status)
             const restoreState = loaded?.state ?? input.state
-            // The run owns the "compress-pending" marker it set. If a manual
-            // toggle changed the mode while a worker was paused, keep it.
-            if (restoreState.manualMode === "compress-pending") {
+            // The run owns the "compress-pending" marker it sets each round.
+            // A user toggle made while a worker was paused is tracked
+            // separately: without it, the next CONTINUE round would reinstall
+            // the marker and cleanup would restore the pre-run mode.
+            if (userManualMode !== undefined) {
+                restoreState.manualMode = userManualMode
+            } else if (restoreState.manualMode === "compress-pending") {
                 restoreState.manualMode = previousManualMode
             }
             try {
@@ -2065,7 +2082,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     if (lastReport) {
         lines.push("", "Final worker report:", truncate(lastReport, MAX_CHILD_REPORT_CHARS))
     }
-    await notify(session, sessionID, lines.join("\n"), logger)
+    if (!input.suppressSyntheticNotice) {
+        await notify(session, sessionID, lines.join("\n"), logger)
+    }
 
     return {
         chunks: totalWrites,

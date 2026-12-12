@@ -14,6 +14,7 @@ import {
     saveSessionState,
     syncToolCache,
     type SessionState,
+    type StorageOptions,
     type WithParts,
 } from "../state"
 import { assignMessageRefs } from "../message-ids"
@@ -100,7 +101,12 @@ export async function runOobCommandWithLockNotice(
     }
 }
 
-export async function setup(ctx: Plugin.Context) {
+export interface SetupOptions {
+    /** Injects the persistence seam for tests without changing production paths. */
+    storage?: StorageOptions
+}
+
+export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     // Loaded lazily so importing this module (for example in unit tests of the
     // command seam) does not eagerly parse configuration or resolver plugins.
     const { getConfig } = await import("../config")
@@ -220,6 +226,10 @@ export async function setup(ctx: Plugin.Context) {
             ctx.session.get({ sessionID }),
             ctx.session.context({ sessionID }),
         ])
+        // Validate the exact record this loader will use: the verified target
+        // and the loader's own refetch are separate reads, so a target that
+        // moved between them must not reach agent or permission resolution.
+        assertTargetLocation(session)
         const selected =
             agentID ??
             session.agent ??
@@ -239,8 +249,16 @@ export async function setup(ctx: Plugin.Context) {
             logger,
             messages,
             config.manualMode.enabled,
+            options.storage,
         )
-        await checkSession(client, state, logger, messages, config.manualMode.enabled)
+        await checkSession(
+            client,
+            state,
+            logger,
+            messages,
+            config.manualMode.enabled,
+            options.storage,
+        )
         state.compressPermission = compressPermissionFor(agent, session)
         return { state, entries, session, messages }
     }
@@ -265,6 +283,9 @@ export async function setup(ctx: Plugin.Context) {
     /**
      * Reject a target that belongs to another directory/workspace before any
      * permission lookup, lock, or worker launch can use this plugin's rules.
+     * Workspace IDs must match exactly, including the case where only one side
+     * carries one: an unknown workspace is not evidence that the target is
+     * local, so the check fails closed.
      */
     function assertTargetLocation(session: {
         location?: { directory?: string; workspaceID?: string }
@@ -273,11 +294,7 @@ export async function setup(ctx: Plugin.Context) {
         if (!target || target.directory !== ctx.location.directory) {
             throw new Error("The target session is outside this plugin's workspace directory.")
         }
-        if (
-            ctx.location.workspaceID &&
-            target.workspaceID &&
-            target.workspaceID !== ctx.location.workspaceID
-        ) {
+        if ((target.workspaceID ?? null) !== (ctx.location.workspaceID ?? null)) {
             throw new Error("The target session belongs to a different workspace.")
         }
     }
@@ -306,7 +323,7 @@ export async function setup(ctx: Plugin.Context) {
         const messages = mergeContextMessages(fullContext.get(sessionID), history(entries, session))
         const state = createSessionState("compact")
         state.sessionId = sessionID
-        const persisted = await loadSessionState(sessionID, logger)
+        const persisted = await loadSessionState(sessionID, logger, options.storage)
         if (persisted) applyPersistedState(state, persisted)
         state.compressPermission = compressPermissionFor(agent, session)
         return { state, messages }
@@ -768,7 +785,11 @@ export async function setup(ctx: Plugin.Context) {
         },
         loadPlan,
         lock: oobLock,
-        persist: (state) => saveSessionState(state, logger),
+        persist: (state) =>
+            saveSessionState(state, logger, undefined, {
+                ...options.storage,
+                throwOnError: true,
+            }),
         emit: (name, data) => emitCompressEvent(name, data),
         onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
         onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
