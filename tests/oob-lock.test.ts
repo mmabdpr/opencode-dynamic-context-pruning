@@ -92,6 +92,7 @@ class FakeFileSystem implements OobLockFileSystem {
     beforeRename?: (from: string, to: string) => Promise<void> | void
     onRename?: (from: string, to: string) => Promise<void> | void
     onLink?: (from: string, to: string) => Promise<void> | void
+    onClose?: (path: string) => Promise<void> | void
 
     setFile(path: string, data: string, mtime = this.now()): number {
         const ino = this.nextIno++
@@ -210,6 +211,7 @@ class FakeFileSystem implements OobLockFileSystem {
                 await this.maybeThrow(this.closeError)
                 this.counts.close += 1
                 inode.closed = true
+                await this.onClose?.(path)
                 return undefined
             },
         }
@@ -2308,4 +2310,445 @@ test("the node filesystem adapter acquires, heartbeats, takes over, and releases
     } finally {
         await rm(directory, { recursive: true, force: true })
     }
+})
+
+test("a claim scan failure fails closed instead of admitting through it", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    fileSystem.readdir = async () => {
+        throw errno("EIO")
+    }
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+
+    fileSystem.readdir = async () => {
+        throw errno("ENOENT")
+    }
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    await handle.release()
+    assert.equal(fileSystem.paths.has(lockPath), false)
+})
+
+test("a claim that vanishes between listing and inspection is skipped", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    const original = fileSystem.readdir.bind(fileSystem)
+    fileSystem.readdir = async (path) =>
+        [...(await original(path)), "ses_a.lock.stale-ghost"]
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    await handle.release()
+    assert.equal(fileSystem.paths.has(lockPath), false)
+})
+
+test("a surviving removal claim blocks admission instead of being replaced", async () => {
+    const { fileSystem, lock, lockPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const claim = `${lockPath}.stale-run-x`
+    const stored = JSON.stringify(metadata({ runId: "run-x", pid: 42 }))
+    fileSystem.setFile(claim, stored)
+    fileSystem.setFile(`${claim}.rm-run-a`, JSON.stringify(metadata({ runId: "run-x", pid: 42 })))
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /detached generation/.test(error.message),
+    )
+    assert.equal(fileSystem.data(claim), stored, "the surviving claim is never replaced")
+})
+
+test("a read failure after detaching a dead lock restores it before failing", async () => {
+    const { fileSystem, lock, lockPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const stored = JSON.stringify(metadata({ runId: "dead", pid: 42 }))
+    fileSystem.setFile(lockPath, stored)
+    fileSystem.beforeRename = (from) => {
+        if (from === lockPath) fileSystem.readErrorOnce = errno("EIO")
+    }
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+    assert.equal(fileSystem.data(lockPath), stored)
+    assert.equal(
+        [...fileSystem.paths.keys()].some((path) => path.includes(".stale-")),
+        false,
+        "the detached generation was restored",
+    )
+})
+
+test("a final claim read failure blocks the reclaim and keeps the claim", async () => {
+    const { fileSystem, lock, lockPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const stored = JSON.stringify(metadata({ runId: "dead", pid: 42 }))
+    fileSystem.setFile(lockPath, stored)
+    const claimPath = `${lockPath}.stale-run-a`
+    let reads = 0
+    fileSystem.onRead = (path) => {
+        if (path !== claimPath) return
+        reads += 1
+        if (reads === 1) fileSystem.readErrorOnce = errno("EIO")
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        /changed while it was being reclaimed/,
+    )
+    assert.equal(fileSystem.data(claimPath), stored)
+    assert.equal(fileSystem.paths.has(lockPath), false)
+})
+
+test("a claim replaced during final verification blocks the reclaim", async () => {
+    const { fileSystem, lock, lockPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    const claimPath = `${lockPath}.stale-run-a`
+    const replacement = JSON.stringify(metadata({ runId: "replace", pid: 42 }))
+    let reads = 0
+    fileSystem.onRead = (path) => {
+        if (path !== claimPath) return
+        reads += 1
+        if (reads === 1) fileSystem.setFile(claimPath, replacement, 2_000)
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        /changed while it was being reclaimed/,
+    )
+    assert.equal(fileSystem.data(claimPath), replacement)
+})
+
+test("a claim whose token changed during final verification blocks the reclaim", async () => {
+    const { fileSystem, lock, lockPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    const claimPath = `${lockPath}.stale-run-a`
+    const replacement = JSON.stringify(metadata({ runId: "replace", pid: 42 }))
+    fileSystem.onStat = (path, count) => {
+        if (path !== claimPath || count !== 2) return
+        const ino = fileSystem.inode(claimPath)!
+        fileSystem.inodes.get(ino)!.data = replacement
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        /changed while it was being reclaimed/,
+    )
+    assert.equal(fileSystem.data(claimPath), replacement)
+})
+
+test("a claim whose owner is alive at final verification blocks the reclaim", async () => {
+    const { fileSystem, lock, lockPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    const claimPath = `${lockPath}.stale-run-a`
+    const alive = JSON.stringify(metadata({ runId: "dead", pid: 999 }))
+    fileSystem.onStat = (path, count) => {
+        if (path !== claimPath || count !== 2) return
+        const ino = fileSystem.inode(claimPath)!
+        fileSystem.inodes.get(ino)!.data = alive
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        /changed while it was being reclaimed/,
+    )
+    assert.equal(fileSystem.data(claimPath), alive)
+})
+
+test("an abort delivered during final verification restores the mutex guard", async () => {
+    const { fileSystem, lock, mutexPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const crashed = JSON.stringify(metadata({ runId: "crashed", pid: 42 }))
+    fileSystem.setFile(mutexPath, crashed, 1_000)
+    const claimPath = `${mutexPath}.stale-run-a`
+    const controller = new AbortController()
+    let reads = 0
+    fileSystem.onRead = (path) => {
+        if (path !== claimPath) return
+        reads += 1
+        if (reads === 2) controller.abort()
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(fileSystem.data(mutexPath), crashed)
+    assert.equal(fileSystem.paths.has(claimPath), false)
+    await handle.release()
+})
+
+test("a vanished claim during restore is treated as a missing generation", async () => {
+    const { fileSystem, lock, lockPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2, hostname: "host-b" }))
+    fileSystem.beforeRename = (from) => {
+        if (from === lockPath) fileSystem.setFile(lockPath, successor, 2_000)
+    }
+    const claimPath = `${lockPath}.stale-run-a`
+    fileSystem.onRead = async (path) => {
+        if (path === claimPath && fileSystem.paths.has(path)) await fileSystem.unlink(path)
+    }
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    assert.equal((JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId, "run-a")
+    await handle.release()
+})
+
+test("a restore that cannot prove the linked generation keeps the claim and blocks", async () => {
+    const { fileSystem, lock, lockPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2, hostname: "host-b" }))
+    const third = JSON.stringify(metadata({ runId: "run-c", pid: 3, hostname: "host-b" }))
+    fileSystem.beforeRename = (from) => {
+        if (from === lockPath) fileSystem.setFile(lockPath, successor, 2_000)
+    }
+    let linked = false
+    fileSystem.onLink = (_from, to) => {
+        if (to !== lockPath || linked) return
+        linked = true
+        fileSystem.setFile(lockPath, third, 3_000)
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        /changed while it was being reclaimed/,
+    )
+    assert.equal(linked, true)
+    assert.equal(fileSystem.data(lockPath), third)
+    assert.equal(fileSystem.data(`${lockPath}.stale-run-a`), successor)
+})
+
+test("an acquisition republishes its own guard displaced before admission", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    const claimPath = `${mutexPath}.stale-run-a`
+    let displaced = false
+    fileSystem.onOpen = (path) => {
+        if (path !== mutexPath || displaced) return
+        displaced = true
+        const ino = fileSystem.inode(mutexPath)!
+        fileSystem.paths.delete(mutexPath)
+        fileSystem.paths.set(claimPath, ino)
+    }
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    assert.equal(fileSystem.paths.has(claimPath), false, "the guard was republished")
+    assert.equal(fileSystem.paths.has(mutexPath), false)
+    await handle.release()
+})
+
+test("admission fails closed when its own displaced guard cannot be republished", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const stored = JSON.stringify(metadata({ runId: "dead", pid: 42 }))
+    fileSystem.setFile(lockPath, stored)
+    const claimPath = `${mutexPath}.stale-run-a`
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2, hostname: "host-b" }))
+    let displaced = false
+    fileSystem.onOpen = (path) => {
+        if (path !== mutexPath || displaced) return
+        displaced = true
+        const ino = fileSystem.inode(mutexPath)!
+        fileSystem.paths.delete(mutexPath)
+        fileSystem.paths.set(claimPath, ino)
+        fileSystem.setFile(mutexPath, successor, 2_000)
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /Could not acquire/.test(error.message),
+    )
+    assert.equal(fileSystem.paths.has(claimPath), false)
+    assert.equal(fileSystem.data(mutexPath), successor)
+    assert.equal(fileSystem.data(lockPath), stored)
+})
+
+test("an abort during the pre-acquisition claim scan keeps the section closed", async () => {
+    const { fileSystem, lock } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const original = fileSystem.readdir.bind(fileSystem)
+    const controller = new AbortController()
+    let scans = 0
+    fileSystem.readdir = async (path) => {
+        scans += 1
+        const names = await original(path)
+        if (scans === 1) controller.abort()
+        return names
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(scans, 1)
+    fileSystem.readdir = original
+    await handle.release()
+})
+
+test("a live mutex claim blocks re-entry without being removed", async () => {
+    const { fileSystem, lock, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const claim = `${mutexPath}.stale-live`
+    const live = JSON.stringify(metadata({ runId: "run-b", pid: 999, hostname: "host-a" }))
+    fileSystem.setFile(claim, live)
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(fileSystem.data(claim), live)
+    await handle.release()
+})
+
+test("a claim that appears after a stale mutex removal closes admission", async () => {
+    const { fileSystem, lock, mutexPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42 })),
+        1_000,
+    )
+    const late = `${mutexPath}.stale-late`
+    const live = JSON.stringify(metadata({ runId: "late", pid: 999, hostname: "host-a" }))
+    fileSystem.onRename = (from) => {
+        if (from === mutexPath) fileSystem.setFile(late, live)
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(fileSystem.data(late), live)
+})
+
+test("a retry guard displaced before admission is removed without touching the successor", async () => {
+    const { fileSystem, lock, mutexPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42 })),
+        1_000,
+    )
+    const claimPath = `${mutexPath}.stale-run-a`
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2, hostname: "host-b" }))
+    let displaced = false
+    fileSystem.onOpen = (path) => {
+        if (path !== mutexPath || displaced) return
+        displaced = true
+        const ino = fileSystem.inode(mutexPath)!
+        fileSystem.paths.delete(mutexPath)
+        fileSystem.paths.set(claimPath, ino)
+        fileSystem.setFile(mutexPath, successor, 2_000)
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(fileSystem.paths.has(claimPath), false)
+    assert.equal(fileSystem.data(mutexPath), successor)
+})
+
+test("release leaves unrelated claims and only removes its own detached generation", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const own = fileSystem.inode(lockPath)!
+    fileSystem.paths.delete(lockPath)
+    const ownClaim = `${lockPath}.stale-run-a`
+    fileSystem.paths.set(ownClaim, own)
+    const late = `${mutexPath}.stale-late`
+    const other = `${lockPath}.stale-other`
+    const otherStored = JSON.stringify(metadata({ runId: "other", pid: 998 }))
+    let created = false
+    fileSystem.onStat = (path) => {
+        if (path !== ownClaim || created) return
+        created = true
+        fileSystem.setFile(late, JSON.stringify(metadata({ runId: "late", pid: 999 })))
+        fileSystem.setFile(other, otherStored)
+    }
+
+    await handle.release()
+    assert.equal(created, true)
+    assert.equal(fileSystem.paths.has(ownClaim), false)
+    assert.equal(fileSystem.paths.has(late), true, "the mutex claim is not release's to remove")
+    assert.equal(fileSystem.data(other), otherStored, "another generation is left untouched")
+})
+
+test("a guard displaced while the mutex section opens closes the section", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const stored = JSON.stringify(metadata({ runId: "dead", pid: 42 }))
+    fileSystem.setFile(lockPath, stored)
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2, hostname: "host-b" }))
+    let displaced = false
+    fileSystem.onClose = (path) => {
+        if (path !== mutexPath || displaced) return
+        displaced = true
+        fileSystem.setFile(mutexPath, successor, 2_000)
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /Could not acquire/.test(error.message),
+    )
+    assert.equal(displaced, true)
+    assert.equal(fileSystem.data(lockPath), stored)
+    assert.equal(fileSystem.data(mutexPath), successor)
+})
+
+test("a guard displaced while the stale lock is inspected aborts the reclaim", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup({
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const stored = JSON.stringify(metadata({ runId: "dead", pid: 42 }))
+    fileSystem.setFile(lockPath, stored)
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2, hostname: "host-b" }))
+    let displaced = false
+    fileSystem.onRead = (path) => {
+        if (path !== lockPath || displaced || !fileSystem.paths.has(mutexPath)) return
+        displaced = true
+        fileSystem.setFile(mutexPath, successor, 2_000)
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /Could not acquire/.test(error.message),
+    )
+    assert.equal(displaced, true)
+    assert.equal(fileSystem.data(lockPath), stored)
+    assert.equal(fileSystem.data(mutexPath), successor)
+})
+
+test("a lock claim that cannot be resolved after creation refuses admission", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    const claimPath = `${lockPath}.stale-run-a`
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2, hostname: "host-b" }))
+    let displaced = false
+    fileSystem.onOpen = (path) => {
+        if (path !== lockPath || displaced) return
+        displaced = true
+        const ino = fileSystem.inode(lockPath)!
+        fileSystem.paths.delete(lockPath)
+        fileSystem.paths.set(claimPath, ino)
+        fileSystem.setFile(lockPath, successor, 2_000)
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /detached generation/.test(error.message),
+    )
+    assert.equal(displaced, true)
+    assert.equal(fileSystem.data(lockPath), successor)
+    assert.equal(fileSystem.paths.has(claimPath), false)
 })
