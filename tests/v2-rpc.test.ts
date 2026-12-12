@@ -804,19 +804,44 @@ test("a post-lock plan rejection after the deadline returns the verified timeout
     assert.equal((h.events.at(-1)?.data as CompressResult).stopped, "timeout")
 })
 
-test("a write-capable load rejection after the deadline is aborted and returns the timeout partial", async () => {
+test("a write-capable load rejection after the deadline is aborted before its pending write commits", async () => {
     let clock = 0
     let loadSignal: AbortSignal | undefined
+    let persistence: Promise<void> | undefined
+    let writes = 0
     const h = harness({
         now: () => clock,
-        load: async (_sessionID, options) => {
+        load: (_sessionID, options) => {
             loadSignal = options?.signal
             clock = 120_000
+            const signal = options?.signal
+            // A write-capable loader begins a persistence attempt before it
+            // fails. The attempt is pending and abort-aware: the handler's
+            // cancellation settles it as aborted. If the handler never cancels
+            // the load, the attempt reaches its commit path and the write
+            // counter below fails the assertion.
+            persistence = new Promise<"aborted" | "committed">((resolve) => {
+                if (!signal) {
+                    resolve("committed")
+                    return
+                }
+                if (signal.aborted) {
+                    resolve("aborted")
+                    return
+                }
+                signal.addEventListener("abort", () => resolve("aborted"), { once: true })
+                setTimeout(() => resolve("committed"), 10)
+            }).then((outcome) => {
+                if (outcome === "committed") {
+                    writes += 1
+                }
+            })
             throw new Error("write-capable load read failed")
         },
     })
     h.state.systemPromptTokens = 2_500
     const output = (await h.handler(input({ timeoutMinutes: 1 }), failWith)) as CompressResult
+    await persistence
 
     assert.equal(output.stopped, "timeout")
     assert.equal(output.before, 2_500, "carries the caller's nonzero verified baseline")
@@ -824,6 +849,7 @@ test("a write-capable load rejection after the deadline is aborted and returns t
     assert.equal(h.calls.load, 1)
     assert.equal(h.calls.run, 0)
     assert.equal(loadSignal?.aborted, true, "the failed load must be cancelled")
+    assert.equal(writes, 0, "the aborted persistence attempt must record zero writes")
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
     assert.equal((h.events.at(-1)?.data as CompressResult).stopped, "timeout")

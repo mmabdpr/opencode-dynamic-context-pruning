@@ -28,6 +28,7 @@ import {
     createSessionState,
     saveSessionState,
     type SessionState,
+    type StorageOptions,
     type WithParts,
 } from "../lib/state"
 import { countAllMessageTokens, countTokens } from "../lib/token-utils"
@@ -83,6 +84,43 @@ function logger(): any {
         error() {},
         saveContext: async () => {},
     }
+}
+
+/**
+ * Complete in-memory persistence adapter so unit tests never touch the real
+ * OpenCode storage directory. `writes` records every authoritative write.
+ */
+function memoryStorage(baseDir: string): {
+    storage: StorageOptions
+    files: Map<string, string>
+    writes: string[]
+} {
+    const files = new Map<string, string>()
+    const writes: string[] = []
+    const storage: StorageOptions = {
+        baseDir,
+        throwOnError: true,
+        io: {
+            existsSync: (path) => files.has(path),
+            mkdir: async () => {},
+            readFile: async (path) => {
+                const content = files.get(path)
+                if (content === undefined) {
+                    throw new Error(`ENOENT: ${path}`)
+                }
+                return content
+            },
+            writeFile: async (path, content) => {
+                writes.push(path)
+                files.set(path, content)
+            },
+            readdir: async (path) =>
+                [...files.keys()]
+                    .filter((file) => file.startsWith(`${path}/`))
+                    .map((file) => file.slice(path.length + 1)),
+        },
+    }
+    return { storage, files, writes }
 }
 
 function config(overrides: Record<string, any> = {}): any {
@@ -685,15 +723,17 @@ test("a range write that consumes an existing block subtracts its summary tokens
 test("a range writer that creates no block fails the round without a reload or chunk", async () => {
     const harness = createHarness({ maxWrites: 3 })
     const state = harness.target.state
+    const storage = memoryStorage("/mem/oob-no-block")
     let writerCalls = 0
+    let reloads = 0
+    let reloadsAtWrite = -1
     harness.host.legacyFor = (() => ({
         async execute() {
             writerCalls += 1
+            reloadsAtWrite = reloads
             return "Compressed messages."
         },
     })) as any
-
-    let reloads = 0
     const baseLoadTarget = harness.host.loadTarget
     harness.host.loadTarget = async (sessionID: string) => {
         reloads += 1
@@ -701,15 +741,24 @@ test("a range writer that creates no block fails the round without a reload or c
     }
 
     const childID = "child-no-block"
+    // The runner catches prompt errors and maps them to the same "failed"
+    // result this test expects, so resolve the tool rejection out to the test
+    // instead of asserting inside the runner.
+    const captured: {
+        rejection?: unknown
+        reloadsBeforeWrite?: number
+        reloadsAfterWrite?: number
+        writesAfter?: number
+    } = {}
     const session = {
         async create() {
             return { id: childID }
         },
         async prompt({ sessionID }: { sessionID: string }) {
             await harness.call("dcp_oob_read", { startRef: "@1@", endRef: "@3@" }, sessionID)
-            const reloadsBeforeWrite = reloads
-            await assert.rejects(
-                harness.call(
+            captured.reloadsBeforeWrite = reloads
+            try {
+                await harness.call(
                     "dcp_oob_compress",
                     {
                         topic: "No block",
@@ -718,15 +767,13 @@ test("a range writer that creates no block fails the round without a reload or c
                         summary: "short summary",
                     },
                     sessionID,
-                ),
-                /did not create a compression block/,
-            )
-            assert.equal(
-                reloads,
-                reloadsBeforeWrite + 1,
-                "only the pre-write load runs; the guard fails before the reload",
-            )
-            assert.equal(harness.runtime.runs.get(childID)?.writes, 0, "no chunk is counted")
+                )
+                captured.rejection = new Error("the blockless write unexpectedly succeeded")
+            } catch (error) {
+                captured.rejection = error
+                captured.reloadsAfterWrite = reloads
+                captured.writesAfter = harness.runtime.runs.get(childID)?.writes
+            }
             throw new Error("the blockless write must fail the round")
         },
         async wait() {},
@@ -749,11 +796,30 @@ test("a range writer that creates no block fails the round without a reload or c
         directory: "/tmp/project",
         instruction: "compress",
         cleanupTimeoutMs: 20,
+        storage: storage.storage,
     })
 
-    assert.equal(result.stopped, "failed")
+    assert.match(
+        String((captured.rejection as Error)?.message),
+        /did not create a compression block/,
+    )
     assert.equal(writerCalls, 1)
+    assert.ok(captured.reloadsBeforeWrite !== undefined)
+    assert.equal(
+        reloadsAtWrite,
+        (captured.reloadsBeforeWrite ?? 0) + 1,
+        "only the pre-write load runs before the writer",
+    )
+    assert.equal(captured.reloadsAfterWrite, reloadsAtWrite, "the guard fails before the reload")
+    assert.equal(captured.writesAfter, 0, "no chunk is counted")
+    assert.equal(result.stopped, "failed")
+    assert.equal(result.chunks, 0, "the failed round returns zero committed chunks")
     assert.equal(harness.runtime.runs.size, 0)
+    assert.equal(
+        storage.writes.length,
+        1,
+        "the cleanup save is observed through the in-memory adapter",
+    )
 })
 
 test("a successful write response reports the post-reload token projection", async () => {
@@ -762,11 +828,13 @@ test("a successful write response reports the post-reload token projection", asy
     run.rangeReads.set("@1@:@3@", buildTranscript(harness.target.messages, 0, 2))
     const baseLoadTarget = harness.host.loadTarget
     let loads = 0
+    let commitSnapshot: OobRun["committed"]
     harness.host.loadTarget = async (sessionID: string) => {
         loads += 1
         if (loads === 2) {
-            // The target gains content between the commit snapshot and the
-            // reload, so the pre-reload projection differs from the fresh one.
+            // Entry to the post-write reload: take a deep copy of the whole
+            // commit snapshot before the reload can mutate the target.
+            commitSnapshot = structuredClone(run.committed)
             harness.target.messages.push(message("m-extra", "user", 99, "extra ".repeat(200)))
         }
         return baseLoadTarget(sessionID)
@@ -785,13 +853,19 @@ test("a successful write response reports the post-reload token projection", asy
     )
     const projected = Number(/projectedContextTokens: (\d+)/.exec(output)![1])
     assert.equal(projected, expected.projectedContextTokens)
+    assert.ok(commitSnapshot, "the post-write reload must find a recorded commit")
+    assert.deepEqual(
+        run.committed,
+        commitSnapshot,
+        "the reload and tool response must not mutate the commit snapshot",
+    )
     assert.notEqual(
         run.lastProjectedTokens,
         expected.projectedContextTokens,
         "the commit snapshot must differ from the post-reload projection",
     )
     assert.equal(
-        run.committed?.tokens,
+        commitSnapshot?.tokens,
         run.lastProjectedTokens,
         "the timeout fallback keeps the commit-time projection",
     )
