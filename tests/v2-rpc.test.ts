@@ -28,7 +28,7 @@ import {
     type StorageOptions,
     type WithParts,
 } from "../lib/state"
-import { Logger } from "../lib/logger"
+import { Logger, type LoggerDependencies } from "../lib/logger"
 import {
     COMPRESS_PUBLIC_ERRORS,
     MAX_TIMEOUT_MINUTES,
@@ -1438,6 +1438,18 @@ function memoryPromptStore(): PromptStoreOptions {
     }
 }
 
+function memoryLogger(): LoggerDependencies {
+    return {
+        env: {},
+        homedir: () => "/mem/home",
+        existsSync: () => false,
+        mkdir: async () => {},
+        writeFile: async () => {},
+        now: () => new Date(0),
+        captureStack: () => [],
+    }
+}
+
 function pluginHarness(options: {
     directory: string
     workspaceID?: string
@@ -1464,6 +1476,7 @@ function pluginHarness(options: {
 }) {
     const configIo = options.config ?? memoryConfig()
     const promptStore = options.prompts ?? memoryPromptStore()
+    const logger = memoryLogger()
     const handlers: Record<string, (input: any, context: any) => Promise<any>> = {}
     const events: Array<{ name: string; data: any }> = []
     const created: string[] = []
@@ -1635,6 +1648,7 @@ function pluginHarness(options: {
         synthetics,
         prompts,
         promptStore,
+        logger,
         tools,
         commands,
         storage: options.storage ?? memory.storage,
@@ -1643,6 +1657,7 @@ function pluginHarness(options: {
         lockCalls,
         config: configIo,
         agentGets: () => agentGets,
+        sessionGets: () => [...getAttempts.values()].reduce((total, count) => total + count, 0),
     }
 }
 
@@ -1651,6 +1666,10 @@ function rpcCallContext() {
         signal: new AbortController().signal,
         error: (type: string, message: string, data: unknown) => ({ type, message, data }),
     }
+}
+
+function nextTick(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve))
 }
 
 test("the registered compress handler runs end to end and keeps raw text off the channel", async () => {
@@ -1726,6 +1745,7 @@ test("the registered compress handler runs end to end and keeps raw text off the
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
 
     try {
@@ -1864,6 +1884,7 @@ test("a write-capable load whose record id differs from the request is rejected"
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
 
     try {
@@ -1929,6 +1950,7 @@ test("the registered worker tools write through the injected storage", async () 
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         // Drive the real registered tool definitions from the worker's wait.
@@ -2026,6 +2048,7 @@ test("a worker write persistence failure is a typed RPC failure", async () => {
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         h.ctx.session.wait = async () => {
@@ -2154,6 +2177,7 @@ test("the compression loader reloads persisted state under the acquired lock", a
         lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         // Prime the shared cache with manual mode off.
@@ -2212,6 +2236,7 @@ test("a target that moves before the runner reload fails without saving either s
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2268,6 +2293,7 @@ test("a stalled runner target load returns a timeout partial and releases the lo
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = (await h.handlers.compress!(
@@ -2387,6 +2413,7 @@ test("a target that moves after a worker round fails without saving either state
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2418,6 +2445,7 @@ test("a target that moves during cleanup validation fails without saving", async
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2450,6 +2478,7 @@ test("a successful run does not reload the target after the lock is released", a
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2493,6 +2522,7 @@ test("cleanup verification failures fail closed without persisting", async () =>
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2524,6 +2554,7 @@ test("a registered cleanup validation timeout performs zero writes", async () =>
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2548,6 +2579,7 @@ test("a permission revocation on a runner reload performs zero writes", async ()
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2575,6 +2607,7 @@ test("a denial on a runner reload stays terminal even when cleanup allows", asyn
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2607,6 +2640,7 @@ test("a transient parentID on a runner reload denies the registered run", async 
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2640,6 +2674,7 @@ test("cleanup rejects a record whose id no longer matches the target", async () 
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2665,6 +2700,7 @@ test("cleanup rejects a record that now carries a parentID", async () => {
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2692,6 +2728,7 @@ test("cleanup rejects a record that revokes permission", async () => {
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const writesBefore = h.memory.writes.length
@@ -2764,6 +2801,7 @@ test("a real run falls back to the assistant agent when the session has none", a
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
@@ -2799,6 +2837,7 @@ test("a target workspace ID is accepted when the plugin has none", async () => {
         storage: h.storage,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
         lock: h.lock,
     })
     try {
@@ -2834,6 +2873,7 @@ test("both missing workspace IDs are accepted for a local dry run", async () => 
         storage: h.storage,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
         lock: h.lock,
     })
     try {
@@ -2880,6 +2920,7 @@ test("a local live run succeeds when no workspace ID is present", async () => {
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
@@ -2919,6 +2960,7 @@ test("a genuine workspace mismatch is rejected before planning with zero writes"
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
@@ -2964,6 +3006,7 @@ test("a directory mismatch is rejected before planning with zero writes", async 
             lock: h.lock,
             config: h.config.options,
             prompts: h.promptStore,
+            logger: h.logger,
         })
         try {
             const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
@@ -3008,6 +3051,7 @@ test("the /dcp-compress out-of-band path runs for a local session without worksp
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const host = getV2CommandHost(directory)
@@ -3059,6 +3103,7 @@ test("a second command OOB request fails closed before it can queue behind an ac
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const host = getV2CommandHost(directory)
@@ -3127,6 +3172,7 @@ test("a command OOB request whose shared lock is held is ignored without a run",
         lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const host = getV2CommandHost(directory)
@@ -3176,6 +3222,7 @@ test("an unexpected shared-lock failure propagates and starts no run", async () 
         lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const host = getV2CommandHost(directory)
@@ -3217,6 +3264,7 @@ test("snapshot and manual keep working for a target outside this workspace", asy
         config: h.config.options,
         lock: h.lock,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const before = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
@@ -3260,6 +3308,7 @@ test("a subagent target is denied before any worker starts", async () => {
         config: h.config.options,
         lock: h.lock,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
@@ -3310,6 +3359,7 @@ test("a subagent is denied from the validated record without a second lookup", a
         config: h.config.options,
         lock: h.lock,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
@@ -3365,6 +3415,7 @@ test("a failed production save reports the typed persistence failure", async () 
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
@@ -3419,6 +3470,7 @@ test("the dry-run planner covers agent and permission fallbacks", async () => {
         config: h.config.options,
         lock: h.lock,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
@@ -3445,6 +3497,7 @@ test("a target without a selected agent is rejected before planning", async () =
         config: h.config.options,
         lock: h.lock,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
@@ -3468,6 +3521,7 @@ test("a target without a location is rejected before planning", async () => {
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
@@ -3506,6 +3560,7 @@ test("the registered handler applies deny and ask compress rules to a dry-run pl
             config: h.config.options,
             lock: h.lock,
             prompts: h.promptStore,
+            logger: h.logger,
         })
         try {
             const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
@@ -3543,6 +3598,7 @@ test("a config-level deny is reflected in a dry-run plan", async () => {
         config: h.config.options,
         lock: h.lock,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
@@ -3591,6 +3647,7 @@ test("the registered command dispatch runs OOB through the same session adapter"
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const command = h.commands.get("dcp")
@@ -3627,6 +3684,468 @@ test("the registered command dispatch runs OOB through the same session adapter"
         assert.deepEqual(h.removed, h.created)
         assert.equal(h.lockCalls.acquire, 2, "each entry point takes exactly one lock")
         assert.equal(h.lockCalls.release, 2)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a native command request fails closed while the shared lock is held", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_lock_held"
+    const calls = { acquire: 0, release: 0 }
+    let held = true
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            calls.acquire += 1
+            if (held) {
+                throw new OobLockedError("held by another process", id, `/mem/locks/${id}.lock`)
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata: {
+                    sessionID: id,
+                    runId: "run-native",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                heartbeat: async () => true,
+                release: async () => {
+                    calls.release += 1
+                    held = false
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        assert.equal(held, true, "another holder must keep the shared lock")
+        assert.equal(h.created.length, 0, "the rejected request must not start a run")
+        assert.equal(h.sessionGets(), 0, "the rejected request must not load the target")
+        assert.equal(h.memory.writes.length, 0, "the rejected request must not write")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the already-running notice must be sent",
+        )
+
+        // The gate was released, so a retry once the holder is gone starts
+        // exactly one run and releases the shared lock exactly once.
+        held = false
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        assert.equal(h.created.length, 1)
+        assert.equal(calls.acquire, 2)
+        assert.equal(calls.release, 1)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("two rapid native command requests cannot both queue a run", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_rapid"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        // Stall the first request in its load, before it can reach any run, so
+        // the second request would queue behind it if admission happened late.
+        const originalAgentGet = h.ctx.agent.get
+        let releaseLoad!: () => void
+        const loadGate = new Promise<void>((resolve) => {
+            releaseLoad = resolve
+        })
+        let loadStalled = false
+        h.ctx.agent.get = async (input: { agentID: string }) => {
+            loadStalled = true
+            await loadGate
+            return originalAgentGet(input)
+        }
+        const first = command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        while (!loadStalled) await nextTick()
+        const second = command.execute({
+            sessionID,
+            prompt: { text: "compress --oob focus B" },
+            delivery: "prompt",
+        })
+        let secondResolved = false
+        void second.then(() => {
+            secondResolved = true
+        })
+        for (let tick = 0; tick < 10; tick += 1) await nextTick()
+        assert.equal(secondResolved, true, "the second request must fail closed without queueing")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the second request must announce the already-running notice",
+        )
+        releaseLoad()
+        await first
+        assert.equal(h.created.length, 1, "only the first request may run")
+        assert.equal(h.lockCalls.acquire, 1, "the admitted run acquires the lock once")
+        assert.equal(h.lockCalls.release, 1, "the admitted run releases the lock once")
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a non-compression native command does not take the shared OOB lock", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_help"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "help" },
+            delivery: "prompt",
+        })
+        assert.equal(h.lockCalls.acquire, 0, "a non-compression command takes no OOB lock")
+        assert.equal(h.lockCalls.release, 0)
+        assert.ok(
+            !h.synthetics.some((notice) => notice.includes("DCP command failed")),
+            "the help command must not fail",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a native command releases its lock once when the queued body throws", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_body_throw"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        h.ctx.session.get = async () => {
+            throw new Error("session lookup exploded")
+        }
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        assert.equal(h.created.length, 0, "a failing load must not start a run")
+        assert.equal(h.lockCalls.acquire, 1, "the request acquires the lock before queueing")
+        assert.equal(h.lockCalls.release, 1, "the throwing body releases the lock exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("DCP command failed")),
+            "the load failure must be reported",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a normal compression command sends its manual trigger prompt", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_manual_prompt"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress" },
+            delivery: "prompt",
+        })
+        assert.equal(h.prompts.length, 1, "the manual trigger prompt must be sent")
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a native command holds its serial section and lock until the deferred reset settles", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_reset_gate"
+    const baseEntries = [
+        { id: "u-1", type: "user", text: "Investigate the cache", time: { created: 1 } },
+        {
+            id: "a-1",
+            type: "assistant",
+            content: [{ type: "text", text: "The cache is keyed by session id." }],
+            time: { created: 2 },
+        },
+    ]
+    let currentEntries: unknown[] = baseEntries
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? currentEntries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        currentEntries = [
+            ...baseEntries,
+            {
+                id: "cmp-1",
+                type: "compaction",
+                status: "completed",
+                content: [{ type: "text", text: "Compacted history." }],
+                time: { created: 50 },
+            },
+        ]
+        const statePath = join("/mem/dcp", `${sessionID}.json`)
+        const io = h.memory.storage.io!
+        const write = io.writeFile.bind(io)
+        let releaseReset!: () => void
+        const resetGate = new Promise<void>((resolve) => {
+            releaseReset = resolve
+        })
+        let resetStarted = false
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === statePath) {
+                const payload = JSON.parse(String(args[1])) as {
+                    prune?: { messages?: { blocksById?: Record<string, unknown> } }
+                    stats?: { totalPruneTokens?: number }
+                }
+                const blocks = Object.keys(payload.prune?.messages?.blocksById ?? {}).length
+                if (!resetStarted && blocks === 0 && (payload.stats?.totalPruneTokens ?? 0) === 0) {
+                    resetStarted = true
+                    await resetGate
+                }
+            }
+            return write(...args)
+        }
+
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        const pending = command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        while (!resetStarted) await nextTick()
+        // The run finishes independently of the deferred reset. Wait for its
+        // worker to be torn down so the section would otherwise resolve.
+        for (let tick = 0; tick < 5_000 && h.removed.length < 1; tick += 1) await nextTick()
+        assert.equal(h.removed.length, 1, "the worker run must finish")
+        for (let tick = 0; tick < 8; tick += 1) await nextTick()
+        assert.equal(h.lockCalls.release, 0, "the lock must stay held until the reset settles")
+
+        let snapshotResolved = false
+        const snapshot = h.handlers.snapshot!({ sessionID }, rpcCallContext()).then(() => {
+            snapshotResolved = true
+        })
+        for (let tick = 0; tick < 8; tick += 1) await nextTick()
+        assert.equal(
+            snapshotResolved,
+            false,
+            "the serial section must stay held until the reset settles",
+        )
+        releaseReset()
+        await pending
+        await snapshot
+        assert.equal(h.lockCalls.release, 1, "the lock is released once after the reset settles")
     } finally {
         await cleanup?.()
     }
@@ -3739,6 +4258,7 @@ test("permission revoked on the write-capable record performs zero writes", asyn
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
@@ -3782,6 +4302,7 @@ test("a target that becomes a subagent on the write-capable record is denied bef
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
@@ -3824,6 +4345,7 @@ test("snapshot during a live RPC run reports the user's manual mode, not the byp
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         let duringRun: { manualMode: boolean } | undefined
@@ -3875,6 +4397,7 @@ test("persistence during a run keeps a configured manual default of on", async (
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
@@ -3960,6 +4483,7 @@ test("the context hook settles an automatic save inside its serial section", asy
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
 
     try {
@@ -4044,6 +4568,7 @@ test("a failed final validation read is a typed failure with zero writes", async
             lock: h.lock,
             config: h.config.options,
             prompts: h.promptStore,
+            logger: h.logger,
         })
         try {
             const writesBefore = h.memory.writes.filter((path) => path === statePath).length
@@ -4081,6 +4606,7 @@ test("a failed final validation read is a typed failure with zero writes", async
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
     try {
         const output = await h.handlers.compress!(
@@ -4223,6 +4749,7 @@ test("a failed automatic save does not reject the context hook", async () => {
             lock: h.lock,
             config: h.config.options,
             prompts: h.promptStore,
+            logger: h.logger,
         })
 
         try {
@@ -4286,6 +4813,7 @@ test("the in-band compress tool publishes only after its automatic saves settle"
         lock: h.lock,
         config: h.config.options,
         prompts: h.promptStore,
+        logger: h.logger,
     })
 
     try {
@@ -4315,9 +4843,20 @@ test("the in-band compress tool publishes only after its automatic saves settle"
         io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
             if (args[0] === statePath) {
                 stateWrites += 1
-                // The first write is the compression finalize; the second is
-                // the deferred automatic save that precedes the tool save.
-                if (stateWrites === 2) {
+                // Identify the compaction-reset snapshot by its payload: the
+                // reset clears the blocks and stats before the range tool has
+                // committed anything. Gating by write order would gate the
+                // range finalize instead and make the assertion vacuous.
+                const payload = JSON.parse(String(args[1])) as {
+                    prune?: { messages?: { blocksById?: Record<string, unknown> } }
+                    stats?: { totalPruneTokens?: number }
+                }
+                const blocks = Object.keys(payload.prune?.messages?.blocksById ?? {}).length
+                if (
+                    !automaticStarted &&
+                    blocks === 0 &&
+                    (payload.stats?.totalPruneTokens ?? 0) === 0
+                ) {
                     automaticStarted = true
                     await automaticGate
                 }
@@ -4349,10 +4888,19 @@ test("the in-band compress tool publishes only after its automatic saves settle"
         while (!automaticStarted) {
             await new Promise((resolve) => setImmediate(resolve))
         }
-        assert.deepEqual(
-            h.memory.writes,
-            [statePath],
-            "the tool save must wait for the automatic save to settle",
+        // The range finalize is the second state write and does not depend on
+        // the deferred reset. Wait for it, then prove the final tool save has
+        // not even attempted a third write while the reset is still pending.
+        while (stateWrites < 2) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        for (let tick = 0; tick < 5; tick += 1) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        assert.equal(
+            stateWrites,
+            2,
+            "the tool save must wait for the compaction-reset save to settle",
         )
         releaseAutomatic()
         const output = await pending
@@ -4367,6 +4915,61 @@ test("the in-band compress tool publishes only after its automatic saves settle"
             prune: { messages: { blocksById: Record<string, unknown> } }
         }
         assert.equal(Object.keys(persisted.prune.messages.blocksById).length, 1)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("the snapshot report reads all-time stats through the injected storage", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_snapshot_stats"
+    const storage = memoryStorage()
+    storage.storage.baseDir = "/mem/stats-home"
+    await storage.storage.io!.mkdir("/mem/stats-home", { recursive: true })
+    storage.files.set(
+        join("/mem/stats-home", "all-time.json"),
+        JSON.stringify({
+            prune: { tools: {}, messages: { byMessageId: {}, blocksById: {} } },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 777_777 },
+        }),
+    )
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: storage.storage,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const output = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        assert.equal(
+            output.stats.allTime.totalTokens,
+            777_777,
+            "the report must aggregate the injected storage, not the real home",
+        )
     } finally {
         await cleanup?.()
     }
