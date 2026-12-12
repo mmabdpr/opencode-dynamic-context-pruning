@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { homedir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
+import { parse as parseJsonc } from "jsonc-parser"
 import {
     type ConfigContext,
     type ConfigOptions,
@@ -17,6 +18,7 @@ interface FakeState {
     homeDir: string
     files: Map<string, string>
     dirs: Set<string>
+    mkdirs: string[]
     writes: Array<{ path: string; content: string }>
     schedules: number[]
     toasts: unknown[]
@@ -35,6 +37,7 @@ function createState(
         homeDir: overrides.homeDir ?? "/home/tester",
         files: new Map(Object.entries(overrides.files ?? {})),
         dirs: new Set(overrides.dirs ?? []),
+        mkdirs: [],
         writes: [],
         schedules: [],
         toasts: [],
@@ -59,6 +62,7 @@ function buildOptions(state: FakeState, overrides: ConfigOptions = {}): ConfigOp
         exists: (path) => state.files.has(path) || state.dirs.has(path),
         stat: (path) => ({ isDirectory: () => state.dirs.has(path) }),
         mkdir: (path) => {
+            state.mkdirs.push(path)
             state.dirs.add(path)
         },
         schedule: (callback, delay) => {
@@ -352,6 +356,42 @@ test("getConfig creates the default global config and then loads it", () => {
 
     const second = getConfig(context, buildOptions(state))
     assert.equal(second.enabled, true)
+})
+
+test("getConfig writes the default config when the global config dir already exists", () => {
+    const state = createState({ dirs: ["/xdg/opencode"] })
+
+    const config = getConfig(buildContext(state), buildOptions(state))
+
+    assert.equal(config.enabled, true)
+    assert.deepEqual(state.mkdirs, [])
+    assert.equal(state.writes.length, 1)
+    assert.equal(state.writes[0]!.path, "/xdg/opencode/dcp.jsonc")
+    assert.match(state.writes[0]!.content, /"\$schema"/)
+})
+
+test("config files may use jsonc comments and trailing commas", () => {
+    const source = `{
+        // Keep the defaults except for the overrides below.
+        "debug": true,
+        "compress": { "permission": "allow", },
+    }`
+    const state = createState({ files: { "/xdg/opencode/dcp.jsonc": source } })
+    const parses: Array<{ text: string; allowTrailingComma: boolean }> = []
+    const options = buildOptions(state, {
+        parseJson: (text, errors, parseOptions) => {
+            parses.push({ text, allowTrailingComma: parseOptions.allowTrailingComma })
+            return parseJsonc(text, errors, parseOptions)
+        },
+    })
+
+    const config = getConfig(buildContext(state), options)
+
+    assert.equal(config.debug, true)
+    assert.equal(config.compress.permission, "allow")
+    assert.equal(parses.length, 1)
+    assert.equal(parses[0]!.text, source)
+    assert.equal(parses[0]!.allowTrailingComma, true)
 })
 
 test("getConfig merges a full global override", () => {
