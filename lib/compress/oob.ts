@@ -1604,17 +1604,65 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     // finally below so it covers every success and failure path.
     const lockHandle = await lock.tryAcquire(sessionID)
 
+    // If the heartbeat reports the lock was taken over, a suspended process
+    // must not resume compressing. Stop through the existing revoke/interrupt
+    // path exactly once and make the round wait return immediately.
+    let lockLost = false
+    let signalLockLost: (() => void) | undefined
+    const lockLostSignal = new Promise<{ kind: "lock-lost" }>((resolve) => {
+        signalLockLost = () => resolve({ kind: "lock-lost" })
+    })
+    function stopForLostLock(): void {
+        if (lockLost) {
+            return
+        }
+        lockLost = true
+        logger.warn("Out-of-band compression lock was taken over; stopping the run", {
+            sessionID,
+        })
+        if (activeRun) {
+            activeRun.status = "revoked"
+        }
+        const childID = activeChildID
+        if (childID) {
+            host.runtime.revoke(childID, "revoked")
+        }
+        signalLockLost?.()
+        if (childID) {
+            void Promise.resolve(session.interrupt?.({ sessionID: childID })).catch(
+                (error: any) => {
+                    logger.debug(
+                        "Failed to interrupt the out-of-band child after losing the lock",
+                        {
+                            error: error?.message ?? String(error),
+                        },
+                    )
+                },
+            )
+        }
+    }
+
     // Refresh the lease while the run is live. Prompting a child and loading
     // the target are unbounded, so without this a slow round or an OS suspend
     // could make a live holder look stale and let another process steal it.
     const heartbeatTimer = setInterval(
         () => {
-            void lockHandle.heartbeat().catch((error: any) => {
-                logger.debug("Failed to refresh the out-of-band compression lock", {
-                    sessionID,
-                    error: error?.message ?? String(error),
+            if (lockLost) {
+                return
+            }
+            void lockHandle
+                .heartbeat()
+                .then((stillHeld) => {
+                    if (!stillHeld) {
+                        stopForLostLock()
+                    }
                 })
-            })
+                .catch((error: any) => {
+                    logger.debug("Failed to refresh the out-of-band compression lock", {
+                        sessionID,
+                        error: error?.message ?? String(error),
+                    })
+                })
         },
         Math.max(1, input.lockHeartbeatIntervalMs ?? OOB_LOCK_HEARTBEAT_MS),
     )
@@ -1668,6 +1716,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         loaded.state.manualMode = "compress-pending"
 
         while (true) {
+            if (lockLost) {
+                stopped = "failed"
+                stopDetail = "the out-of-band compression lock was taken over by another process"
+                errorText = stopDetail
+                break
+            }
             if (totalWrites >= globalMaxWrites) {
                 stopped = "budget"
                 stopDetail =
@@ -1699,6 +1753,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 current.messages,
                 totalReclaimed,
             ).projectedContextTokens
+            if (lockLost) {
+                stopped = "failed"
+                stopDetail = "the out-of-band compression lock was taken over by another process"
+                errorText = stopDetail
+                break
+            }
             const roundId = `oob-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
             // Do not set parentID here. OpenCode treats a parentID child as a
@@ -1794,10 +1854,19 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
                     roundTimer = setTimeout(() => resolve({ kind: "timeout" }), remainingMs)
                 })
-                const outcome = await Promise.race([waitPromise, timeoutPromise])
+                const outcome = await Promise.race([waitPromise, timeoutPromise, lockLostSignal])
                 if (roundTimer) {
                     clearTimeout(roundTimer)
                     roundTimer = undefined
+                }
+
+                if (outcome.kind === "lock-lost") {
+                    run.status = "revoked"
+                    stopped = "failed"
+                    stopDetail =
+                        "the out-of-band compression lock was taken over by another process"
+                    errorText = stopDetail
+                    break
                 }
 
                 if (outcome.kind === "timeout") {

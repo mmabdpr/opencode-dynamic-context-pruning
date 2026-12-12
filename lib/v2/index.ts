@@ -1,6 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
 import { tool, type ToolDefinition } from "@opencode-ai/plugin"
-import { getConfig } from "../config"
 import { Logger } from "../logger"
 import { PromptStore } from "../prompts/store"
 import { createCompressMessageTool, createCompressRangeTool } from "../compress"
@@ -47,7 +46,11 @@ import {
     type OutOfBandToolHost,
 } from "../compress/oob"
 import { createOobGate, isCompressionCommand } from "../compress/oob-guard"
-import { createOobSessionLock, notifyIfOobLocked } from "../compress/oob-lock"
+import {
+    createOobSessionLock,
+    notifyIfOobLocked,
+    type OobNoticeSession,
+} from "../compress/oob-lock"
 import { rpc } from "./rpc"
 import { getPluginIdentity } from "../plugin-identity"
 import { registerV2CommandHost } from "./command-host"
@@ -58,7 +61,42 @@ export async function report(logger: Logger, text: string, sessionID?: string) {
     logger.debug("V2 report (display pending)", { sessionID, text })
 }
 
+export interface OobCommandRunDeps {
+    run: () => Promise<OutOfBandResult>
+    session: OobNoticeSession
+    sessionID: string
+    /** Called once the run settles; `completed` is false for an empty failure. */
+    onSettled: (completed: boolean) => void
+}
+
+/**
+ * Run an out-of-band command and translate a lost cross-process lock race into
+ * the existing already-running notice. Extracted (and exported) so the
+ * user-visible branch can be exercised without booting the whole plugin.
+ * Returns undefined when the notice was sent, otherwise the run result.
+ */
+export async function runOobCommandWithLockNotice(
+    deps: OobCommandRunDeps,
+): Promise<OutOfBandResult | undefined> {
+    let completed = false
+    try {
+        const result = await deps.run()
+        completed = !(result.stopped === "failed" && result.chunks === 0)
+        return result
+    } catch (error) {
+        if (await notifyIfOobLocked(error, deps.session, deps.sessionID, DCP_NOTICE_PREFIX)) {
+            return
+        }
+        throw error
+    } finally {
+        deps.onSettled(completed)
+    }
+}
+
 export async function setup(ctx: Plugin.Context) {
+    // Loaded lazily so importing this module (for example in unit tests of the
+    // command seam) does not eagerly parse configuration or resolver plugins.
+    const { getConfig } = await import("../config")
     const warnings = {
         tui: {
             showToast: async (input: { body: { message: string } }) => {
@@ -424,36 +462,23 @@ export async function setup(ctx: Plugin.Context) {
             })
             return
         }
-        let completed = false
-        try {
-            const result = await runOutOfBandAgent({
-                session: ctx.session as any,
-                host: oobHost,
-                state: input.state,
-                messages: input.messages,
-                sessionID: input.sessionID,
-                directory: ctx.location.directory,
-                instruction: input.instruction,
-                onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
-                onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
-            })
-            completed = !(result.stopped === "failed" && result.chunks === 0)
-            return result
-        } catch (error) {
-            if (
-                await notifyIfOobLocked(
-                    error,
-                    ctx.session as any,
-                    input.sessionID,
-                    DCP_NOTICE_PREFIX,
-                )
-            ) {
-                return
-            }
-            throw error
-        } finally {
-            entry.release(completed)
-        }
+        return runOobCommandWithLockNotice({
+            run: () =>
+                runOutOfBandAgent({
+                    session: ctx.session as any,
+                    host: oobHost,
+                    state: input.state,
+                    messages: input.messages,
+                    sessionID: input.sessionID,
+                    directory: ctx.location.directory,
+                    instruction: input.instruction,
+                    onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
+                    onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
+                }),
+            session: ctx.session as any,
+            sessionID: input.sessionID,
+            onSettled: (completed) => entry.release(completed),
+        })
     }
 
     await ctx.tool.transform((editor) => {

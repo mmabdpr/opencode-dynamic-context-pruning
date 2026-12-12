@@ -14,6 +14,12 @@ import { join } from "node:path"
  * that cannot create it fails closed; it never queues. Inside the mutex the
  * lock is re-read and re-verified, so a stale decision taken from an earlier
  * read can never remove a lock another process acquired in the meantime.
+ *
+ * The mutex is itself crash-recoverable: it carries the owner's runId, pid,
+ * hostname and creation time, and is treated as stale when the same-host pid
+ * is dead or its file mtime is older than a short mutex lease. A stale mutex
+ * is moved aside, re-verified and unlinked before the create is retried, so a
+ * process killed mid-compression cannot wedge the session forever.
  */
 
 /**
@@ -27,8 +33,17 @@ import { join } from "node:path"
 export const OOB_LOCK_LEASE_MS = 60 * 60 * 1000
 export const OOB_LOCK_HEARTBEAT_MS = Math.floor(OOB_LOCK_LEASE_MS / 3)
 
+/**
+ * How long a `.reclaim` mutex may exist before it is considered abandoned.
+ * The mutex is only held across a handful of local filesystem calls, so this
+ * is orders of magnitude above the normal hold time while still recovering
+ * quickly from a crash. A dead same-host pid is recovered immediately.
+ */
+export const OOB_MUTEX_LEASE_MS = 45 * 1000
+
 const MAX_ACQUIRE_ATTEMPTS = 5
 const MAX_MUTEX_ATTEMPTS = 20
+const RELEASE_MUTEX_ATTEMPTS = 60
 const MUTEX_RETRY_MS = 5
 
 export type OobLockMetadata = {
@@ -57,12 +72,16 @@ export interface OobLockOptions {
     pid?: () => number
     hostname?: () => string
     leaseMs?: number
+    /** Abandoned `.reclaim` mutex lease; defaults to OOB_MUTEX_LEASE_MS. */
+    mutexLeaseMs?: number
     /** Process liveness probe; defaults to signal 0 on the same host. */
     isProcessAlive?: (pid: number) => boolean
     /** Environment lookup used for the default directory. */
     env?: (name: string) => string | undefined
     /** Delay between mutex attempts; injected so tests stay synchronous. */
     sleep?: (ms: number) => Promise<void>
+    /** Best-effort diagnostics; release failures are otherwise swallowed. */
+    onWarning?: (message: string, detail: Record<string, unknown>) => void
 }
 
 export class OobLockedError extends Error {
@@ -287,10 +306,12 @@ interface LockContext {
     mutexPath: string
     sessionID: string
     leaseMs: number
+    mutexLeaseMs: number
     hostname: string
     isProcessAlive: (pid: number) => boolean
     now: () => number
     sleep: (ms: number) => Promise<void>
+    onWarning?: (message: string, detail: Record<string, unknown>) => void
 }
 
 type LockVerdict =
@@ -345,27 +366,103 @@ async function judgeLock(context: LockContext, existing: ExistingLock): Promise<
 }
 
 /**
- * Create the reclaim mutex. `wx` makes this an atomic test-and-set: exactly one
- * contender wins the right to inspect and mutate the lock.
+ * Decide whether an existing `.reclaim` mutex belongs to a crashed process.
+ * A same-host pid that is no longer alive is definitive. Otherwise the mutex
+ * itself carries a short lease so a process that died before its pid could be
+ * probed (or a foreign host that crashed) does not wedge the session forever.
  */
-async function enterMutex(context: LockContext, owner: OobLockMetadata): Promise<boolean> {
-    try {
-        await context.fileSystem.writeFile(context.mutexPath, JSON.stringify(owner), {
-            flag: "wx",
-        })
+async function mutexIsStale(context: LockContext, existing: ExistingLock): Promise<boolean> {
+    if (
+        existing.metadata &&
+        existing.metadata.hostname === context.hostname &&
+        !context.isProcessAlive(existing.metadata.pid)
+    ) {
         return true
+    }
+    const mtimeMs = await statMtime(context.fileSystem, context.mutexPath)
+    if (mtimeMs === undefined) {
+        return true
+    }
+    return context.now() - mtimeMs > context.mutexLeaseMs
+}
+
+/**
+ * Remove a mutex judged stale, verifying the bytes we inspected are the bytes
+ * we moved. The path is absent between the rename and the retried create, so
+ * another contender may win the create; that is safe because only one of the
+ * two `wx` creates can succeed. A live mutex that replaced the stale one in the
+ * meantime is restored when the path is free and never overwritten.
+ */
+async function removeStaleMutex(
+    context: LockContext,
+    existing: ExistingLock,
+    owner: OobLockMetadata,
+): Promise<void> {
+    const movedPath = `${context.mutexPath}.stale.${owner.runId}.${randomUUID()}`
+    try {
+        await context.fileSystem.rename(context.mutexPath, movedPath)
     } catch (error) {
-        if (errorCode(error) === "EEXIST") {
-            return false
+        if (errorCode(error) === "ENOENT") {
+            return
         }
         throw error
+    }
+
+    let moved: string
+    try {
+        moved = await context.fileSystem.readFile(movedPath, "utf8")
+    } catch {
+        return
+    }
+    if (moved !== existing.raw) {
+        const current = await readExisting(context.fileSystem, context.mutexPath)
+        if (!current) {
+            try {
+                await context.fileSystem.rename(movedPath, context.mutexPath)
+            } catch {
+                // A contender already created a new mutex; leave it in place.
+            }
+        } else {
+            try {
+                await context.fileSystem.unlink(movedPath)
+            } catch {
+                // The newer mutex wins; the moved copy is harmless.
+            }
+        }
+        return
+    }
+
+    try {
+        await context.fileSystem.unlink(movedPath)
+    } catch {
+        // Best effort; a leftover tombstone is inert and never reused.
     }
 }
 
 /**
- * Remove the mutex. Best effort: a leaked mutex fails future takeovers closed
- * instead of risking a second live holder. The mutex is only held across a few
- * local filesystem calls, so a crash inside the window is already exceptional.
+ * Create the reclaim mutex. `wx` makes this an atomic test-and-set: exactly one
+ * contender wins the right to inspect and mutate the lock. If a crashed owner
+ * left a stale mutex behind, it is removed and the create retried once; the
+ * caller's bounded retry loop handles further contention.
+ */
+async function enterMutex(context: LockContext, owner: OobLockMetadata): Promise<boolean> {
+    if (await createExclusive(context.fileSystem, context.mutexPath, owner)) {
+        return true
+    }
+    const existing = await readExisting(context.fileSystem, context.mutexPath)
+    if (!existing) {
+        return false
+    }
+    if (!(await mutexIsStale(context, existing))) {
+        return false
+    }
+    await removeStaleMutex(context, existing, owner)
+    return createExclusive(context.fileSystem, context.mutexPath, owner)
+}
+
+/**
+ * Remove the mutex. Best effort: a failed unlink only delays the next
+ * contender until the mutex lease expires. Stale mutexes are recovered.
  */
 async function leaveMutex(context: LockContext): Promise<void> {
     try {
@@ -376,45 +473,9 @@ async function leaveMutex(context: LockContext): Promise<void> {
 }
 
 /**
- * Move the lock aside and verify the bytes are still the ones inspected before
- * deleting them. The mutex makes this redundant for cooperating processes, but
- * it keeps the invariant explicit: never unlink a file that may now be owned
- * by another run. On a mismatch the foreign lock is restored when the path is
- * free, otherwise the newer lock wins and the moved file is dropped.
- */
-async function removeVerified(
-    context: LockContext,
-    existing: ExistingLock,
-    tombstone: string,
-    message: string,
-): Promise<boolean> {
-    try {
-        await context.fileSystem.rename(context.lockPath, tombstone)
-    } catch (error) {
-        if (errorCode(error) === "ENOENT") {
-            return false
-        }
-        throw error
-    }
-
-    const moved = await context.fileSystem.readFile(tombstone, "utf8")
-    if (moved !== existing.raw) {
-        const current = await readExisting(context.fileSystem, context.lockPath)
-        if (current) {
-            await context.fileSystem.unlink(tombstone)
-        } else {
-            await context.fileSystem.rename(tombstone, context.lockPath)
-        }
-        throw new OobLockedError(message, context.sessionID, context.lockPath, existing.metadata)
-    }
-
-    await context.fileSystem.unlink(tombstone)
-    return true
-}
-
-/**
  * Inspect the lock again while holding the mutex, then remove it only when it
- * is still stale. A lock that became live (or was replaced) fails closed.
+ * is still stale. Because every mutation runs under the mutex and the path is
+ * never renamed away, the bytes we verified cannot change before the unlink.
  */
 async function reclaimStale(
     context: LockContext,
@@ -447,13 +508,15 @@ async function reclaimStale(
                 verdict.holder,
             )
         }
-        const removed = await removeVerified(
-            context,
-            current,
-            `${context.lockPath}.stale.${owner.runId}`,
-            `An out-of-band compression lock changed while being reclaimed for session ${context.sessionID}.`,
-        )
-        return removed ? "removed" : "gone"
+        try {
+            await context.fileSystem.unlink(context.lockPath)
+            return "removed"
+        } catch (error) {
+            if (errorCode(error) === "ENOENT") {
+                return "gone"
+            }
+            throw error
+        }
     } finally {
         await leaveMutex(context)
     }
@@ -468,8 +531,9 @@ async function withMutex<T>(
     context: LockContext,
     owner: OobLockMetadata,
     action: () => Promise<T>,
+    attempts = MAX_MUTEX_ATTEMPTS,
 ): Promise<T | undefined> {
-    for (let attempt = 0; attempt < MAX_MUTEX_ATTEMPTS; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
         if (await enterMutex(context, owner)) {
             try {
                 return await action()
@@ -531,32 +595,33 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
             }
             held = false
             try {
-                await withMutex(context, metadata, async () => {
-                    const tombstone = `${lockPath}.released.${metadata.runId}`
-                    try {
-                        await fileSystem.rename(lockPath, tombstone)
-                    } catch (error) {
-                        if (errorCode(error) === "ENOENT") {
-                            return
-                        }
-                        throw error
-                    }
-                    const moved = toMetadata(
-                        parseJson(await fileSystem.readFile(tombstone, "utf8")),
-                    )
-                    if (!moved || moved.runId !== metadata.runId) {
-                        // A foreign lock was moved by mistake: restore it when
-                        // the path is free, otherwise leave the newer owner.
+                const released = await withMutex(
+                    context,
+                    metadata,
+                    async () => {
                         const current = await readExisting(fileSystem, lockPath)
-                        if (current) {
-                            await fileSystem.unlink(tombstone)
-                        } else {
-                            await fileSystem.rename(tombstone, lockPath)
+                        if (!owns(current)) {
+                            // The lock was taken over or removed by another run;
+                            // never touch a foreign live lock.
+                            return true
                         }
-                        return
-                    }
-                    await fileSystem.unlink(tombstone)
-                })
+                        try {
+                            await fileSystem.unlink(lockPath)
+                        } catch (error) {
+                            if (errorCode(error) !== "ENOENT") {
+                                throw error
+                            }
+                        }
+                        return true
+                    },
+                    RELEASE_MUTEX_ATTEMPTS,
+                )
+                if (!released) {
+                    context.onWarning?.(
+                        "Failed to release the out-of-band compression lock: the reclaim mutex stayed busy",
+                        { sessionID: metadata.sessionID, lockPath },
+                    )
+                }
             } catch {
                 // Releasing must never mask the compression result. A failed
                 // release leaves a lock that dead-pid or lease recovery clears.
@@ -573,8 +638,10 @@ export function createOobSessionLock(options: OobLockOptions = {}): OobSessionLo
     const pid = options.pid ?? (() => process.pid)
     const hostname = options.hostname ?? (() => osHostname())
     const leaseMs = Math.max(1, options.leaseMs ?? OOB_LOCK_LEASE_MS)
+    const mutexLeaseMs = Math.max(1, options.mutexLeaseMs ?? OOB_MUTEX_LEASE_MS)
     const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive
     const sleep = options.sleep ?? defaultSleep
+    const onWarning = options.onWarning
 
     return {
         directory,
@@ -595,10 +662,12 @@ export function createOobSessionLock(options: OobLockOptions = {}): OobSessionLo
                 mutexPath: `${lockPath}.reclaim`,
                 sessionID,
                 leaseMs,
+                mutexLeaseMs,
                 hostname: hostname(),
                 isProcessAlive,
                 now,
                 sleep,
+                onWarning,
             }
             await fileSystem.mkdir(directory, { recursive: true })
 
