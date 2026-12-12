@@ -832,13 +832,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         }
                     }
                     // The runner must not release the real handle: this frame
-                    // owns exactly-once release in the finally below.
+                    // owns exactly-once release in the finally below. Delegating
+                    // the other members keeps them unchanged by this branch.
                     const runnerHandle: OobLockHandle = {
-                        sessionID: lockHandle.sessionID,
-                        lockPath: lockHandle.lockPath,
-                        metadata: lockHandle.metadata,
-                        isHeld: () => lockHandle.isHeld(),
-                        heartbeat: () => lockHandle.heartbeat(),
+                        ...lockHandle,
                         release: async () => {},
                     }
                     return runAdmittedOutOfBandCommand({
