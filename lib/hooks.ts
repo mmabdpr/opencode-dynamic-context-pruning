@@ -193,6 +193,52 @@ export interface CommandHost {
     }) => Promise<void>
 }
 
+interface CommandPromptInput {
+    path: { id: string }
+    body: { parts: Array<{ text: string }> }
+}
+
+/**
+ * Adapt command output from the legacy writable `session.prompt` shape onto a
+ * synthetic host message. Command handlers always pass a session id and a
+ * non-empty list of text parts, so the prompt shape is required rather than
+ * defensively parsed.
+ */
+export function createHostCommandClient(
+    client: any,
+    sendMessage: NonNullable<CommandHost["sendMessage"]>,
+) {
+    return {
+        ...client,
+        session: {
+            ...client.session,
+            prompt: async (promptInput: CommandPromptInput) => {
+                const text = promptInput.body.parts.map((part) => part.text).join("\n")
+                if (!text) {
+                    return
+                }
+                await sendMessage({
+                    sessionID: promptInput.path.id,
+                    text,
+                    description: "DCP command output",
+                })
+            },
+        },
+    }
+}
+
+/**
+ * Manual trigger handlers always return a prompt, but the command module types
+ * the result as nullable. Keep the defensive rejection and exercise both
+ * outcomes directly instead of suppressing the branch.
+ */
+export function requireManualTriggerPrompt(prompt: string | null): string {
+    if (!prompt) {
+        throw new Error("__DCP_MANUAL_TRIGGER_BLOCKED__")
+    }
+    return prompt
+}
+
 export function createCommandExecuteHandler(
     client: any,
     state: SessionState,
@@ -238,31 +284,7 @@ export function createCommandExecuteHandler(
             const subArgs = isCompressCommand ? args : args.slice(1)
 
             const displayClient = host?.sendMessage
-                ? {
-                      ...client,
-                      session: {
-                          /* c8 ignore next -- the command client always has a session */
-                          ...(client.session ?? {}),
-                          prompt: async (promptInput: any) => {
-                              /* c8 ignore next -- sendIgnoredMessage always supplies body.parts */
-                              const text = (promptInput?.body?.parts ?? [])
-                                  /* c8 ignore next -- every injected part carries string text */
-                                  .map((part: any) => part?.text ?? "")
-                                  .join("\n")
-                              /* c8 ignore next -- command handlers never send an empty message */
-                              if (!text) return
-                              await host.sendMessage!({
-                                  /* c8 ignore next 4 -- sendIgnoredMessage always supplies path.id */
-                                  sessionID:
-                                      promptInput?.path?.id ??
-                                      promptInput?.path?.sessionID ??
-                                      input.sessionID,
-                                  text,
-                                  description: "DCP command output",
-                              })
-                          },
-                      },
-                  }
+                ? createHostCommandClient(client, host.sendMessage)
                 : client
 
             const commandCtx = {
@@ -373,11 +395,9 @@ export function createCommandExecuteHandler(
                     return
                 }
 
-                const prompt = await handleManualTriggerCommand(commandCtx, "compress", instruction)
-                /* c8 ignore next 3 -- handleManualTriggerCommand always returns a prompt */
-                if (!prompt) {
-                    throw new Error("__DCP_MANUAL_TRIGGER_BLOCKED__")
-                }
+                const prompt = requireManualTriggerPrompt(
+                    await handleManualTriggerCommand(commandCtx, "compress", instruction),
+                )
 
                 state.manualMode = "compress-pending"
                 state.pendingManualTrigger = {

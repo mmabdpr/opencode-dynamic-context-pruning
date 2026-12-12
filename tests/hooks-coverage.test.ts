@@ -11,8 +11,10 @@ import {
     createChatMessageTransformHandler,
     createCommandExecuteHandler,
     createEventHandler,
+    createHostCommandClient,
     createSystemPromptHandler,
     createTextCompleteHandler,
+    requireManualTriggerPrompt,
 } from "../lib/hooks"
 import { Logger } from "../lib/logger"
 import { createSessionState, type SessionState, type WithParts } from "../lib/state"
@@ -348,6 +350,41 @@ test("command execute routes output through host.sendMessage when provided", asy
     assert.ok(sent[0].text.length > 0)
 })
 
+test("host command client joins text parts and forwards the prompt session id", async () => {
+    const sent: any[] = []
+    const displayClient = createHostCommandClient({ session: { marker: true } }, async (input) => {
+        sent.push(input)
+    })
+    assert.equal(displayClient.session.marker, true)
+
+    await displayClient.session.prompt({
+        path: { id: "session-9" },
+        body: { parts: [{ text: "first" }, { text: "second" }] },
+    })
+
+    assert.deepEqual(sent, [
+        {
+            sessionID: "session-9",
+            text: "first\nsecond",
+            description: "DCP command output",
+        },
+    ])
+})
+
+test("host command client skips an empty prompt instead of sending a blank message", async () => {
+    const sent: any[] = []
+    const displayClient = createHostCommandClient({ session: {} }, async (input) => {
+        sent.push(input)
+    })
+
+    await displayClient.session.prompt({
+        path: { id: "session-1" },
+        body: { parts: [{ text: "" }] },
+    })
+
+    assert.deepEqual(sent, [])
+})
+
 test("command execute accepts a raw message array response", async () => {
     const { client, calls } = createClient({ messagesResponse: [] })
     const handler = createCommandExecuteHandler(
@@ -437,6 +474,14 @@ test("command execute returns when the effective permission is deny", async () =
 
     assert.equal(calls.prompts.length, 0)
     assert.deepEqual(output.parts, [])
+})
+
+test("manual trigger prompt resolver returns the command prompt", () => {
+    assert.equal(requireManualTriggerPrompt("compress now"), "compress now")
+})
+
+test("manual trigger prompt resolver rejects a missing prompt", () => {
+    assert.throws(() => requireManualTriggerPrompt(null), /__DCP_MANUAL_TRIGGER_BLOCKED__/)
 })
 
 test("command execute prepares a manual compress trigger for dcp-compress", async () => {
