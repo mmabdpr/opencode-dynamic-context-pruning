@@ -1,0 +1,336 @@
+import type { PluginConfig } from "../config"
+import { compressPermission } from "../compress-permission"
+import {
+    OOB_DEFAULT_INSTRUCTION,
+    OOB_WALL_CLOCK_MS,
+    projectContextTokens,
+    type OutOfBandAgentInput,
+    type OutOfBandResult,
+    type OutOfBandRuntime,
+    type OutOfBandSessionApi,
+    type OutOfBandToolHost,
+} from "../compress/oob"
+import { isOobLockedError, type OobLockHandle, type OobSessionLock } from "../compress/oob-lock"
+import type { SessionState, WithParts } from "../state"
+import type {
+    CompressErrorEvent,
+    CompressInput,
+    CompressPlan,
+    CompressProgressEvent,
+    CompressResult,
+    CompressRoundEvent,
+} from "./rpc"
+
+/**
+ * The Node timer limit in minutes. A caller can pass any number, but the RPC
+ * handler owns the deadline, so it must stay inside `setTimeout`'s range.
+ */
+export const MAX_TIMEOUT_MINUTES = Math.floor(2_147_483_647 / 60_000)
+const DEFAULT_TIMEOUT_MINUTES = OOB_WALL_CLOCK_MS / 60_000
+
+export function normalizeTimeoutMinutes(value: number | undefined): number {
+    if (value === undefined || !Number.isFinite(value) || value <= 0) {
+        return DEFAULT_TIMEOUT_MINUTES
+    }
+    return Math.min(value, MAX_TIMEOUT_MINUTES)
+}
+
+/**
+ * Error messages cross a process boundary and may embed URLs or provider
+ * credentials. Redact userinfo and common secret assignments before streaming
+ * an error event back to the caller.
+ */
+export function safeErrorMessage(error: unknown): string {
+    const raw = error instanceof Error ? error.message : String(error)
+    return raw
+        .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1***@")
+        .replace(
+            /\b(password|token|secret|authorization|api[_-]?key)\b(\s*[=:]\s*)\S+/gi,
+            "$1$2***",
+        )
+        .slice(0, 1000)
+}
+
+export interface CompressEvents {
+    compressProgress: CompressProgressEvent
+    compressRound: CompressRoundEvent
+    compressResult: CompressResult
+    compressError: CompressErrorEvent
+}
+
+export type CompressEventName = keyof CompressEvents
+export type CompressEmit = <Name extends CompressEventName>(
+    name: Name,
+    data: CompressEvents[Name],
+) => Promise<void>
+
+export type CompressFailureType = "alreadyRunning" | "permissionDenied" | "runFailed"
+
+export type CompressFail<Failure> = (
+    type: CompressFailureType,
+    message: string,
+    data: { sessionID: string },
+) => Failure
+
+export interface CompressRunRound {
+    runId: string
+    childSessionID: string
+}
+
+export interface CompressRunInput {
+    sessionID: string
+    state: SessionState
+    messages: WithParts[]
+    instruction: string
+    timeoutMs: number
+    lock: OobSessionLock
+    onChildSessionCreated: (childSessionID: string) => void
+    onChildSessionRemoved: (childSessionID: string) => void
+    onRound: (round: CompressRunRound) => Promise<void> | void
+}
+
+export type RunOutOfBandAgent = (input: OutOfBandAgentInput) => Promise<OutOfBandResult>
+
+export interface OutOfBandRunAdapterDeps {
+    run: RunOutOfBandAgent
+    session: OutOfBandSessionApi
+    host: OutOfBandToolHost
+    runtime: OutOfBandRuntime
+    directory: string
+}
+
+/**
+ * Bind the RPC request to the plugin's own agent runner. The host's runtime is
+ * wrapped only to forward round start events; every tool call still resolves
+ * through the runtime the V2 tools are bound to.
+ */
+export function createOutOfBandRunAdapter(
+    deps: OutOfBandRunAdapterDeps,
+): (input: CompressRunInput) => Promise<OutOfBandResult> {
+    return (input) =>
+        deps.run({
+            session: deps.session,
+            host: {
+                ...deps.host,
+                runtime: createRoundObservingRuntime(deps.runtime, input.onRound),
+            },
+            state: input.state,
+            messages: input.messages,
+            sessionID: input.sessionID,
+            directory: deps.directory,
+            instruction: input.instruction,
+            timeoutMs: input.timeoutMs,
+            lock: input.lock,
+            onChildSessionCreated: input.onChildSessionCreated,
+            onChildSessionRemoved: input.onChildSessionRemoved,
+        })
+}
+
+export interface CompressRpcDeps {
+    config: PluginConfig
+    load: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
+    lock: OobSessionLock
+    run: (input: CompressRunInput) => Promise<OutOfBandResult>
+    persist: (state: SessionState) => Promise<void>
+    emit: CompressEmit
+    onChildSessionCreated: (childSessionID: string) => void
+    onChildSessionRemoved: (childSessionID: string) => void
+}
+
+/**
+ * Report each registered worker round without replacing the shared runtime.
+ * The wrapper delegates every operation to the plugin runtime the V2 tools are
+ * bound to, so child tool calls keep resolving their run.
+ */
+export function createRoundObservingRuntime(
+    runtime: OutOfBandRuntime,
+    onRound: (round: CompressRunRound) => Promise<void> | void,
+): OutOfBandRuntime {
+    return {
+        runs: runtime.runs,
+        register(run) {
+            runtime.register(run)
+            try {
+                void onRound({ runId: run.runId, childSessionID: run.childSessionID })
+            } catch {
+                // Progress reporting must never break the run itself.
+            }
+        },
+        revoke(childSessionID, status) {
+            runtime.revoke(childSessionID, status)
+        },
+        findActiveForTarget(targetSessionID) {
+            return runtime.findActiveForTarget(targetSessionID)
+        },
+    }
+}
+
+/**
+ * The handler owns the real lock handle. The run sees a pass-through whose
+ * release is a no-op, so the lock is released exactly once in the outer
+ * finally after the run, persistence, and result emission have settled.
+ */
+export function createHeldLock(directory: string, handle: OobLockHandle): OobSessionLock {
+    const held: OobLockHandle = {
+        sessionID: handle.sessionID,
+        lockPath: handle.lockPath,
+        metadata: handle.metadata,
+        isHeld: () => handle.isHeld(),
+        heartbeat: () => handle.heartbeat(),
+        release: async () => {},
+    }
+    return {
+        directory,
+        tryAcquire: async () => held,
+    }
+}
+
+function resultFor(sessionID: string, result: OutOfBandResult): CompressResult {
+    return {
+        sessionID,
+        dryRun: false,
+        stopped: result.stopped,
+        chunks: result.chunks,
+        rounds: result.rounds,
+        before: result.before,
+        after: result.after,
+        blocks: result.blocks,
+        blocksBefore: result.blocksBefore,
+        runId: result.runId,
+        childSessionID: result.childSessionID,
+    }
+}
+
+export function createCompressRpcHandler(deps: CompressRpcDeps) {
+    return async function compress<Failure>(
+        input: CompressInput,
+        fail: CompressFail<Failure>,
+    ): Promise<CompressResult | Failure> {
+        const sessionID = input.sessionID
+        const instruction =
+            input.instruction && input.instruction.trim()
+                ? input.instruction
+                : OOB_DEFAULT_INSTRUCTION
+        const timeoutMinutes = normalizeTimeoutMinutes(input.timeoutMinutes)
+        let loaded: { state: SessionState; messages: WithParts[] }
+        try {
+            loaded = await deps.load(sessionID)
+        } catch (error) {
+            const message = safeErrorMessage(error)
+            await deps.emit("compressError", { sessionID, code: "run-failed", message })
+            return fail("runFailed", message, { sessionID })
+        }
+        const { state, messages } = loaded
+        const permission = compressPermission(state, deps.config)
+        const before = projectContextTokens(state, messages, 0).projectedContextTokens
+        const plan: CompressPlan = {
+            sessionID,
+            instruction,
+            timeoutMinutes,
+            permission,
+            before,
+        }
+
+        if (input.dryRun) {
+            await deps.emit("compressProgress", {
+                sessionID,
+                phase: "preparing",
+                message: "Resolved the target session and compression plan.",
+            })
+            const output: CompressResult = { sessionID, dryRun: true, plan }
+            await deps.emit("compressResult", output)
+            return output
+        }
+
+        if (permission !== "allow") {
+            const message = `Out-of-band compression requires the "allow" compress permission for this session (current: ${permission}).`
+            await deps.emit("compressError", {
+                sessionID,
+                code: "permission-denied",
+                message,
+            })
+            return fail("permissionDenied", message, { sessionID })
+        }
+
+        await deps.emit("compressProgress", {
+            sessionID,
+            phase: "preparing",
+            message: "Acquiring the per-session out-of-band compression lock.",
+        })
+
+        let held: OobLockHandle
+        try {
+            held = await deps.lock.tryAcquire(sessionID)
+        } catch (error) {
+            if (isOobLockedError(error)) {
+                const message = `An out-of-band compression is already running for session ${sessionID}.`
+                await deps.emit("compressError", {
+                    sessionID,
+                    code: "already-running",
+                    message,
+                })
+                return fail("alreadyRunning", message, { sessionID })
+            }
+            const message = safeErrorMessage(error)
+            await deps.emit("compressError", { sessionID, code: "run-failed", message })
+            return fail("runFailed", message, { sessionID })
+        }
+
+        try {
+            await deps.emit("compressProgress", {
+                sessionID,
+                phase: "locked",
+                message: "Lock acquired; starting the out-of-band compression agent.",
+            })
+            const pending: Promise<void>[] = []
+            let round = 0
+            const result = await deps.run({
+                sessionID,
+                state,
+                messages,
+                instruction,
+                timeoutMs: timeoutMinutes * 60_000,
+                lock: createHeldLock(deps.lock.directory, held),
+                onChildSessionCreated: deps.onChildSessionCreated,
+                onChildSessionRemoved: deps.onChildSessionRemoved,
+                onRound: ({ runId, childSessionID }) => {
+                    round += 1
+                    const event: CompressRoundEvent = {
+                        sessionID,
+                        round,
+                        runId,
+                        childSessionID,
+                    }
+                    const emitted = deps.emit("compressRound", event).catch(() => {})
+                    pending.push(emitted)
+                    return emitted
+                },
+            })
+            await Promise.all(pending)
+            await deps.emit("compressProgress", {
+                sessionID,
+                phase: "persisting",
+                message: "Persisting the compressed session state.",
+            })
+            await deps.persist(state)
+            const output = resultFor(sessionID, result)
+            await deps.emit("compressResult", output)
+            return output
+        } catch (error) {
+            if (isOobLockedError(error)) {
+                const message = `An out-of-band compression is already running for session ${sessionID}.`
+                await deps.emit("compressError", {
+                    sessionID,
+                    code: "already-running",
+                    message,
+                })
+                return fail("alreadyRunning", message, { sessionID })
+            }
+            const message = safeErrorMessage(error)
+            await deps.emit("compressError", { sessionID, code: "run-failed", message })
+            return fail("runFailed", message, { sessionID })
+        } finally {
+            await held.release()
+        }
+    }
+}

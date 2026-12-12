@@ -52,6 +52,11 @@ import {
     type OobNoticeSession,
 } from "../compress/oob-lock"
 import { rpc } from "./rpc"
+import {
+    createCompressRpcHandler,
+    createOutOfBandRunAdapter,
+    type CompressEmit,
+} from "./compress-rpc"
 import { getPluginIdentity } from "../plugin-identity"
 import { registerV2CommandHost } from "./command-host"
 
@@ -694,7 +699,27 @@ export async function setup(ctx: Plugin.Context) {
                     },
                 })
         })
-    await ctx.rpc.register(rpc, {
+    let emitCompressEvent: CompressEmit = async () => {}
+    const compressRpc = createCompressRpcHandler({
+        config,
+        load: async (sessionID) => {
+            const { state, messages } = await load(sessionID)
+            return { state, messages }
+        },
+        lock: oobLock,
+        persist: (state) => saveSessionState(state, logger),
+        emit: (name, data) => emitCompressEvent(name, data),
+        onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
+        onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
+        run: createOutOfBandRunAdapter({
+            run: runOutOfBandAgent,
+            session: ctx.session as any,
+            host: oobHost,
+            runtime: oobRuntime,
+            directory: ctx.location.directory,
+        }),
+    })
+    const registration = await ctx.rpc.register(rpc, {
         status: async () => ({ enabled: config.commands.enabled, ...getPluginIdentity() }),
         snapshot: ({ sessionID }) =>
             serial(sessionID, async () => {
@@ -716,7 +741,9 @@ export async function setup(ctx: Plugin.Context) {
                 await saveSessionState(state, logger)
                 return {}
             }),
+        compress: (input, context) => compressRpc(input, context.error),
     })
+    emitCompressEvent = (name, data) => registration.events.emit(name, data as never)
     logger.info("DCP V2 initialized")
     return () => {
         sessions.clear()
