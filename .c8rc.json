@@ -1,0 +1,15 @@
+{
+    "all": true,
+    "src": ["."],
+    "include": ["lib/**/*.ts", "lib/**/*.tsx", "index.ts", "tui.tsx"],
+    "exclude": [
+        "**/types.ts",
+        "**/*.d.ts",
+        "lib/prompts/**/*.generated.ts",
+        "tests/**",
+        "scripts/**"
+    ],
+    "reporter": ["text", "lcov", "json-summary"],
+    "report-dir": "./coverage",
+    "temp-directory": "./coverage/tmp"
+}
