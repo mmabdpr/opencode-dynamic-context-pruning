@@ -1023,6 +1023,36 @@ test("two concurrent out-of-band runs for one session yield exactly one active r
     assert.equal(fileSystem.files.size, 0)
 })
 
+test("a manual mode toggle while a worker is paused survives the run", async () => {
+    const harness = agentLockTarget()
+    harness.state.manualMode = "active"
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lockOptions: {
+            directory: "/locks",
+            fileSystem: new MemoryLockFileSystem(),
+            pid: () => 1,
+            hostname: () => "host",
+            isProcessAlive: () => true,
+        },
+    })
+
+    await harness.firstPrompt
+    assert.equal(harness.state.manualMode, "compress-pending")
+    harness.state.manualMode = false
+    harness.resolveWait()
+
+    const result = await run
+    assert.equal(result.stopped, "completed")
+    assert.equal(harness.state.manualMode, false)
+})
+
 test("a failed target still releases a host-provided lock", async () => {
     const fileSystem = new MemoryLockFileSystem()
     const lock = createOobSessionLock({

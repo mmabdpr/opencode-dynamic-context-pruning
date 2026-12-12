@@ -6,9 +6,11 @@ import { createCompressMessageTool, createCompressRangeTool } from "../compress"
 import { attachCompressionDuration } from "../compress/state"
 import { createCommandExecuteHandler, createSystemPromptHandler } from "../hooks"
 import {
+    applyPersistedState,
     createSessionState,
     ensureSessionInitialized,
     checkSession,
+    loadSessionState,
     saveSessionState,
     syncToolCache,
     type SessionState,
@@ -239,18 +241,75 @@ export async function setup(ctx: Plugin.Context) {
             config.manualMode.enabled,
         )
         await checkSession(client, state, logger, messages, config.manualMode.enabled)
-        const rule = [...agent.permissions, ...(session.permissions ?? [])].findLast(
-            (rule) => matchesGlob("compress", rule.action) && matchesGlob("*", rule.resource),
-        )
-        state.compressPermission =
-            config.compress.permission === "deny"
-                ? "deny"
-                : rule?.effect === "deny"
-                  ? "deny"
-                  : config.compress.permission === "ask" || rule?.effect === "ask"
-                    ? "ask"
-                    : "allow"
+        state.compressPermission = compressPermissionFor(agent, session)
         return { state, entries, session, messages }
+    }
+
+    function compressPermissionFor(
+        agent: { permissions?: Array<{ action: string; resource: string; effect: string }> },
+        session: { permissions?: Array<{ action: string; resource: string; effect: string }> },
+    ): "ask" | "allow" | "deny" {
+        const rule = [...(agent.permissions ?? []), ...(session.permissions ?? [])].findLast(
+            (candidate) =>
+                matchesGlob("compress", candidate.action) && matchesGlob("*", candidate.resource),
+        )
+        return config.compress.permission === "deny"
+            ? "deny"
+            : rule?.effect === "deny"
+              ? "deny"
+              : config.compress.permission === "ask" || rule?.effect === "ask"
+                ? "ask"
+                : "allow"
+    }
+
+    /**
+     * Reject a target that belongs to another directory/workspace before any
+     * permission lookup, lock, or worker launch can use this plugin's rules.
+     */
+    function assertTargetLocation(session: {
+        location?: { directory?: string; workspaceID?: string }
+    }): void {
+        const target = session.location
+        if (!target || target.directory !== ctx.location.directory) {
+            throw new Error("The target session is outside this plugin's workspace directory.")
+        }
+        if (
+            ctx.location.workspaceID &&
+            target.workspaceID &&
+            target.workspaceID !== ctx.location.workspaceID
+        ) {
+            throw new Error("The target session belongs to a different workspace.")
+        }
+    }
+
+    async function verifyCompressTarget(sessionID: string): Promise<void> {
+        assertTargetLocation(await ctx.session.get({ sessionID }))
+    }
+
+    /**
+     * Read-only plan load. It must not call ensureSessionInitialized or
+     * checkSession because those paths can persist migrated state, pending
+     * durations, or compaction resets. Only persisted prune state is applied
+     * to a throwaway state object.
+     */
+    async function loadPlan(sessionID: string): Promise<{
+        state: SessionState
+        messages: WithParts[]
+    }> {
+        const session = await ctx.session.get({ sessionID })
+        assertTargetLocation(session)
+        const entries = await ctx.session.context({ sessionID })
+        const selected =
+            session.agent ?? entries.findLast((entry) => entry.type === "assistant")?.agent
+        if (!selected) throw new Error("DCP commands require a session with a selected agent")
+        const { data: agent } = await ctx.agent.get({ agentID: selected })
+        const messages = mergeContextMessages(fullContext.get(sessionID), history(entries, session))
+        const state = createSessionState("compact")
+        state.sessionId = sessionID
+        const persisted = await loadSessionState(sessionID, logger)
+        if (persisted) applyPersistedState(state, persisted)
+        state.compressPermission = compressPermissionFor(agent, session)
+        return { state, messages }
     }
 
     function allowed(state: SessionState) {
@@ -702,10 +761,12 @@ export async function setup(ctx: Plugin.Context) {
     let emitCompressEvent: CompressEmit = async () => {}
     const compressRpc = createCompressRpcHandler({
         config,
+        verifyTarget: verifyCompressTarget,
         load: async (sessionID) => {
             const { state, messages } = await load(sessionID)
             return { state, messages }
         },
+        loadPlan,
         lock: oobLock,
         persist: (state) => saveSessionState(state, logger),
         emit: (name, data) => emitCompressEvent(name, data),

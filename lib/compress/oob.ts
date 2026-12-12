@@ -2019,7 +2019,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
             await disposeActiveWorker(activeRun?.status)
             const restoreState = loaded?.state ?? input.state
-            restoreState.manualMode = previousManualMode
+            // The run owns the "compress-pending" marker it set. If a manual
+            // toggle changed the mode while a worker was paused, keep it.
+            if (restoreState.manualMode === "compress-pending") {
+                restoreState.manualMode = previousManualMode
+            }
             try {
                 await saveSessionState(restoreState, logger)
             } catch (error: any) {

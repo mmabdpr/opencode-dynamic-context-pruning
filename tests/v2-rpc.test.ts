@@ -1,6 +1,9 @@
 // Must stay first: points persistence at a throwaway XDG data directory.
 import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import test from "node:test"
 import type { PluginConfig } from "../lib/config"
 import type {
@@ -14,19 +17,20 @@ import type {
 import { OobLockedError, type OobLockHandle, type OobSessionLock } from "../lib/compress/oob-lock"
 import { createSessionState, type SessionState, type WithParts } from "../lib/state"
 import {
+    COMPRESS_PUBLIC_ERRORS,
     MAX_TIMEOUT_MINUTES,
     createCompressRpcHandler,
     createHeldLock,
     createOutOfBandRunAdapter,
     createRoundObservingRuntime,
     normalizeTimeoutMinutes,
-    safeErrorMessage,
     type CompressEmit,
     type CompressFailureType,
     type CompressRpcDeps,
     type CompressRunInput,
 } from "../lib/v2/compress-rpc"
 import { rpc, type CompressInput, type CompressResult } from "../lib/v2/rpc"
+import { setup } from "../lib/v2/index"
 
 const SESSION_ID = "ses_rpc_compress"
 
@@ -78,8 +82,10 @@ function lockHandle(calls: LockCalls): OobLockHandle {
 interface HarnessOptions {
     permission?: "ask" | "allow" | "deny"
     configPermission?: "ask" | "allow" | "deny"
+    verifyTarget?: (sessionID: string) => Promise<void>
     tryAcquire?: (sessionID: string) => Promise<OobLockHandle>
     load?: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
+    loadPlan?: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     run?: (input: CompressRunInput) => Promise<OutOfBandResult>
     persist?: (state: SessionState) => Promise<void>
     emit?: CompressEmit
@@ -102,7 +108,9 @@ function harness(options: HarnessOptions = {}) {
     const held = lockHandle(lockCalls)
     const events: Array<{ name: string; data: unknown }> = []
     const calls = {
+        verifyTarget: 0,
         load: 0,
+        loadPlan: 0,
         run: 0,
         persist: 0,
         created: [] as string[],
@@ -128,10 +136,23 @@ function harness(options: HarnessOptions = {}) {
         config: {
             compress: { permission: options.configPermission ?? "allow" },
         } as PluginConfig,
+        verifyTarget: async (sessionID) => {
+            calls.verifyTarget += 1
+            if (options.verifyTarget) {
+                await options.verifyTarget(sessionID)
+            }
+        },
         load: async (sessionID) => {
             calls.load += 1
             if (options.load) {
                 return options.load(sessionID)
+            }
+            return { state, messages: [] }
+        },
+        loadPlan: async (sessionID) => {
+            calls.loadPlan += 1
+            if (options.loadPlan) {
+                return options.loadPlan(sessionID)
             }
             return { state, messages: [] }
         },
@@ -201,20 +222,14 @@ test("normalizes timeout minutes to a Node-safe positive deadline", () => {
     assert.equal(normalizeTimeoutMinutes(MAX_TIMEOUT_MINUTES + 10), MAX_TIMEOUT_MINUTES)
 })
 
-test("redacts credentials, userinfo, and long errors before streaming them", () => {
-    const error = new Error(
-        "request to https://user:pass@example.com/v1 failed with token=abc123 and password: hunter2",
-    )
-    const message = safeErrorMessage(error)
-    assert.ok(!message.includes("user:pass"))
-    assert.ok(message.includes("https://***@example.com/v1"))
-    assert.ok(!message.includes("abc123"))
-    assert.ok(!message.includes("hunter2"))
-    assert.ok(message.includes("token=***"))
-    assert.ok(message.includes("password: ***"))
-
-    assert.equal(safeErrorMessage("plain failure"), "plain failure")
-    assert.equal(safeErrorMessage(new Error("x".repeat(1200))).length, 1000)
+test("public failure text never carries raw SDK errors or credentials", () => {
+    const values = Object.values(COMPRESS_PUBLIC_ERRORS)
+    assert.ok(values.length > 0)
+    for (const message of values) {
+        assert.equal(typeof message, "string")
+        assert.ok(message.length > 0)
+        assert.doesNotMatch(message, /token=|password|authorization|https?:\/\//i)
+    }
 })
 
 test("round observer delegates to the shared runtime and never breaks it", async () => {
@@ -417,22 +432,27 @@ test("success streams progress, rounds, and a final result under one lock", asyn
     assert.equal((h.events[5]?.data as CompressResult).stopped, "completed")
 })
 
-test("dry run returns the plan without a lock, run, or persistence", async () => {
+test("dry run returns the plan from the read-only loader without a lock, run, or persistence", async () => {
     const h = harness({ permission: "deny" })
     const output = (await h.handler(
-        input({ dryRun: true, instruction: "   ", timeoutMinutes: 0 }),
+        input({ dryRun: true, instruction: "  keep secrets  ", timeoutMinutes: 0 }),
         failWith,
     )) as CompressResult
 
     assert.equal(output.dryRun, true)
-    assert.equal(output.plan?.instruction.includes("Reduce the context"), true)
+    assert.equal(output.plan?.instruction, "  keep secrets  ")
     assert.equal(output.plan?.timeoutMinutes, 30)
     assert.equal(output.plan?.permission, "deny")
     assert.equal(output.plan?.before, 0)
+    assert.equal(h.calls.verifyTarget, 1)
+    assert.equal(h.calls.load, 0)
+    assert.equal(h.calls.loadPlan, 1)
     assert.equal(h.lockCalls.acquire, 0)
     assert.equal(h.calls.run, 0)
     assert.equal(h.calls.persist, 0)
     assert.deepEqual(eventNames(h.events), ["compressProgress", "compressResult"])
+    assert.deepEqual(h.events[1]?.data, { sessionID: SESSION_ID, dryRun: true })
+    assert.ok(!JSON.stringify(h.events).includes("keep secrets"))
 })
 
 test("permission deny and ask fail before the lock is touched", async () => {
@@ -471,19 +491,46 @@ test("already-running lock failure is typed and starts no run", async () => {
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "already-running")
 })
 
-test("a target load failure fails the request before locking", async () => {
+test("a target load failure fails with fixed public text before locking", async () => {
     const h = harness({
         load: async () => {
-            throw new Error("session lookup failed")
+            throw new Error("session lookup failed with token=super-secret")
         },
     })
     const output = await h.handler(input(), failWith)
 
     assert.equal(failureType(output), "runFailed")
+    assert.equal(h.calls.verifyTarget, 1)
     assert.equal(h.calls.load, 1)
     assert.equal(h.lockCalls.acquire, 0)
     assert.equal(h.events.at(-1)?.name, "compressError")
-    assert.match((h.events.at(-1)?.data as { message: string }).message, /session lookup/)
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.loadFailed,
+    )
+    assert.ok(!JSON.stringify(h.events).includes("super-secret"))
+})
+
+test("a target location mismatch is rejected before any load, lock, or run", async () => {
+    const h = harness({
+        verifyTarget: async () => {
+            throw new Error(`target lives in /other; token=${"secret"}`)
+        },
+    })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal(h.calls.verifyTarget, 1)
+    assert.equal(h.calls.load, 0)
+    assert.equal(h.calls.loadPlan, 0)
+    assert.equal(h.lockCalls.acquire, 0)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.calls.persist, 0)
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.loadFailed,
+    )
+    assert.ok(!JSON.stringify(h.events).includes("secret"))
 })
 
 test("an unexpected lock acquisition error fails the request", async () => {
@@ -498,7 +545,10 @@ test("an unexpected lock acquisition error fails the request", async () => {
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.calls.run, 0)
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "run-failed")
-    assert.match((h.events.at(-1)?.data as { message: string }).message, /lock directory/)
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.lockFailed,
+    )
 })
 
 test("timeout and budget return partial results instead of errors", async () => {
@@ -528,7 +578,11 @@ test("run failures emit an error and release the lock", async () => {
     assert.equal(h.calls.persist, 0)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.events.at(-1)?.name, "compressError")
-    assert.match((h.events.at(-1)?.data as { message: string }).message, /worker exploded/)
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.runFailed,
+    )
+    assert.ok(!JSON.stringify(h.events).includes("worker exploded"))
 })
 
 test("a lost run lock is reported as already running and the lock is released", async () => {
@@ -558,18 +612,54 @@ test("persistence failures fail the request and release the lock", async () => {
     assert.equal(h.calls.persist, 1)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.events.at(-1)?.name, "compressError")
-    assert.match((h.events.at(-1)?.data as { message: string }).message, /state write failed/)
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.persistFailed,
+    )
+    assert.ok(!JSON.stringify(h.events).includes("state write failed"))
 })
 
-test("a failed progress stream never fails the compression", async () => {
-    const emitted: string[] = []
+test("rejected progress, round, and result emits never gate a successful run", async () => {
+    for (const rejected of ["compressProgress", "compressRound", "compressResult"] as const) {
+        const h = harness({
+            emit: async (name) => {
+                if (name === rejected) throw new Error("stream dropped")
+            },
+            run: async (runInput) => {
+                await runInput.onRound({ runId: "round-1", childSessionID: "child-1" })
+                return result()
+            },
+        })
+        const output = (await h.handler(input(), failWith)) as CompressResult
+
+        assert.equal(output.stopped, "completed")
+        assert.equal(h.calls.run, 1)
+        assert.equal(h.calls.persist, 1)
+        assert.equal(h.lockCalls.release, 1)
+    }
+})
+
+test("a rejected error emit still returns the typed failure and releases the lock", async () => {
     const h = harness({
         emit: async (name) => {
-            emitted.push(name)
-            if (name === "compressRound") {
-                throw new Error("stream dropped")
-            }
+            if (name === "compressError") throw new Error("error stream dropped")
         },
+        run: async () => {
+            throw new Error("worker exploded")
+        },
+    })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal(h.calls.persist, 0)
+    assert.equal(h.lockCalls.release, 1)
+})
+
+test("a synchronously throwing event transport never gates the run", async () => {
+    const h = harness({
+        emit: ((name: string) => {
+            if (name === "compressRound") throw new Error("sync stream failure")
+        }) as unknown as CompressEmit,
         run: async (runInput) => {
             await runInput.onRound({ runId: "round-1", childSessionID: "child-1" })
             return result()
@@ -578,12 +668,335 @@ test("a failed progress stream never fails the compression", async () => {
     const output = (await h.handler(input(), failWith)) as CompressResult
 
     assert.equal(output.stopped, "completed")
-    assert.deepEqual(emitted, [
-        "compressProgress",
-        "compressProgress",
-        "compressRound",
-        "compressProgress",
-        "compressResult",
-    ])
+    assert.equal(h.calls.persist, 1)
     assert.equal(h.lockCalls.release, 1)
+})
+
+test("a never-settling event transport never blocks the run or strands the lock", async () => {
+    const stalled = new Promise<void>(() => {})
+    const h = harness({
+        emit: () => stalled,
+        run: async (runInput) => {
+            await runInput.onRound({ runId: "round-1", childSessionID: "child-1" })
+            return result()
+        },
+    })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("handler awaited a stalled emit")), 500)
+    })
+    try {
+        const output = (await Promise.race([
+            h.handler(input(), failWith),
+            timeout,
+        ])) as CompressResult
+
+        assert.equal(output.stopped, "completed")
+        assert.equal(h.calls.persist, 1)
+        assert.equal(h.lockCalls.release, 1)
+    } finally {
+        if (timer) clearTimeout(timer)
+    }
+})
+
+interface FakeSessionInfo {
+    id: string
+    parentID?: string
+    agent?: string
+    model?: { providerID: string; id: string; variant?: string }
+    location?: { directory: string; workspaceID?: string }
+    permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>
+}
+
+function pluginHarness(options: {
+    directory: string
+    workspaceID?: string
+    sessions: Map<string, FakeSessionInfo>
+    entries: (sessionID: string) => unknown[]
+    permissionEffect?: "allow" | "deny" | "ask"
+    permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>
+}) {
+    const handlers: Record<string, (input: any, context: any) => Promise<any>> = {}
+    const events: Array<{ name: string; data: any }> = []
+    const created: string[] = []
+    const removed: string[] = []
+
+    const ctx = {
+        location: {
+            directory: options.directory,
+            workspaceID: options.workspaceID,
+            project: {
+                id: "project-1",
+                directory: options.directory,
+                canonical: options.directory,
+            },
+        },
+        model: {
+            transform: async (callback: (editor: any) => void) => {
+                callback({ list: () => [] })
+                return { dispose: async () => {} }
+            },
+        },
+        session: {
+            hook: async () => ({ dispose: async () => {} }),
+            get: async ({ sessionID }: { sessionID: string }) => {
+                const info = options.sessions.get(sessionID)
+                if (!info) throw new Error("unknown session")
+                return info
+            },
+            context: async ({ sessionID }: { sessionID: string }) => options.entries(sessionID),
+            create: async () => {
+                const id = `child-${created.length + 1}`
+                created.push(id)
+                return { id }
+            },
+            prompt: async () => {},
+            wait: async () => {},
+            synthetic: async () => {},
+            interrupt: async () => {},
+            remove: async ({ sessionID }: { sessionID: string }) => {
+                removed.push(sessionID)
+            },
+        },
+        agent: {
+            get: async ({ agentID }: { agentID: string }) => ({
+                data: {
+                    id: agentID,
+                    permissions:
+                        options.permissions ??
+                        (options.permissionEffect
+                            ? [
+                                  {
+                                      action: "compress",
+                                      resource: "*",
+                                      effect: options.permissionEffect,
+                                  },
+                              ]
+                            : []),
+                },
+            }),
+        },
+        permission: {},
+        command: {
+            transform: async (callback: (editor: any) => void) => {
+                callback({ add() {} })
+                return { dispose: async () => {} }
+            },
+        },
+        tool: {
+            transform: async (callback: (editor: any) => void) => {
+                callback({ add() {} })
+                return { dispose: async () => {} }
+            },
+        },
+        rpc: {
+            register: async (_definition: unknown, registered: Record<string, unknown>) => {
+                Object.assign(handlers, registered)
+                return {
+                    events: {
+                        emit: async (name: string, data: unknown) => {
+                            events.push({ name, data })
+                        },
+                    },
+                    dispose: async () => {},
+                }
+            },
+        },
+    }
+
+    return { ctx, handlers, events, created, removed }
+}
+
+function rpcCallContext() {
+    return {
+        signal: new AbortController().signal,
+        error: (type: string, message: string, data: unknown) => ({ type, message, data }),
+    }
+}
+
+test("the registered compress handler runs end to end and keeps raw text off the channel", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = `ses_rpc_registration_${Date.now()}`
+    let entries: unknown[] = []
+    const sessions = new Map<string, FakeSessionInfo>([
+        [
+            sessionID,
+            {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                location: { directory, workspaceID: "ws-1" },
+                permissions: [],
+            },
+        ],
+        [
+            "ses_rpc_other",
+            {
+                id: "ses_rpc_other",
+                agent: "build",
+                location: { directory: join(directory, "other") },
+                permissions: [],
+            },
+        ],
+        [
+            "ses_rpc_ws_other",
+            {
+                id: "ses_rpc_ws_other",
+                agent: "build",
+                location: { directory, workspaceID: "ws-2" },
+                permissions: [],
+            },
+        ],
+    ])
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions,
+        entries: (id) => (id === sessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    })
+    const cleanup = await setup(h.ctx as any)
+
+    try {
+        const output = await h.handlers.compress!(
+            { sessionID, instruction: "compress the auth decisions", timeoutMinutes: 5 },
+            rpcCallContext(),
+        )
+
+        assert.equal(output.stopped, "completed")
+        assert.deepEqual(
+            h.events.map((event) => event.name),
+            [
+                "compressProgress",
+                "compressProgress",
+                "compressRound",
+                "compressProgress",
+                "compressResult",
+            ],
+        )
+        assert.equal(h.created.length, 1)
+        assert.deepEqual(h.removed, h.created)
+        assert.ok(!JSON.stringify(h.events).includes("compress the auth decisions"))
+
+        const stateFile = join(
+            process.env.XDG_DATA_HOME!,
+            "opencode",
+            "storage",
+            "plugin",
+            "dcp",
+            `${sessionID}.json`,
+        )
+        assert.ok(existsSync(stateFile))
+        const persistedBefore = readFileSync(stateFile, "utf-8")
+
+        // A completed compaction newer than the cached state would make the
+        // write-capable loader reset and save. The dry-run planner must not.
+        entries = [
+            {
+                id: "cmp-1",
+                type: "compaction",
+                status: "completed",
+                time: { created: 9_999_999 },
+            },
+        ]
+        const dry = await h.handlers.compress!(
+            { sessionID, dryRun: true, instruction: "raw planner instruction" },
+            rpcCallContext(),
+        )
+
+        assert.equal(dry.dryRun, true)
+        assert.equal(dry.plan.instruction, "raw planner instruction")
+        assert.equal(readFileSync(stateFile, "utf-8"), persistedBefore)
+        assert.ok(!JSON.stringify(h.events).includes("raw planner instruction"))
+        assert.deepEqual(h.events.at(-1)?.data, { sessionID, dryRun: true })
+
+        const createdBefore = h.created.length
+        const mismatch = await h.handlers.compress!(
+            { sessionID: "ses_rpc_other" },
+            rpcCallContext(),
+        )
+
+        assert.equal(mismatch.type, "runFailed")
+        assert.equal(mismatch.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.equal(h.created.length, createdBefore)
+        assert.equal(h.events.at(-1)?.data.code, "run-failed")
+        assert.equal(h.events.at(-1)?.data.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+
+        const workspaceMismatch = await h.handlers.compress!(
+            { sessionID: "ses_rpc_ws_other" },
+            rpcCallContext(),
+        )
+
+        assert.equal(workspaceMismatch.type, "runFailed")
+        assert.equal(h.created.length, createdBefore)
+        assert.equal(h.events.at(-1)?.data.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("the registered handler applies deny and ask compress rules to a dry-run plan", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    for (const effect of ["deny", "ask"] as const) {
+        const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+        const sessionID = `ses_rpc_permission_${effect}`
+        const h = pluginHarness({
+            directory,
+            sessions: new Map([
+                [
+                    sessionID,
+                    {
+                        id: sessionID,
+                        agent: "build",
+                        location: { directory },
+                        permissions: [],
+                    },
+                ],
+            ]),
+            entries: () => [],
+            permissionEffect: effect,
+        })
+        const cleanup = await setup(h.ctx as any)
+        try {
+            const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
+            assert.equal(output.plan.permission, effect)
+        } finally {
+            await cleanup?.()
+        }
+    }
+})
+
+test("a config-level deny is reflected in a dry-run plan", async () => {
+    const configHome = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    process.env.XDG_CONFIG_HOME = configHome
+    mkdirSync(join(configHome, "opencode"), { recursive: true })
+    writeFileSync(
+        join(configHome, "opencode", "dcp.json"),
+        JSON.stringify({ compress: { permission: "deny" } }),
+    )
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_config_deny"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    location: { directory },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+    })
+    const cleanup = await setup(h.ctx as any)
+    try {
+        const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
+        assert.equal(output.plan.permission, "deny")
+    } finally {
+        await cleanup?.()
+    }
 })

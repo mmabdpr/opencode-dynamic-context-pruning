@@ -28,27 +28,23 @@ import type {
 export const MAX_TIMEOUT_MINUTES = Math.floor(2_147_483_647 / 60_000)
 const DEFAULT_TIMEOUT_MINUTES = OOB_WALL_CLOCK_MS / 60_000
 
+/**
+ * Stable text for the broadcast channel. Error events and failure replies must
+ * never embed raw SDK errors, upstream URLs, authorization headers, or other
+ * caller/worker content.
+ */
+export const COMPRESS_PUBLIC_ERRORS = {
+    loadFailed: "The target session could not be loaded for compression.",
+    lockFailed: "The out-of-band compression lock could not be acquired.",
+    runFailed: "The out-of-band compression run failed.",
+    persistFailed: "The compressed session state could not be saved.",
+} as const
+
 export function normalizeTimeoutMinutes(value: number | undefined): number {
     if (value === undefined || !Number.isFinite(value) || value <= 0) {
         return DEFAULT_TIMEOUT_MINUTES
     }
     return Math.min(value, MAX_TIMEOUT_MINUTES)
-}
-
-/**
- * Error messages cross a process boundary and may embed URLs or provider
- * credentials. Redact userinfo and common secret assignments before streaming
- * an error event back to the caller.
- */
-export function safeErrorMessage(error: unknown): string {
-    const raw = error instanceof Error ? error.message : String(error)
-    return raw
-        .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1***@")
-        .replace(
-            /\b(password|token|secret|authorization|api[_-]?key)\b(\s*[=:]\s*)\S+/gi,
-            "$1$2***",
-        )
-        .slice(0, 1000)
 }
 
 export interface CompressEvents {
@@ -128,13 +124,35 @@ export function createOutOfBandRunAdapter(
 
 export interface CompressRpcDeps {
     config: PluginConfig
+    /** Confirms the target belongs to this plugin's directory/workspace. */
+    verifyTarget: (sessionID: string) => Promise<void>
+    /** Write-capable loader used by a real run. */
     load: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
+    /** Read-only loader used by a dry run; must not persist migrated state. */
+    loadPlan: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     lock: OobSessionLock
     run: (input: CompressRunInput) => Promise<OutOfBandResult>
     persist: (state: SessionState) => Promise<void>
     emit: CompressEmit
     onChildSessionCreated: (childSessionID: string) => void
     onChildSessionRemoved: (childSessionID: string) => void
+}
+
+/**
+ * Deliver an event without letting transport delivery gate the run. Clients
+ * may reject, throw synchronously, or never settle, so nothing here is
+ * awaited and every failure is discarded.
+ */
+function emitBestEffort<Name extends CompressEventName>(
+    emit: CompressEmit,
+    name: Name,
+    data: CompressEvents[Name],
+): void {
+    try {
+        void Promise.resolve(emit(name, data)).catch(() => {})
+    } catch {
+        // Event delivery is advisory and must never affect the run.
+    }
 }
 
 /**
@@ -205,6 +223,18 @@ function resultFor(sessionID: string, result: OutOfBandResult): CompressResult {
     }
 }
 
+function reportFailure<Failure>(
+    emit: CompressEmit,
+    fail: CompressFail<Failure>,
+    sessionID: string,
+    code: CompressErrorEvent["code"],
+    message: string,
+    type: CompressFailureType,
+): Failure {
+    emitBestEffort(emit, "compressError", { sessionID, code, message })
+    return fail(type, message, { sessionID })
+}
+
 export function createCompressRpcHandler(deps: CompressRpcDeps) {
     return async function compress<Failure>(
         input: CompressInput,
@@ -216,13 +246,32 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 ? input.instruction
                 : OOB_DEFAULT_INSTRUCTION
         const timeoutMinutes = normalizeTimeoutMinutes(input.timeoutMinutes)
+
+        try {
+            await deps.verifyTarget(sessionID)
+        } catch {
+            return reportFailure(
+                deps.emit,
+                fail,
+                sessionID,
+                "run-failed",
+                COMPRESS_PUBLIC_ERRORS.loadFailed,
+                "runFailed",
+            )
+        }
+
         let loaded: { state: SessionState; messages: WithParts[] }
         try {
-            loaded = await deps.load(sessionID)
-        } catch (error) {
-            const message = safeErrorMessage(error)
-            await deps.emit("compressError", { sessionID, code: "run-failed", message })
-            return fail("runFailed", message, { sessionID })
+            loaded = input.dryRun ? await deps.loadPlan(sessionID) : await deps.load(sessionID)
+        } catch {
+            return reportFailure(
+                deps.emit,
+                fail,
+                sessionID,
+                "run-failed",
+                COMPRESS_PUBLIC_ERRORS.loadFailed,
+                "runFailed",
+            )
         }
         const { state, messages } = loaded
         const permission = compressPermission(state, deps.config)
@@ -236,27 +285,31 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         }
 
         if (input.dryRun) {
-            await deps.emit("compressProgress", {
+            emitBestEffort(deps.emit, "compressProgress", {
                 sessionID,
                 phase: "preparing",
                 message: "Resolved the target session and compression plan.",
             })
             const output: CompressResult = { sessionID, dryRun: true, plan }
-            await deps.emit("compressResult", output)
+            // The raw instruction belongs only in the direct response. Keep the
+            // broadcast result free of the plan and caller text.
+            emitBestEffort(deps.emit, "compressResult", { sessionID, dryRun: true })
             return output
         }
 
         if (permission !== "allow") {
             const message = `Out-of-band compression requires the "allow" compress permission for this session (current: ${permission}).`
-            await deps.emit("compressError", {
+            return reportFailure(
+                deps.emit,
+                fail,
                 sessionID,
-                code: "permission-denied",
+                "permission-denied",
                 message,
-            })
-            return fail("permissionDenied", message, { sessionID })
+                "permissionDenied",
+            )
         }
 
-        await deps.emit("compressProgress", {
+        emitBestEffort(deps.emit, "compressProgress", {
             sessionID,
             phase: "preparing",
             message: "Acquiring the per-session out-of-band compression lock.",
@@ -268,71 +321,95 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         } catch (error) {
             if (isOobLockedError(error)) {
                 const message = `An out-of-band compression is already running for session ${sessionID}.`
-                await deps.emit("compressError", {
+                return reportFailure(
+                    deps.emit,
+                    fail,
                     sessionID,
-                    code: "already-running",
+                    "already-running",
                     message,
-                })
-                return fail("alreadyRunning", message, { sessionID })
+                    "alreadyRunning",
+                )
             }
-            const message = safeErrorMessage(error)
-            await deps.emit("compressError", { sessionID, code: "run-failed", message })
-            return fail("runFailed", message, { sessionID })
+            return reportFailure(
+                deps.emit,
+                fail,
+                sessionID,
+                "run-failed",
+                COMPRESS_PUBLIC_ERRORS.lockFailed,
+                "runFailed",
+            )
         }
 
         try {
-            await deps.emit("compressProgress", {
+            emitBestEffort(deps.emit, "compressProgress", {
                 sessionID,
                 phase: "locked",
                 message: "Lock acquired; starting the out-of-band compression agent.",
             })
-            const pending: Promise<void>[] = []
             let round = 0
-            const result = await deps.run({
-                sessionID,
-                state,
-                messages,
-                instruction,
-                timeoutMs: timeoutMinutes * 60_000,
-                lock: createHeldLock(deps.lock.directory, held),
-                onChildSessionCreated: deps.onChildSessionCreated,
-                onChildSessionRemoved: deps.onChildSessionRemoved,
-                onRound: ({ runId, childSessionID }) => {
-                    round += 1
-                    const event: CompressRoundEvent = {
+            let result: OutOfBandResult
+            try {
+                result = await deps.run({
+                    sessionID,
+                    state,
+                    messages,
+                    instruction,
+                    timeoutMs: timeoutMinutes * 60_000,
+                    lock: createHeldLock(deps.lock.directory, held),
+                    onChildSessionCreated: deps.onChildSessionCreated,
+                    onChildSessionRemoved: deps.onChildSessionRemoved,
+                    onRound: ({ runId, childSessionID }) => {
+                        round += 1
+                        emitBestEffort(deps.emit, "compressRound", {
+                            sessionID,
+                            round,
+                            runId,
+                            childSessionID,
+                        })
+                    },
+                })
+            } catch (error) {
+                if (isOobLockedError(error)) {
+                    const message = `An out-of-band compression is already running for session ${sessionID}.`
+                    return reportFailure(
+                        deps.emit,
+                        fail,
                         sessionID,
-                        round,
-                        runId,
-                        childSessionID,
-                    }
-                    const emitted = deps.emit("compressRound", event).catch(() => {})
-                    pending.push(emitted)
-                    return emitted
-                },
-            })
-            await Promise.all(pending)
-            await deps.emit("compressProgress", {
+                        "already-running",
+                        message,
+                        "alreadyRunning",
+                    )
+                }
+                return reportFailure(
+                    deps.emit,
+                    fail,
+                    sessionID,
+                    "run-failed",
+                    COMPRESS_PUBLIC_ERRORS.runFailed,
+                    "runFailed",
+                )
+            }
+
+            emitBestEffort(deps.emit, "compressProgress", {
                 sessionID,
                 phase: "persisting",
                 message: "Persisting the compressed session state.",
             })
-            await deps.persist(state)
-            const output = resultFor(sessionID, result)
-            await deps.emit("compressResult", output)
-            return output
-        } catch (error) {
-            if (isOobLockedError(error)) {
-                const message = `An out-of-band compression is already running for session ${sessionID}.`
-                await deps.emit("compressError", {
+            try {
+                await deps.persist(state)
+            } catch {
+                return reportFailure(
+                    deps.emit,
+                    fail,
                     sessionID,
-                    code: "already-running",
-                    message,
-                })
-                return fail("alreadyRunning", message, { sessionID })
+                    "run-failed",
+                    COMPRESS_PUBLIC_ERRORS.persistFailed,
+                    "runFailed",
+                )
             }
-            const message = safeErrorMessage(error)
-            await deps.emit("compressError", { sessionID, code: "run-failed", message })
-            return fail("runFailed", message, { sessionID })
+            const output = resultFor(sessionID, result)
+            emitBestEffort(deps.emit, "compressResult", output)
+            return output
         } finally {
             await held.release()
         }
