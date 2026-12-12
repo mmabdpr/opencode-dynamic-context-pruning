@@ -11,6 +11,7 @@ import {
     type OutOfBandRuntime,
     type OutOfBandSessionApi,
     type OutOfBandToolHost,
+    type RemoveChild,
 } from "../compress/oob"
 import { isOobLockedError, type OobLockHandle, type OobSessionLock } from "../compress/oob-lock"
 import type { SessionState, StorageOptions, WithParts } from "../state"
@@ -48,6 +49,36 @@ export function normalizeTimeoutMinutes(value: number | undefined): number {
         return DEFAULT_TIMEOUT_MINUTES
     }
     return Math.min(value, MAX_TIMEOUT_MINUTES)
+}
+
+type DeadlineOutcome<T> =
+    | { kind: "value"; value: T }
+    | { kind: "error"; error: unknown }
+    | { kind: "timeout" }
+
+/**
+ * Race one await against the caller's remaining budget. The RPC owns the
+ * deadline, so a stalled loader or save must not strand the lock.
+ */
+function withinDeadline<T>(promise: Promise<T>, remainingMs: number): Promise<DeadlineOutcome<T>> {
+    return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ kind: "timeout" }), Math.max(1, remainingMs))
+        timer.unref?.()
+        promise.then(
+            (value) => {
+                clearTimeout(timer)
+                resolve({ kind: "value", value })
+            },
+            (error) => {
+                clearTimeout(timer)
+                resolve({ kind: "error", error })
+            },
+        )
+    })
+}
+
+function remainingMs(deadline: number): number {
+    return Math.max(1, deadline - Date.now())
 }
 
 export interface CompressEvents {
@@ -98,6 +129,8 @@ export interface OutOfBandRunAdapterDeps {
     directory: string
     /** Persistence seam for the runner's cleanup save. */
     storage?: StorageOptions
+    /** Disposes child sessions through the supported SDK surface. */
+    removeChild?: RemoveChild
 }
 
 /**
@@ -124,6 +157,7 @@ export function createOutOfBandRunAdapter(
             lock: input.lock,
             onChildSessionCreated: input.onChildSessionCreated,
             onChildSessionRemoved: input.onChildSessionRemoved,
+            removeChild: deps.removeChild,
             storage: deps.storage,
             // The RPC channel owns the outcome and error reporting. The legacy
             // synthetic notice carries raw error text and the worker report
@@ -146,7 +180,7 @@ export interface CompressRpcDeps {
     loadPlan: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     lock: OobSessionLock
     run: (input: CompressRunInput) => Promise<OutOfBandResult>
-    persist: (state: SessionState) => Promise<void>
+    persist: (state: SessionState, options?: { signal?: AbortSignal }) => Promise<void>
     emit: CompressEmit
     onChildSessionCreated: (childSessionID: string) => void
     onChildSessionRemoved: (childSessionID: string) => void
@@ -260,11 +294,14 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 ? input.instruction
                 : OOB_DEFAULT_INSTRUCTION
         const timeoutMinutes = normalizeTimeoutMinutes(input.timeoutMinutes)
+        const deadline = Date.now() + timeoutMinutes * 60_000
 
         let target: { parentID?: string }
-        try {
-            target = await deps.verifyTarget(sessionID)
-        } catch {
+        const targetOutcome = await withinDeadline(
+            deps.verifyTarget(sessionID),
+            remainingMs(deadline),
+        )
+        if (targetOutcome.kind !== "value") {
             return reportFailure(
                 deps.emit,
                 fail,
@@ -274,13 +311,13 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 "runFailed",
             )
         }
+        target = targetOutcome.value
 
         // Preflight is read-only: validate permission and subagent eligibility
         // from the planner load, which never initializes or persists state.
         let planned: { state: SessionState; messages: WithParts[] }
-        try {
-            planned = await deps.loadPlan(sessionID)
-        } catch {
+        const planOutcome = await withinDeadline(deps.loadPlan(sessionID), remainingMs(deadline))
+        if (planOutcome.kind !== "value") {
             return reportFailure(
                 deps.emit,
                 fail,
@@ -290,6 +327,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 "runFailed",
             )
         }
+        planned = planOutcome.value
         const permission = compressPermission(planned.state, deps.config)
         const before = projectContextTokens(
             planned.state,
@@ -351,7 +389,17 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
 
         let held: OobLockHandle
         try {
-            held = await deps.lock.tryAcquire(sessionID)
+            const lockOutcome = await withinDeadline(
+                deps.lock.tryAcquire(sessionID),
+                remainingMs(deadline),
+            )
+            if (lockOutcome.kind === "timeout") {
+                throw new Error("lock acquisition timed out")
+            }
+            if (lockOutcome.kind === "error") {
+                throw lockOutcome.error
+            }
+            held = lockOutcome.value
         } catch (error) {
             if (isOobLockedError(error)) {
                 const message = `An out-of-band compression is already running for session ${sessionID}.`
@@ -380,13 +428,12 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 phase: "locked",
                 message: "Lock acquired; starting the out-of-band compression agent.",
             })
-            // Load the current persisted state only now that the lock is held.
-            // A contender must never migrate, reset, or save prune state before
-            // learning the lock is already running.
-            let current: { state: SessionState; messages: WithParts[] }
-            try {
-                current = await deps.load(sessionID)
-            } catch {
+            // Re-read the read-only plan only now that the lock is held and
+            // check permission before the write-capable loader can migrate,
+            // reset, or save anything. A target that lost permission between
+            // planning and the lock must produce zero writes.
+            const lockedPlan = await withinDeadline(deps.loadPlan(sessionID), remainingMs(deadline))
+            if (lockedPlan.kind !== "value") {
                 return reportFailure(
                     deps.emit,
                     fail,
@@ -396,9 +443,37 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                     "runFailed",
                 )
             }
-            const lockedPermission = compressPermission(current.state, deps.config)
-            if (lockedPermission !== "allow") {
+            const lockedPermission = compressPermission(lockedPlan.value.state, deps.config)
+            if (lockedPermission !== permission || lockedPermission !== "allow") {
                 const message = `Out-of-band compression requires the "allow" compress permission for this session (current: ${lockedPermission}).`
+                return reportFailure(
+                    deps.emit,
+                    fail,
+                    sessionID,
+                    "permission-denied",
+                    message,
+                    "permissionDenied",
+                )
+            }
+            // Load the current persisted state only now that permission and the
+            // lock are both held. A contender must never migrate, reset, or
+            // save prune state before learning the lock is already running.
+            let current: { state: SessionState; messages: WithParts[] }
+            const loadOutcome = await withinDeadline(deps.load(sessionID), remainingMs(deadline))
+            if (loadOutcome.kind !== "value") {
+                return reportFailure(
+                    deps.emit,
+                    fail,
+                    sessionID,
+                    "run-failed",
+                    COMPRESS_PUBLIC_ERRORS.loadFailed,
+                    "runFailed",
+                )
+            }
+            current = loadOutcome.value
+            const reloadedPermission = compressPermission(current.state, deps.config)
+            if (reloadedPermission !== "allow") {
+                const message = `Out-of-band compression requires the "allow" compress permission for this session (current: ${reloadedPermission}).`
                 return reportFailure(
                     deps.emit,
                     fail,
@@ -416,7 +491,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                     state: current.state,
                     messages: current.messages,
                     instruction,
-                    timeoutMs: timeoutMinutes * 60_000,
+                    timeoutMs: remainingMs(deadline),
                     lock: createHeldLock(deps.lock.directory, held),
                     onChildSessionCreated: deps.onChildSessionCreated,
                     onChildSessionRemoved: deps.onChildSessionRemoved,
@@ -481,9 +556,15 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 phase: "persisting",
                 message: "Persisting the compressed session state.",
             })
-            try {
-                await deps.persist(current.state)
-            } catch {
+            const persistAbort = new AbortController()
+            const persistOutcome = await withinDeadline(
+                deps.persist(current.state, { signal: persistAbort.signal }),
+                remainingMs(deadline),
+            )
+            if (persistOutcome.kind !== "value") {
+                // Cancel the underlying write; a bounded await alone would let
+                // a stalled save commit after the lock is released.
+                persistAbort.abort()
                 return reportFailure(
                     deps.emit,
                     fail,

@@ -3,6 +3,7 @@ import test from "node:test"
 import { join } from "node:path"
 import {
     applyRecompressedBlock,
+    assertRunOwnership,
     buildOutOfBandAgentPrompt,
     buildTranscript,
     createOutOfBandRuntime,
@@ -22,7 +23,10 @@ import {
     targetRevision,
     selectOutOfBandBlock,
     selectOutOfBandRange,
+    OobChildDisposalError,
+    OobWriteRevokedError,
     type OutOfBandToolHost,
+    type OobRunOwnership,
 } from "../lib/compress/oob"
 import {
     createOobSessionLock,
@@ -36,6 +40,7 @@ import { createCommandExecuteHandler } from "../lib/hooks"
 import { createV1CommandHost, registerV2CommandHost } from "../lib/v2/command-host"
 import { assignMessageRefs } from "../lib/message-ids"
 import { createSessionState, type StorageOptions } from "../lib/state"
+import { loadSessionState, saveSessionState } from "../lib/state/persistence"
 import { countTokens } from "../lib/token-utils"
 import { wrapCompressedSummary } from "../lib/compress/state"
 import { finalizeSession } from "../lib/compress/pipeline"
@@ -971,7 +976,6 @@ function agentLockTarget(options: { permission?: string } = {}) {
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const host: OutOfBandToolHost = {
@@ -1113,7 +1117,6 @@ test("a stalled prompt is bounded by the wall clock and releases the lock", asyn
         async interrupt() {
             calls.interrupts += 1
         },
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1193,7 +1196,6 @@ test("a cleanup persistence failure is swallowed and still releases the lock", a
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1218,7 +1220,7 @@ test("a cleanup persistence failure is swallowed and still releases the lock", a
     assert.equal(calls.writes, 1)
     assert.equal(calls.releases, 1)
     assert.ok(
-        debugEvents.includes("Failed to persist restored manual mode:undefined"),
+        debugEvents.includes("Failed to persist the restored out-of-band state:undefined"),
         "the cleanup save failure must be logged best-effort",
     )
 })
@@ -1244,7 +1246,8 @@ test("a manual mode toggle while a worker is paused survives the run", async () 
     })
 
     await harness.firstPrompt
-    assert.equal(harness.state.manualMode, "compress-pending")
+    assert.equal(harness.state.manualMode, "active")
+    assert.equal(harness.state.manualModeBypass, true)
     harness.state.manualMode = false
     harness.resolveWait()
 
@@ -1348,7 +1351,6 @@ test("a manual toggle is not lost when a CONTINUE round reinstalls the marker", 
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const runtime = createOutOfBandRuntime()
@@ -1439,7 +1441,6 @@ test("the latest manual toggle wins across opposite toggles in two rounds", asyn
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const runtime = createOutOfBandRuntime()
@@ -1580,7 +1581,6 @@ test("a failing range write keeps the latest manual toggle across two rounds", a
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -2010,11 +2010,6 @@ test("does not register or prompt a child created after the lock heartbeat repor
         originalRevoke(childSessionID, status)
     }
     let removes = 0
-    const originalRemove = harness.session.remove
-    harness.session.remove = async () => {
-        removes++
-        await originalRemove()
-    }
 
     const run = runOutOfBandAgent({
         session: harness.session as any,
@@ -2024,6 +2019,10 @@ test("does not register or prompt a child created after the lock heartbeat repor
         sessionID: harness.sessionID,
         directory: "/tmp/project",
         instruction: "compress",
+        removeChild: async () => {
+            removes++
+        },
+        storage: memoryStorage().storage,
         lock,
         lockHeartbeatIntervalMs: 1,
     })
@@ -2157,7 +2156,6 @@ function stalledSession(overrides: Record<string, any> = {}) {
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
         ...overrides,
     }
 }
@@ -2249,9 +2247,6 @@ test("a child created after the deadline is disposed", async () => {
         async interrupt() {
             calls.interrupts += 1
         },
-        async remove() {
-            calls.removes += 1
-        },
     })
 
     const run = runOutOfBandAgent({
@@ -2271,6 +2266,9 @@ test("a child created after the deadline is disposed", async () => {
             },
         ),
         storage: memoryStorage().storage,
+        removeChild: async () => {
+            calls.removes += 1
+        },
         suppressSyntheticNotice: true,
     })
 
@@ -2285,6 +2283,51 @@ test("a child created after the deadline is disposed", async () => {
     assert.equal(calls.interrupts, 0)
     assert.equal(calls.revokes, 1, "the late child must be revoked")
     assert.equal(calls.removes, 1, "the late child must be removed")
+    assert.equal(calls.releases, 1)
+})
+
+test("a timed-out round without an interrupt hook still returns", async () => {
+    const sessionID = "ses_oob_no_interrupt"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const calls = { releases: 0 }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        wait() {
+            return new Promise(() => {})
+        },
+        interrupt: undefined,
+    })
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 15,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(
+            async () => true,
+            () => {
+                calls.releases += 1
+            },
+        ),
+        storage: memoryStorage().storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.rounds, 1)
     assert.equal(calls.releases, 1)
 })
 
@@ -2361,12 +2404,7 @@ test("a stalled child removal cannot strand a completed run", async () => {
         loadTarget: async () => ({ state, messages: [] }),
         legacyFor: () => ({ execute: async () => "" }),
     }
-    const session = stalledSession({
-        remove() {
-            calls.removes += 1
-            return new Promise(() => {})
-        },
-    })
+    const session = stalledSession()
 
     const result = await runOutOfBandAgent({
         session: session as any,
@@ -2384,6 +2422,10 @@ test("a stalled child removal cannot strand a completed run", async () => {
             },
         ),
         storage: memoryStorage().storage,
+        removeChild: () => {
+            calls.removes += 1
+            return new Promise(() => {})
+        },
         suppressSyntheticNotice: true,
     })
 
@@ -2412,7 +2454,9 @@ test("block replacement and raw-range finalize keep manual mode off", async () =
         storage: storage.storage,
     })
     assert.equal(storage.writes.length, 1)
-    assert.equal(JSON.parse(storage.files.get(stateFile)!).manualMode, false)
+    // With no user-authored setting stored, the marker must omit manualMode so
+    // a configured default of "on" survives instead of being persisted as off.
+    assert.equal(JSON.parse(storage.files.get(stateFile)!).manualMode, undefined)
 
     state.manualMode = "compress-pending"
     const config = { ...commandConfig("allow"), pruneNotification: "off" }
@@ -2524,7 +2568,6 @@ test("the runner surfaces a worker persistence failure as a typed error", async 
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     await assert.rejects(
@@ -2682,6 +2725,11 @@ test("the block replacement tool records a persistence failure on the run", asyn
         revision: targetRevision(state, messages),
         blockReads: new Map([[block.blockId, block.summary]]),
         rangeReads: new Map(),
+        ownership: {
+            runId: "run-block-fail",
+            active: true,
+            controller: new AbortController(),
+        },
     } as any
     runtime.register(run)
     const host: OutOfBandToolHost = {
@@ -2713,14 +2761,12 @@ test("the block replacement tool records a persistence failure on the run", asyn
     assert.ok(run.persistenceError instanceof Error)
 })
 
-test("a run whose session has no remove hook still completes", async () => {
+test("a run without a child disposal adapter still completes an active worker", async () => {
     const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
     target.host.loadTarget = async () => ({ state: target.state, messages: [] })
-    const session = { ...target.session } as any
-    delete session.remove
     const storage = memoryStorage()
     const result = await runOutOfBandAgent({
-        session,
+        session: target.session as any,
         host: target.host,
         state: target.state,
         messages: [],
@@ -2767,9 +2813,6 @@ async function runLateChild(created: unknown, onChildSessionRemoved?: (id: strin
             await gate
             return created
         },
-        async remove() {
-            calls.removes += 1
-        },
     })
     const run = runOutOfBandAgent({
         session: session as any,
@@ -2783,6 +2826,9 @@ async function runLateChild(created: unknown, onChildSessionRemoved?: (id: strin
         cleanupTimeoutMs: 200,
         lock: scriptedLock(async () => true),
         storage: memoryStorage().storage,
+        removeChild: async () => {
+            calls.removes += 1
+        },
         suppressSyntheticNotice: true,
         onChildSessionRemoved,
     })
@@ -2893,4 +2939,356 @@ test("a child without an id fails the run without prompting", async () => {
         assert.equal(result.stopped, "failed")
         assert.equal(result.rounds, 0)
     }
+})
+
+test("assertRunOwnership rejects a revoked token", () => {
+    const ownership: OobRunOwnership = {
+        runId: "run-ownership-check",
+        active: true,
+        controller: new AbortController(),
+    }
+    assert.doesNotThrow(() => assertRunOwnership({ ownership } as any))
+    ownership.active = false
+    assert.throws(
+        () => assertRunOwnership({ ownership } as any),
+        (error: unknown) => error instanceof OobWriteRevokedError,
+    )
+})
+
+test("a timed-out round does not await a stalled child report", async () => {
+    const sessionID = "ses_oob_stalled_report_timeout"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const calls = { reports: 0, releases: 0 }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        wait() {
+            return new Promise(() => {})
+        },
+        context() {
+            calls.reports += 1
+            return new Promise(() => {})
+        },
+        get() {
+            calls.reports += 1
+            return new Promise(() => {})
+        },
+    })
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const guard = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("stalled report stranded the run")), 500)
+    })
+    try {
+        const result = await Promise.race([
+            runOutOfBandAgent({
+                session: session as any,
+                host,
+                state,
+                messages: [],
+                sessionID,
+                directory: "/tmp/project",
+                instruction: "compress",
+                timeoutMs: 15,
+                cleanupTimeoutMs: 10,
+                lock: scriptedLock(
+                    async () => true,
+                    () => {
+                        calls.releases += 1
+                    },
+                ),
+                storage: memoryStorage().storage,
+                suppressSyntheticNotice: true,
+            }),
+            guard,
+        ])
+        assert.equal(result.stopped, "timeout")
+        assert.equal(result.rounds, 1)
+        assert.equal(calls.reports, 0, "report retrieval must be skipped after a timeout")
+        assert.equal(calls.releases, 1)
+    } finally {
+        if (timer) clearTimeout(timer)
+    }
+})
+
+test("a stalled worker report is bounded by the remaining budget", async () => {
+    const sessionID = "ses_oob_stalled_report_live"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const calls = { reports: 0, releases: 0 }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        async wait() {},
+        context() {
+            calls.reports += 1
+            return new Promise(() => {})
+        },
+        get() {
+            calls.reports += 1
+            return new Promise(() => {})
+        },
+    })
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const guard = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("stalled report stranded the run")), 500)
+    })
+    try {
+        const result = await Promise.race([
+            runOutOfBandAgent({
+                session: session as any,
+                host,
+                state,
+                messages: [],
+                sessionID,
+                directory: "/tmp/project",
+                instruction: "compress",
+                timeoutMs: 40,
+                cleanupTimeoutMs: 10,
+                lock: scriptedLock(
+                    async () => true,
+                    () => {
+                        calls.releases += 1
+                    },
+                ),
+                storage: memoryStorage().storage,
+                suppressSyntheticNotice: true,
+            }),
+            guard,
+        ])
+        assert.equal(result.stopped, "completed")
+        assert.equal(calls.reports, 2)
+        assert.equal(calls.releases, 1)
+    } finally {
+        if (timer) clearTimeout(timer)
+    }
+})
+
+test("a late child without a disposal adapter fails closed", async () => {
+    const sessionID = "ses_oob_late_child_no_adapter"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    let releaseCreate: () => void = () => {}
+    const createGate = new Promise<void>((resolve) => {
+        releaseCreate = resolve
+    })
+    let resolveCreateStarted: () => void = () => {}
+    const createStarted = new Promise<void>((resolve) => {
+        resolveCreateStarted = resolve
+    })
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        async create() {
+            resolveCreateStarted()
+            await createGate
+            return { id: "child-late-no-adapter" }
+        },
+    })
+
+    const run = runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 10,
+        cleanupTimeoutMs: 200,
+        lock: scriptedLock(async () => true),
+        storage: memoryStorage().storage,
+        suppressSyntheticNotice: true,
+    })
+
+    await createStarted
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    releaseCreate()
+    await assert.rejects(run, (error: unknown) => error instanceof OobChildDisposalError)
+})
+
+test("a stalled cleanup save is cancelled instead of overwriting a later holder", async () => {
+    const sessionID = "ses_oob_cleanup_save_cancel"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    let cleanupSignal: AbortSignal | undefined
+    const calls = { releases: 0 }
+    const storage: StorageOptions = {
+        baseDir: "/mem/oob",
+        throwOnError: true,
+        io: {
+            existsSync: () => false,
+            mkdir: async () => {},
+            readFile: async () => "",
+            writeFile: (_path, _content, _encoding, options) => {
+                cleanupSignal = options?.signal
+                return new Promise(() => {})
+            },
+            readdir: async () => [],
+        },
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession()
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(
+            async () => true,
+            () => {
+                calls.releases += 1
+            },
+        ),
+        storage,
+        removeChild: async () => {},
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "completed")
+    assert.equal(calls.releases, 1)
+    assert.equal(cleanupSignal?.aborted, true, "the cleanup write must be cancelled")
+})
+
+test("a suspended write cannot commit after its run loses ownership", async () => {
+    const { state, messages, block } = buildActiveBlockState("old summary ".repeat(60))
+    state.sessionId = "ses_oob_ownership"
+    state.compressPermission = "allow"
+    const stateFile = join("/mem/ownership", "ses_oob_ownership.json")
+    const files = new Map<string, string>()
+    const ownership: OobRunOwnership = {
+        runId: "run-ownership",
+        active: true,
+        controller: new AbortController(),
+    }
+    let firstWriteStarted: () => void = () => {}
+    const started = new Promise<void>((resolve) => {
+        firstWriteStarted = resolve
+    })
+    let releaseGate: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve
+    })
+    const storage: StorageOptions = {
+        baseDir: "/mem/ownership",
+        throwOnError: true,
+        signal: ownership.controller.signal,
+        io: {
+            existsSync: (path) => files.has(path),
+            mkdir: async () => {},
+            readFile: async (path) => files.get(path) ?? "",
+            writeFile: async (path, content, _encoding, options) => {
+                firstWriteStarted()
+                await Promise.race([
+                    gate,
+                    new Promise<void>((resolve) => {
+                        options?.signal?.addEventListener("abort", () => resolve(), { once: true })
+                    }),
+                ])
+                if (options?.signal?.aborted) {
+                    throw new Error("write aborted")
+                }
+                files.set(path, content)
+            },
+            readdir: async () => [...files.keys()],
+        },
+    }
+    const write = applyRecompressedBlock({
+        state,
+        messages,
+        logger: logger(),
+        block,
+        summary: "short replacement",
+        expectedSummary: block.summary,
+        storage,
+        assertOwnership: () => {
+            if (!ownership.active) throw new OobWriteRevokedError()
+        },
+    })
+
+    await started
+    // Simulate the run timing out, its lock moving to a second holder, and the
+    // new holder committing first.
+    ownership.active = false
+    ownership.controller.abort()
+    files.set(stateFile, "second-holder")
+    releaseGate()
+
+    await assert.rejects(write, (error: unknown) => error instanceof OobWriteRevokedError)
+    assert.equal(files.get(stateFile), "second-holder", "the old write must not overwrite")
+})
+
+test("persisting the bypass marker preserves a configured manual default", async () => {
+    const storage = memoryStorage()
+    const sessionID = "ses_oob_marker_default"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.manualMode = "compress-pending"
+
+    await saveSessionState(state, logger(), undefined, storage.storage)
+    const path = join("/mem/oob", `${sessionID}.json`)
+    const persisted = JSON.parse(storage.files.get(path)!) as { manualMode?: boolean }
+    assert.equal(
+        "manualMode" in persisted,
+        false,
+        "no user-authored value exists, so the config default must survive",
+    )
+
+    storage.files.set(
+        path,
+        JSON.stringify({
+            manualMode: true,
+            prune: {
+                tools: {},
+                messages: {
+                    byMessageId: {},
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: { contextLimitAnchors: [] },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+            lastUpdated: "x",
+        }),
+    )
+    await saveSessionState(state, logger(), undefined, storage.storage)
+    const preserved = JSON.parse(storage.files.get(path)!) as { manualMode?: boolean }
+    assert.equal(preserved.manualMode, true, "an existing user setting must win over the marker")
+    const loaded = await loadSessionState(sessionID, logger(), storage.storage)
+    assert.equal(loaded?.manualMode, true)
 })

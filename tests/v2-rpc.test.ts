@@ -13,6 +13,7 @@ import type {
     OutOfBandSessionApi,
     OutOfBandToolHost,
     OobRun,
+    OobRunOwnership,
 } from "../lib/compress/oob"
 import { createOutOfBandRuntime, runOutOfBandAgent } from "../lib/compress/oob"
 import { OobLockedError, type OobLockHandle, type OobSessionLock } from "../lib/compress/oob-lock"
@@ -40,6 +41,10 @@ import { rpc, type CompressInput, type CompressResult } from "../lib/v2/rpc"
 import { setup } from "../lib/v2/index"
 
 const SESSION_ID = "ses_rpc_compress"
+
+function runOwnership(runId: string): OobRunOwnership {
+    return { runId, active: true, controller: new AbortController() }
+}
 
 function result(overrides: Partial<OutOfBandResult> = {}): OutOfBandResult {
     return {
@@ -96,7 +101,7 @@ interface HarnessOptions {
     load?: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     loadPlan?: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     run?: (input: CompressRunInput) => Promise<OutOfBandResult>
-    persist?: (state: SessionState) => Promise<void>
+    persist?: (state: SessionState, options?: { signal?: AbortSignal }) => Promise<void>
     emit?: CompressEmit
 }
 
@@ -176,10 +181,10 @@ function harness(options: HarnessOptions = {}) {
             }
             return result()
         },
-        persist: async (value) => {
+        persist: async (value, persistOptions) => {
             calls.persist += 1
             if (options.persist) {
-                await options.persist(value)
+                await options.persist(value, persistOptions)
             }
         },
         emit,
@@ -284,6 +289,7 @@ test("round observer delegates to the shared runtime and never breaks it", async
         childSessionID: "child-1",
         runId: "run-1",
         status: "running",
+        ownership: runOwnership("run-1"),
     } as OobRun
     observed.register(run)
     assert.deepEqual(rounds, [{ runId: "run-1", childSessionID: "child-1" }])
@@ -300,6 +306,7 @@ test("round observer delegates to the shared runtime and never breaks it", async
             childSessionID: "child-2",
             runId: "run-2",
             status: "running",
+            ownership: runOwnership("run-2"),
         } as OobRun),
     )
 
@@ -312,6 +319,7 @@ test("round observer delegates to the shared runtime and never breaks it", async
             childSessionID: "child-3",
             runId: "run-3",
             status: "running",
+            ownership: runOwnership("run-3"),
         } as OobRun),
     )
     await new Promise((resolve) => setImmediate(resolve))
@@ -379,6 +387,7 @@ test("run adapter binds the plugin runner, shared runtime, and held lock", async
         childSessionID: "child-1",
         runId: "run-1",
         status: "running",
+        ownership: runOwnership("run-1"),
     } as OobRun)
     assert.deepEqual(rounds, [{ runId: "run-1", childSessionID: "child-1" }])
 })
@@ -405,7 +414,10 @@ test("success streams progress, rounds, and a final result under one lock", asyn
     const h = harness({
         run: async (runInput) => {
             assert.equal(runInput.instruction.includes("Reduce the context"), true)
-            assert.equal(runInput.timeoutMs, 30 * 60_000)
+            assert.ok(
+                runInput.timeoutMs > 0 && runInput.timeoutMs <= 30 * 60_000,
+                "the run receives the remaining RPC deadline",
+            )
             const held = await runInput.lock.tryAcquire(SESSION_ID)
             assert.equal(held.sessionID, SESSION_ID)
             assert.equal(held.isHeld(), true)
@@ -558,7 +570,7 @@ test("a load failure under the acquired lock releases it and starts no run", asy
     const output = await h.handler(input(), failWith)
 
     assert.equal(failureType(output), "runFailed")
-    assert.equal(h.calls.loadPlan, 1)
+    assert.equal(h.calls.loadPlan, 2)
     assert.equal(h.calls.load, 1)
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
@@ -570,16 +582,65 @@ test("a load failure under the acquired lock releases it and starts no run", asy
     )
 })
 
-test("a permission revoked before lock acquisition is denied under the lock", async () => {
+test("a final save that stalls is bounded, cancelled, and releases the lock", async () => {
+    let persistSignal: AbortSignal | undefined
+    const h = harness({
+        persist: (_state, options) => {
+            persistSignal = options?.signal
+            return new Promise(() => {})
+        },
+    })
+    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal((h.events.at(-1)?.data as { code: string }).code, "run-failed")
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.persistFailed,
+    )
+    assert.equal(h.calls.run, 1)
+    assert.equal(h.calls.persist, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal(persistSignal?.aborted, true, "the stalled persist must be cancelled")
+})
+
+test("a load that stalls under the lock is bounded and releases the lock", async () => {
+    const h = harness({
+        load: () => new Promise(() => {}),
+    })
+    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal(h.calls.load, 1)
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.calls.persist, 0)
+    assert.equal((h.events.at(-1)?.data as { code: string }).code, "run-failed")
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.loadFailed,
+    )
+})
+
+test("a permission revoked between planning and the lock is denied before any write-capable load", async () => {
     const denyState = createSessionState("compact")
     denyState.sessionId = SESSION_ID
     denyState.compressPermission = "deny"
-    const h = harness({ load: async () => ({ state: denyState, messages: [] }) })
+    let plans = 0
+    const h = harness({
+        loadPlan: async () => {
+            plans += 1
+            return plans === 1
+                ? { state: h.state, messages: [] }
+                : { state: denyState, messages: [] }
+        },
+    })
     const output = await h.handler(input(), failWith)
 
     assert.equal(failureType(output), "permissionDenied")
-    assert.equal(h.calls.loadPlan, 1)
-    assert.equal(h.calls.load, 1)
+    assert.equal(h.calls.loadPlan, 2)
+    assert.equal(h.calls.load, 0, "the write-capable loader must not run")
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.calls.run, 0)
@@ -632,6 +693,60 @@ test("a subagent is allowed when allowSubAgents is true", async () => {
     assert.equal(output.stopped, "completed")
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.calls.run, 1)
+})
+
+test("a lock acquisition that stalls is bounded and fails with the lock error", async () => {
+    const h = harness({
+        tryAcquire: () => new Promise(() => {}),
+    })
+    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.release, 0)
+    assert.equal((h.events.at(-1)?.data as { code: string }).code, "run-failed")
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.lockFailed,
+    )
+})
+
+test("a post-lock plan failure releases the lock and starts no run", async () => {
+    let plans = 0
+    const h = harness({
+        loadPlan: async () => {
+            plans += 1
+            if (plans === 2) throw new Error("plan read failed")
+            return { state: h.state, messages: [] }
+        },
+    })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal(h.calls.loadPlan, 2)
+    assert.equal(h.calls.load, 0)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.loadFailed,
+    )
+})
+
+test("a permission revoked at the write-capable reload is denied defensively", async () => {
+    const denyState = createSessionState("compact")
+    denyState.sessionId = SESSION_ID
+    denyState.compressPermission = "deny"
+    const h = harness({ load: async () => ({ state: denyState, messages: [] }) })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "permissionDenied")
+    assert.equal(h.calls.load, 1)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal((h.events.at(-1)?.data as { code: string }).code, "permission-denied")
 })
 
 test("an unexpected lock acquisition error fails the request", async () => {
@@ -689,9 +804,6 @@ test("timeout and budget return partial results instead of errors", async () => 
         async interrupt() {
             sessionCalls.interrupts += 1
         },
-        async remove() {
-            sessionCalls.removals += 1
-        },
     }
     let h: ReturnType<typeof harness>
     const host: OutOfBandToolHost = {
@@ -718,6 +830,9 @@ test("timeout and budget return partial results instead of errors", async () => 
             runtime,
             directory: "/project",
             storage: storage.storage,
+            removeChild: async () => {
+                sessionCalls.removals += 1
+            },
         }),
     })
 
@@ -981,6 +1096,7 @@ function pluginHarness(options: {
     const synthetics: string[] = []
     const prompts: string[] = []
     const tools = new Map<string, any>()
+    const commands = new Map<string, any>()
     const getAttempts = new Map<string, number>()
     let agentGets = 0
     const memory = memoryStorage()
@@ -1052,8 +1168,9 @@ function pluginHarness(options: {
             synthetic: async (input: { text: string }) => {
                 synthetics.push(input.text)
             },
-            interrupt: async () => {},
-            remove: async ({ sessionID }: { sessionID: string }) => {
+            // Production disposes children through the adapter's supported
+            // interrupt/abort surface; the fake exposes exactly that.
+            interrupt: async ({ sessionID }: { sessionID: string }) => {
                 removed.push(sessionID)
             },
         },
@@ -1083,7 +1200,11 @@ function pluginHarness(options: {
         permission: {},
         command: {
             transform: async (callback: (editor: any) => void) => {
-                callback({ add() {} })
+                callback({
+                    add: (entry: { name: string }) => {
+                        commands.set(entry.name, entry)
+                    },
+                })
                 return { dispose: async () => {} }
             },
         },
@@ -1121,6 +1242,7 @@ function pluginHarness(options: {
         synthetics,
         prompts,
         tools,
+        commands,
         storage: options.storage ?? memory.storage,
         memory,
         lock,
@@ -1646,14 +1768,14 @@ test("a target that moves before the runner reload fails without saving either s
         sessions: new Map([[sessionID, record]]),
         entries: () => [],
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
-        // verifyTarget (0), the RPC loader (1), the subagent state lookup (2),
-        // the handler's session refresh (3), and the runner's initial load (4)
-        // see the original record; the runner's first reload (5) sees the
-        // session after it moved to another directory.
+        // verifyTarget (0), the read-only plan (1), the post-lock plan (2),
+        // the write-capable loader (3), the handler's session refresh (4), and
+        // the runner's initial load (5) see the original record; the runner's
+        // first reload (6) sees the session after it moved to another directory.
         getSession: (id, attempt) => {
             if (id !== sessionID) return undefined
             attempts.push(attempt)
-            return attempt >= 5
+            return attempt >= 6
                 ? {
                       ...record,
                       location: { directory: join(directory, "moved"), workspaceID: "ws-1" },
@@ -1670,8 +1792,8 @@ test("a target that moves before the runner reload fails without saving either s
         const writesBefore = h.memory.writes.length
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
 
-        assert.ok(attempts.includes(5), "the runner reload must be the lookup that moved")
-        assert.ok(!attempts.includes(6), "the move must be observed on the first reload")
+        assert.ok(attempts.includes(6), "the runner reload must be the lookup that moved")
+        assert.ok(!attempts.includes(7), "the move must be observed on the first reload")
         assert.ok(h.agentGets() > 0, "the handler's write-capable load must have succeeded")
         assert.equal(output.type, "runFailed")
         assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
@@ -1742,7 +1864,7 @@ function lateTargetHarness(options: {
 test("a target that moves after a worker round fails without saving either state", async () => {
     process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
     const sessionID = "ses_rpc_after_round_move"
-    const h = lateTargetHarness({ sessionID, movedAt: 7 })
+    const h = lateTargetHarness({ sessionID, movedAt: 8 })
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
         lock: h.lock,
@@ -1752,8 +1874,8 @@ test("a target that moves after a worker round fails without saving either state
         const writesBefore = h.memory.writes.length
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
 
-        assert.ok(h.attempts.includes(7), "the post-round reload must be the lookup that moved")
-        assert.ok(!h.attempts.includes(8), "the runner must not keep loading after the move")
+        assert.ok(h.attempts.includes(8), "the post-round reload must be the lookup that moved")
+        assert.ok(!h.attempts.includes(9), "the runner must not keep loading after the move")
         assert.equal(h.created.length, 1)
         assert.deepEqual(h.removed, h.created)
         assert.equal(h.prompts.length, 1)
@@ -1773,7 +1895,7 @@ test("a target that moves after a worker round fails without saving either state
 test("a target that moves during cleanup validation fails without saving", async () => {
     process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
     const sessionID = "ses_rpc_cleanup_move"
-    const h = lateTargetHarness({ sessionID, movedAt: 8 })
+    const h = lateTargetHarness({ sessionID, movedAt: 9 })
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
         lock: h.lock,
@@ -1783,8 +1905,8 @@ test("a target that moves during cleanup validation fails without saving", async
         const writesBefore = h.memory.writes.length
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
 
-        assert.ok(h.attempts.includes(8), "the cleanup validation must observe the move")
-        assert.ok(!h.attempts.includes(9), "cleanup must stop before the final projection")
+        assert.ok(h.attempts.includes(9), "the cleanup validation must observe the move")
+        assert.ok(!h.attempts.includes(10), "cleanup must stop before the final projection")
         assert.equal(h.created.length, 1)
         assert.deepEqual(h.removed, h.created)
         assert.equal(output.type, "runFailed")
@@ -1801,7 +1923,7 @@ test("a target that moves during cleanup validation fails without saving", async
 test("a target that moves after cleanup persistence fails the request without a second save", async () => {
     process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
     const sessionID = "ses_rpc_final_projection_move"
-    const h = lateTargetHarness({ sessionID, movedAt: 9 })
+    const h = lateTargetHarness({ sessionID, movedAt: 10 })
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
         lock: h.lock,
@@ -1811,7 +1933,7 @@ test("a target that moves after cleanup persistence fails the request without a 
         const writesBefore = h.memory.writes.length
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
 
-        assert.ok(h.attempts.includes(9), "the final projection must observe the move")
+        assert.ok(h.attempts.includes(10), "the final projection must observe the move")
         assert.equal(h.created.length, 1)
         assert.deepEqual(h.removed, h.created)
         assert.equal(output.type, "runFailed")
@@ -1830,7 +1952,7 @@ test("a target that moves after cleanup persistence fails the request without a 
 test("cleanup verification failures fail closed without persisting", async () => {
     process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
     const sessionID = "ses_rpc_cleanup_transient_failure"
-    const h = lateTargetHarness({ sessionID, failedAt: 7 })
+    const h = lateTargetHarness({ sessionID, failedAt: 9 })
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
         lock: h.lock,
@@ -1840,8 +1962,8 @@ test("cleanup verification failures fail closed without persisting", async () =>
         const writesBefore = h.memory.writes.length
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
 
-        assert.ok(h.attempts.includes(8), "the cleanup validation must be attempted")
-        assert.ok(!h.attempts.includes(9), "fail-closed cleanup must stop before the projection")
+        assert.ok(h.attempts.includes(9), "the cleanup validation must be attempted")
+        assert.ok(!h.attempts.includes(10), "fail-closed cleanup must stop before the projection")
         assert.equal(h.created.length, 1)
         assert.deepEqual(h.removed, h.created)
         assert.equal(output.type, "runFailed")
@@ -2303,6 +2425,205 @@ test("a config-level deny is reflected in a dry-run plan", async () => {
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
         assert.equal(output.plan.permission, "deny")
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("the registered command dispatch runs OOB through the same session adapter", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_command_oob"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+
+        assert.ok(
+            !h.synthetics.some((notice) => notice.includes("DCP command failed")),
+            "the command must not fail",
+        )
+        assert.equal(h.created.length, 1, "the command must start exactly one worker")
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+        assert.equal(output.stopped, "completed")
+        assert.equal(h.created.length, 2)
+        assert.deepEqual(h.removed, h.created)
+        assert.equal(h.lockCalls.acquire, 2, "each entry point takes exactly one lock")
+        assert.equal(h.lockCalls.release, 2)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("permission changing between planning and the lock performs zero writes", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_permission_changed"
+    const allow = {
+        id: sessionID,
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+        location: { directory, workspaceID: "ws-1" },
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    }
+    const deny = {
+        ...allow,
+        permissions: [{ action: "compress", resource: "*", effect: "deny" }],
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([[sessionID, allow]]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+        getSession: (id, attempt) => (id === sessionID && attempt >= 2 ? deny : allow),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.equal(output.type, "permissionDenied")
+        assert.equal(h.created.length, 0, "no worker may start")
+        assert.deepEqual(h.memory.writes, [], "the write-capable loader must never run")
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("snapshot during a live RPC run reports the user's manual mode, not the bypass", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_snapshot_live"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        let duringRun: { manualMode: boolean } | undefined
+        h.ctx.session.wait = async () => {
+            duringRun = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        }
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.equal(output.stopped, "completed")
+        assert.equal(duringRun?.manualMode, false, "the OOB bypass must not look like manual mode")
+        const persisted = JSON.parse(
+            h.memory.files.get(join("/mem/dcp", `${sessionID}.json`))!,
+        ) as { manualMode: boolean }
+        assert.equal(persisted.manualMode, false)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("persistence during a run keeps a configured manual default of on", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_manual_default_on"
+    const configIo = memoryConfig()
+    configIo.files.set(
+        configIo.configPath,
+        JSON.stringify({ manualMode: { enabled: true, automaticStrategies: true } }),
+    )
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: configIo,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.equal(output.stopped, "completed")
+        const persisted = JSON.parse(
+            h.memory.files.get(join("/mem/dcp", `${sessionID}.json`))!,
+        ) as { manualMode: boolean }
+        assert.equal(
+            persisted.manualMode,
+            true,
+            "the configured default must not be persisted as off",
+        )
     } finally {
         await cleanup?.()
     }

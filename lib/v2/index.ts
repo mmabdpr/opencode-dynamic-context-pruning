@@ -48,7 +48,9 @@ import {
     removeDcpNotices,
     runOutOfBandAgent,
     type OutOfBandResult,
+    type OutOfBandSessionApi,
     type OutOfBandToolHost,
+    type RemoveChild,
 } from "../compress/oob"
 import { createOobGate, isCompressionCommand } from "../compress/oob-guard"
 import {
@@ -166,6 +168,22 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     // Worker writes must save through the plugin's injected adapter and a
     // failed save must surface instead of being swallowed.
     const oobWriteStorage: StorageOptions = { ...options.storage, throwOnError: true }
+    // The pinned @opencode/plugin 2.0.4 adapter exposes create/get/prompt/
+    // wait/context/synthetic/interrupt but no session removal method. Build an
+    // explicit adapter for the OOB runner instead of casting ctx.session, and
+    // dispose children through the supported interrupt/abort surface.
+    const oobSessionApi: OutOfBandSessionApi = {
+        create: (input) => ctx.session.create(input),
+        prompt: (input) => ctx.session.prompt(input),
+        wait: (input) => ctx.session.wait(input),
+        context: (input) => ctx.session.context(input),
+        get: (input) => ctx.session.get(input),
+        synthetic: (input) => ctx.session.synthetic(input),
+        interrupt: (input) => ctx.session.interrupt(input),
+    }
+    const removeOobChild: RemoveChild = async (sessionID) => {
+        await ctx.session.interrupt({ sessionID })
+    }
 
     async function isOutOfBandSession(sessionID: string): Promise<boolean> {
         if (oobSessions.has(sessionID)) {
@@ -576,12 +594,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 activeMessageIds: state.sessionId
                     ? activeContextIds.get(state.sessionId)
                     : undefined,
-                storage: oobWriteStorage,
+                storage: hooks.storage,
                 fetchSessionMessages: fetchValidatedTargetMessages,
                 validateTarget: async (sessionID: string) => {
                     await verifyCompressTarget(sessionID)
                 },
-                onPersistenceError: hooks?.onPersistenceError,
+                assertOwnership: hooks.assertOwnership,
+                onPersistenceError: hooks.onPersistenceError,
             }) as any,
     }
     const oobToolDefinitions = createOutOfBandTools(oobHost)
@@ -609,7 +628,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         return runOobCommandWithLockNotice({
             run: () =>
                 runOutOfBandAgent({
-                    session: ctx.session as any,
+                    session: oobSessionApi,
                     host: oobHost,
                     state: input.state,
                     messages: input.messages,
@@ -618,8 +637,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     instruction: input.instruction,
                     onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
                     onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
+                    removeChild: removeOobChild,
+                    storage: oobWriteStorage,
                 }),
-            session: ctx.session as any,
+            session: oobSessionApi,
             sessionID: input.sessionID,
             onSettled: (completed) => entry.release(completed),
         })
@@ -850,21 +871,23 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         },
         loadPlan,
         lock: oobLock,
-        persist: (state) =>
+        persist: (state, persistOptions) =>
             saveSessionState(state, logger, undefined, {
                 ...options.storage,
                 throwOnError: true,
+                signal: persistOptions?.signal,
             }),
         emit: (name, data) => emitCompressEvent(name, data),
         onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
         onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
         run: createOutOfBandRunAdapter({
             run: runOutOfBandAgent,
-            session: ctx.session as any,
+            session: oobSessionApi,
             host: oobHost,
             runtime: oobRuntime,
             directory: ctx.location.directory,
             storage: oobWriteStorage,
+            removeChild: removeOobChild,
         }),
     })
     const registration = await ctx.rpc.register(rpc, {

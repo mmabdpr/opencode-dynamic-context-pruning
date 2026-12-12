@@ -35,8 +35,15 @@ export interface OutOfBandSessionApi {
     get(input: any): Promise<any>
     synthetic(input: any): Promise<any>
     interrupt?(input: any): Promise<any>
-    remove?(input: any): Promise<any>
 }
+
+/**
+ * Disposes a child session through an injected adapter. The pinned
+ * `@opencode/plugin` 2.0.4 adapter exposes `interrupt` but no session removal
+ * method, so production supplies an abort-based implementation and a missing
+ * adapter must fail closed instead of silently leaking the child.
+ */
+export type RemoveChild = (childSessionID: string) => Promise<void>
 
 export type LoadTarget = (
     sessionID: string,
@@ -49,9 +56,13 @@ export interface LegacyRangeExecutor {
 export interface LegacyRangeHooks {
     /** Carries a worker-write persistence failure back to the run. */
     onPersistenceError?: (error: unknown) => void
+    /** Persistence seam bound to this run's ownership/cancellation signal. */
+    storage?: StorageOptions
+    /** Throws a typed error once this run no longer owns the target. */
+    assertOwnership?: () => void
 }
 
-export type LegacyFor = (state: SessionState, hooks?: LegacyRangeHooks) => LegacyRangeExecutor
+export type LegacyFor = (state: SessionState, hooks: LegacyRangeHooks) => LegacyRangeExecutor
 
 export type OutOfBandStopReason = "completed" | "timeout" | "budget" | "no-progress" | "failed"
 
@@ -76,6 +87,36 @@ export class OobPersistenceError extends Error {
         super(message)
         this.name = "OobPersistenceError"
     }
+}
+
+/**
+ * A worker write was still suspended when its run timed out, was revoked, or
+ * lost the session lock. The write must not commit over the next holder.
+ */
+export class OobWriteRevokedError extends Error {
+    constructor(message = "The out-of-band run no longer owns the target session.") {
+        super(message)
+        this.name = "OobWriteRevokedError"
+    }
+}
+
+/** A child session existed but no disposal adapter was configured. */
+export class OobChildDisposalError extends Error {
+    constructor(message = "The out-of-band child session could not be disposed.") {
+        super(message)
+        this.name = "OobChildDisposalError"
+    }
+}
+
+/**
+ * Ownership token captured when the run acquires the lock. Tool writes and
+ * cleanup persistence consult it before committing; aborting the signal also
+ * cancels any filesystem write already in flight.
+ */
+export interface OobRunOwnership {
+    runId: string
+    active: boolean
+    controller: AbortController
 }
 
 export interface OutOfBandResult {
@@ -176,6 +217,8 @@ export interface OobRun {
     rangeReads: Map<string, string>
     /** First worker-write persistence failure observed in this run. */
     persistenceError?: unknown
+    /** Lock/write ownership token captured when the run acquired the lock. */
+    ownership: OobRunOwnership
 }
 
 export interface OutOfBandRuntime {
@@ -209,6 +252,12 @@ export interface OutOfBandAgentInput {
     onChildSessionCreated?: (childSessionID: string) => void
     /** Called after a child is removed, so cached isolation can be dropped. */
     onChildSessionRemoved?: (childSessionID: string) => void
+    /**
+     * Disposes a child session. Production wires this to the plugin SDK's
+     * supported abort surface; a missing adapter is recorded and fails closed
+     * for a late child instead of silently leaking it.
+     */
+    removeChild?: RemoveChild
     /**
      * Skip the legacy synthetic summary. RPC-driven runs stream their own
      * result and must never copy worker text into the public transcript.
@@ -729,6 +778,8 @@ export interface RecompressedBlockInput {
     expectedSummary?: string
     /** Persistence seam for the replacement save. */
     storage?: StorageOptions
+    /** Re-checked immediately before the replacement is committed. */
+    assertOwnership?: () => void
     /** Notified when the replacement save fails, before the error is rethrown. */
     onPersistenceError?: (error: unknown) => void
 }
@@ -849,8 +900,10 @@ export async function applyRecompressedBlock(
         created.durationMs = Date.now() - started
     }
     try {
+        input.assertOwnership?.()
         await saveSessionState(state, input.logger, undefined, input.storage)
     } catch (error) {
+        input.assertOwnership?.()
         input.onPersistenceError?.(error)
         throw error
     }
@@ -976,6 +1029,13 @@ function requireRun(host: OutOfBandToolHost, childSessionID: string): OobRun {
         throw new Error(`DCP out-of-band tool-call budget exhausted (${run.maxToolCalls} calls).`)
     }
     return run
+}
+
+/** Re-check the lock/write ownership token at a commit point. */
+export function assertRunOwnership(run: OobRun): void {
+    if (!run.ownership.active) {
+        throw new OobWriteRevokedError()
+    }
 }
 
 function assertRunMutable(host: OutOfBandToolHost, run: OobRun): void {
@@ -1396,7 +1456,8 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                     topic: args.topic,
                     compressCallId: callId,
                     expectedSummary: readSummary,
-                    storage: host.storage,
+                    storage: { ...host.storage, signal: run.ownership.controller.signal },
+                    assertOwnership: () => assertRunOwnership(run),
                     onPersistenceError: (error) => {
                         run.persistenceError ??= error
                     },
@@ -1456,19 +1517,19 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 assertRunMutable(host, run)
                 // The command host already holds serial(targetSessionID). The
                 // child must apply directly to the target and never re-enter it.
-                // The marker grants this write the in-flight bypass; keep any
-                // explicit user choice and put it back if the write fails
-                // before finalize, so cleanup cannot restore an older toggle.
-                const manualModeBeforeWrite = loaded.state.manualMode
-                if (manualModeBeforeWrite !== "compress-pending") {
-                    loaded.state.manualMode = "compress-pending"
-                }
+                // The out-of-band bypass is a separate field, so it grants this
+                // write in-flight access without ever becoming the user's
+                // effective manual-mode value seen by snapshot or persistence.
+                const bypassBeforeWrite = loaded.state.manualModeBypass
+                loaded.state.manualModeBypass = true
                 try {
                     await host
                         .legacyFor(loaded.state, {
                             onPersistenceError: (error) => {
                                 run.persistenceError ??= error
                             },
+                            storage: { ...host.storage, signal: run.ownership.controller.signal },
+                            assertOwnership: () => assertRunOwnership(run),
                         })
                         .execute(
                             {
@@ -1494,12 +1555,7 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                             },
                         )
                 } finally {
-                    if (
-                        manualModeBeforeWrite !== "compress-pending" &&
-                        loaded.state.manualMode === "compress-pending"
-                    ) {
-                        loaded.state.manualMode = manualModeBeforeWrite
-                    }
+                    loaded.state.manualModeBypass = bypassBeforeWrite
                 }
 
                 afterLoad = await loadRunTarget(host, run)
@@ -1646,9 +1702,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     const globalReadBudget = Math.max(1, input.readTokenBudget ?? OOB_READ_TOKEN_BUDGET)
     const roundToolCallBudget = Math.max(1, input.roundToolCallBudget ?? OOB_ROUND_TOOL_CALL_BUDGET)
 
-    let previousManualMode = input.state.manualMode
-    /** A manual-mode value the user set while the run was active. */
-    let userManualMode: SessionState["manualMode"] | undefined
     let loaded:
         | { state: SessionState; messages: WithParts[]; allMessages?: WithParts[] }
         | undefined
@@ -1676,11 +1729,24 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     let targetMoved = false
     /** First worker-write persistence failure; surfaces as a typed failure. */
     let persistenceFailure: unknown
+    /** A late child that could not be disposed because no adapter exists. */
+    let disposalFailure: unknown
+    /** Every ownership token this run handed to a worker. */
+    const ownershipTokens: OobRunOwnership[] = []
+    /** Cancels any cleanup save that outlives the cleanup budget. */
+    const cleanupAbort = new AbortController()
 
     let activeChildID: string | undefined
     let activeRun: OobRun | undefined
 
     const lock = input.lock ?? host.lock ?? createOobSessionLock(input.lockOptions)
+
+    async function removeChildSession(childID: string): Promise<void> {
+        if (!input.removeChild) {
+            throw new OobChildDisposalError("No child disposal adapter is configured.")
+        }
+        await input.removeChild(childID)
+    }
 
     async function disposeActiveWorker(status?: OobRunStatus): Promise<void> {
         const childID = activeChildID
@@ -1690,13 +1756,20 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         if (activeRun && status) {
             activeRun.status = status
         }
+        if (activeRun) {
+            activeRun.ownership.active = false
+            activeRun.ownership.controller.abort()
+        }
         host.runtime.revoke(childID, activeRun?.status)
         activeChildID = undefined
         activeRun = undefined
-        try {
-            await settleWithinBound(session.remove?.({ sessionID: childID }))
-        } catch {
-            // Child sessions are disposable; failing to remove one must not fail compression.
+        const outcome = await bounded(removeChildSession(childID))
+        if (outcome.kind !== "value") {
+            logger.warn("Failed to dispose an out-of-band child session", {
+                sessionID,
+                childSessionID: childID,
+                reason: outcome.kind,
+            })
         }
         input.onChildSessionRemoved?.(childID)
     }
@@ -1715,13 +1788,10 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             )
         }
         if (activate) {
-            // After the first round, a reloaded mode that is not our marker is
-            // the user's explicit toggle made through the manual RPC. Remember
-            // it before reinstalling the marker so cleanup cannot clobber it.
-            if (roundsStarted > 0 && current.state.manualMode !== "compress-pending") {
-                userManualMode = current.state.manualMode
-            }
-            current.state.manualMode = "compress-pending"
+            // The bypass is separate from the user's manual-mode value. A
+            // toggle made through the manual RPC or the configured default is
+            // therefore never overwritten or restored by this run.
+            current.state.manualModeBypass = true
         }
         return current
     }
@@ -1749,6 +1819,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         })
         if (activeRun) {
             activeRun.status = "revoked"
+            activeRun.ownership.active = false
+            activeRun.ownership.controller.abort()
         }
         const childID = activeChildID
         if (childID) {
@@ -1791,7 +1863,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         if (loaded.state.sessionId !== sessionID) {
             throw new Error("Loaded session does not match the out-of-band target.")
         }
-        previousManualMode = loaded.state.manualMode
+        loaded.state.manualModeBypass = true
         const allMessages = loaded.allMessages ?? loaded.messages
         assignMessageRefs(loaded.state, allMessages)
         syncCompressionBlocks(loaded.state, logger, allMessages)
@@ -1831,7 +1903,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             )
         }
 
-        loaded.state.manualMode = "compress-pending"
+        loaded.state.manualModeBypass = true
 
         while (true) {
             if (lockLost) {
@@ -1896,7 +1968,15 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 if (typeof lateSessionID !== "string" || lateSessionID.length === 0) return
                 lateChildDisposed = true
                 host.runtime.revoke(lateSessionID, "timeout")
-                await settleWithinBound(session.remove?.({ sessionID: lateSessionID }))
+                const outcome = await bounded(removeChildSession(lateSessionID))
+                if (outcome.kind !== "value") {
+                    disposalFailure ??= new OobChildDisposalError()
+                    logger.warn("Failed to dispose a late out-of-band child session", {
+                        sessionID,
+                        childSessionID: lateSessionID,
+                        reason: outcome.kind,
+                    })
+                }
                 input.onChildSessionRemoved?.(lateSessionID)
             }
             const createPromise = session.create({
@@ -1988,7 +2068,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 revision: targetRevision(current.state, current.messages),
                 blockReads: new Map(),
                 rangeReads: new Map(),
+                ownership: { runId: roundId, active: true, controller: new AbortController() },
             }
+            ownershipTokens.push(run.ownership)
             activeRun = run
             const roundStartReclaimed = totalReclaimed
             let roundReport: string | undefined
@@ -2044,6 +2126,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
 
                 if (outcome.kind === "lock-lost") {
                     run.status = "revoked"
+                    run.ownership.active = false
+                    run.ownership.controller.abort()
                     stopped = "failed"
                     stopDetail =
                         "the out-of-band compression lock was taken over by another process"
@@ -2055,6 +2139,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     roundTimedOut = true
                     run.status = "timeout"
                     // Revoke first so no tool call can write while we interrupt.
+                    run.ownership.active = false
+                    run.ownership.controller.abort()
                     host.runtime.revoke(childSessionID, "timeout")
                     try {
                         await settleWithinBound(session.interrupt?.({ sessionID: childSessionID }))
@@ -2069,17 +2155,31 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     run.status = "completed"
                 }
 
-                try {
-                    const [entries, childSession] = await Promise.all([
-                        session.context({ sessionID: childSessionID }),
-                        session.get({ sessionID: childSessionID }),
-                    ])
-                    roundReport = extractAssistantText(history(entries as any, childSession as any))
-                    lastReport = roundReport
-                } catch (reportError: any) {
-                    logger.debug("Failed to read out-of-band worker report", {
-                        error: reportError?.message ?? String(reportError),
-                    })
+                // After a timeout the caller needs the partial result and the
+                // lock back, so never wait on the child's context/report with
+                // no bound. A live round still gets the remaining budget.
+                if (!roundTimedOut) {
+                    const reportOutcome = await bounded(
+                        Promise.all([
+                            session.context({ sessionID: childSessionID }),
+                            session.get({ sessionID: childSessionID }),
+                        ]),
+                        Math.max(1, Math.min(cleanupBoundMs, remainingMs())),
+                    )
+                    if (reportOutcome.kind === "value") {
+                        const [entries, childSession] = reportOutcome.value
+                        roundReport = extractAssistantText(
+                            history(entries as any, childSession as any),
+                        )
+                        lastReport = roundReport
+                    } else {
+                        logger.debug("Failed to read out-of-band worker report", {
+                            reason:
+                                reportOutcome.kind === "error"
+                                    ? String(reportOutcome.error)
+                                    : "timeout",
+                        })
+                    }
                 }
             } catch (roundError: any) {
                 roundFailed = true
@@ -2232,30 +2332,37 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 }
             }
             const restoreState = loaded?.state ?? input.state
-            // The run owns the "compress-pending" marker it sets each round.
-            // A value other than the marker at cleanup is the user's latest
-            // explicit toggle, including one made during the final round after
-            // the last reload, so it must win over any earlier tracked choice.
-            if (restoreState.manualMode === "compress-pending") {
-                restoreState.manualMode =
-                    userManualMode !== undefined ? userManualMode : previousManualMode
-            }
+            // The bypass is internal to this run. The user's manual mode (or
+            // the configured default) is never rewritten by cleanup.
+            restoreState.manualModeBypass = false
             if (targetMoved) {
                 logger.debug("Skipping state save for a target that left this workspace", {
                     sessionID,
                 })
             } else {
                 const saveOutcome = await bounded(
-                    saveSessionState(restoreState, logger, undefined, input.storage),
+                    saveSessionState(restoreState, logger, undefined, {
+                        ...input.storage,
+                        signal: cleanupAbort.signal,
+                    }),
                 )
-                if (saveOutcome.kind === "error") {
-                    logger.debug("Failed to persist restored manual mode", {
+                if (saveOutcome.kind === "timeout") {
+                    // Cancel the underlying write rather than merely racing it.
+                    cleanupAbort.abort()
+                } else if (saveOutcome.kind === "error") {
+                    logger.debug("Failed to persist the restored out-of-band state", {
                         error: String(saveOutcome.error),
                     })
                 }
             }
         } finally {
             clearInterval(heartbeatTimer)
+            // No write from this run may commit after the lock is released.
+            cleanupAbort.abort()
+            for (const ownership of ownershipTokens) {
+                ownership.active = false
+                ownership.controller.abort()
+            }
             await lockHandle.release()
         }
     }
@@ -2265,6 +2372,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     }
     if (persistenceFailure !== undefined) {
         throw new OobPersistenceError()
+    }
+    if (disposalFailure !== undefined) {
+        throw disposalFailure
     }
 
     try {

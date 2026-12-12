@@ -27,6 +27,12 @@ export interface ToolContext {
     fetchSessionMessages?: (sessionID: string) => Promise<WithParts[]>
     /** Re-validates the target immediately before the legacy writer persists. */
     validateTarget?: (sessionID: string) => Promise<void>
+    /**
+     * Re-checks that the out-of-band run that started this write still owns
+     * the session lock. A suspended write that resumes after a timeout or lock
+     * hand-off must fail before touching the target.
+     */
+    assertOwnership?: () => void
     /** Notified when a worker-write persistence attempt fails. */
     onPersistenceError?: (error: unknown) => void
 }

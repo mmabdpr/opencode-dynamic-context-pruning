@@ -40,9 +40,19 @@ export async function prepareSession(
     toolCtx: RunContext,
     title: string,
 ): Promise<PreparedSession> {
-    await refreshManualMode(ctx.state, toolCtx.sessionID, ctx.logger, ctx.config.manualMode.enabled)
+    await refreshManualMode(
+        ctx.state,
+        toolCtx.sessionID,
+        ctx.logger,
+        ctx.config.manualMode.enabled,
+        ctx.storage,
+    )
 
-    if (ctx.state.manualMode && ctx.state.manualMode !== "compress-pending") {
+    if (
+        ctx.state.manualMode &&
+        ctx.state.manualMode !== "compress-pending" &&
+        !ctx.state.manualModeBypass
+    ) {
         throw new Error(
             "Manual mode: compress blocked. Do not retry until `<compress triggered manually>` appears in user context.",
         )
@@ -101,9 +111,11 @@ export async function finalizeSession(
             ctx.storage,
         )
     }
-    // Validate the exact target again before the legacy writer persists. A
-    // target that left this workspace belongs to another process, so this
-    // process must not save over it.
+    // A suspended write may resume after the run timed out or the lock moved
+    // to another process. Re-check ownership before the commit, then validate
+    // the exact target again: a target that left this workspace belongs to
+    // another process, so this process must not save over it.
+    ctx.assertOwnership?.()
     if (ctx.validateTarget) {
         await ctx.validateTarget(toolCtx.sessionID)
     }
@@ -111,6 +123,9 @@ export async function finalizeSession(
     try {
         await saveSessionState(ctx.state, ctx.logger, undefined, ctx.storage)
     } catch (error) {
+        // If the write was cancelled because ownership moved, surface the
+        // typed revocation instead of the transport's abort error.
+        ctx.assertOwnership?.()
         ctx.onPersistenceError?.(error)
         throw error
     }

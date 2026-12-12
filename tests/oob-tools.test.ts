@@ -303,6 +303,11 @@ function createHarness(
             revision: targetRevision(target.state, target.messages),
             blockReads: new Map(),
             rangeReads: new Map(),
+            ownership: {
+                runId: "run-1",
+                active: true,
+                controller: new AbortController(),
+            },
             ...overrides,
         }
         runtime.register(run)
@@ -677,9 +682,6 @@ test("runs an autonomous child that reads, decides, writes, and reports", async 
             notices.push(input)
         },
         async interrupt() {},
-        async remove(input: any) {
-            removals.push(input)
-        },
     }
 
     const result = await runOutOfBandAgent({
@@ -689,6 +691,9 @@ test("runs an autonomous child that reads, decides, writes, and reports", async 
         messages: harness.target.messages,
         sessionID: harness.target.sessionID,
         directory: "/tmp/project",
+        removeChild: async (sessionID: string) => {
+            removals.push({ sessionID })
+        },
         instruction,
         onChildSessionCreated: (id) => createdMarks.push(id),
     })
@@ -789,10 +794,6 @@ test("starts a fresh worker round when the previous worker reports CONTINUE", as
         },
         async synthetic() {},
         async interrupt() {},
-        async remove({ sessionID }: any) {
-            runsAtRemove.push(harness.runtime.runs.size)
-            marks.push(sessionID)
-        },
     }
     reports.set("child-round-1", "First range compressed.\nDCP-OOB: CONTINUE")
     reports.set("child-round-2", "Second range compressed.\nDCP-OOB: DONE")
@@ -805,6 +806,10 @@ test("starts a fresh worker round when the previous worker reports CONTINUE", as
         sessionID: harness.target.sessionID,
         directory: "/tmp/project",
         instruction,
+        removeChild: async (sessionID: string) => {
+            runsAtRemove.push(harness.runtime.runs.size)
+            marks.push(sessionID)
+        },
     })
 
     assert.equal(result.rounds, 2)
@@ -884,7 +889,6 @@ test("continues after a worker exhausts its round write budget even if it report
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -944,7 +948,6 @@ test("a worker that requests CONTINUE without net progress stops the loop", asyn
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -995,7 +998,6 @@ test("global write budget prevents another worker round", async () => {
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1085,7 +1087,6 @@ test("per-round read budgets refresh while global reads accumulate", async () =>
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1147,7 +1148,6 @@ test("global read budget stops before another worker round", async () => {
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1196,7 +1196,6 @@ test("default round read budget is capped by the child model limit", async () =>
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1240,7 +1239,6 @@ test("timeout revokes the run before interrupting and reports the wall-clock sto
         async interrupt() {
             runsAtInterrupt = harness.runtime.runs.size
         },
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1300,7 +1298,6 @@ test("orchestrator reports budget exhaustion without claiming the target was rea
             notices.push(input.text)
         },
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1343,7 +1340,6 @@ test("an empty user instruction falls back to the default agent instruction", as
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     await runOutOfBandAgent({

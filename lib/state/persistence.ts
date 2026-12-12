@@ -47,7 +47,12 @@ export interface StorageIo {
     existsSync(path: string): boolean
     mkdir(path: string, options: { recursive: boolean }): Promise<void>
     readFile(path: string, encoding: "utf-8"): Promise<string>
-    writeFile(path: string, content: string, encoding: "utf-8"): Promise<void>
+    writeFile(
+        path: string,
+        content: string,
+        encoding: "utf-8",
+        options?: { signal?: AbortSignal },
+    ): Promise<void>
     readdir(path: string): Promise<string[]>
 }
 
@@ -62,6 +67,12 @@ export interface StorageOptions {
      * the best-effort behavior.
      */
     throwOnError?: boolean
+    /**
+     * Cancels an outstanding write when a caller's bounded cleanup decides the
+     * run no longer owns the target. The real adapter forwards it to
+     * `fs.writeFile`; in-memory fakes can reject or skip a cancelled write.
+     */
+    signal?: AbortSignal
 }
 
 const nodeStorageIo: StorageIo = {
@@ -70,7 +81,8 @@ const nodeStorageIo: StorageIo = {
         await fs.mkdir(path, options)
     },
     readFile: (path, encoding) => fs.readFile(path, encoding),
-    writeFile: (path, content, encoding) => fs.writeFile(path, content, encoding),
+    writeFile: (path, content, encoding, options) =>
+        fs.writeFile(path, content, { encoding, signal: options?.signal }),
     readdir: (path) => fs.readdir(path),
 }
 
@@ -108,7 +120,7 @@ async function writePersistedSessionState(
 
     const filePath = getSessionFilePath(dir, sessionId)
     const content = JSON.stringify(state, null, 2)
-    await io.writeFile(filePath, content, "utf-8")
+    await io.writeFile(filePath, content, "utf-8", { signal: options?.signal })
 
     logger.info("Saved session state to disk", {
         sessionId,
@@ -130,15 +142,16 @@ export async function saveSessionState(
         // The in-memory "compress-pending" marker is an internal bypass, not a
         // user toggle. Persist only the user's real choice: when the marker is
         // active keep whatever manual mode was already stored instead of
-        // turning the temporary bypass into "manual on".
-        const persistedManualMode =
-            sessionState.manualMode === "compress-pending"
-                ? await loadManualModeSetting(sessionState.sessionId, logger, options)
-                : undefined
+        // turning the temporary bypass into "manual on". With no stored value,
+        // omit the field entirely so the next load keeps the configured
+        // default instead of silently persisting "off".
+        const markerActive = sessionState.manualMode === "compress-pending"
+        const persistedManualMode = markerActive
+            ? await loadManualModeSetting(sessionState.sessionId, logger, options)
+            : undefined
 
         const state: PersistedSessionState = {
             sessionName: sessionName,
-            manualMode: persistedManualMode ?? (sessionState.manualMode === "active"),
             prune: {
                 tools: Object.fromEntries(sessionState.prune.tools),
                 messages: serializePruneMessagesState(sessionState.prune.messages),
@@ -150,6 +163,11 @@ export async function saveSessionState(
             },
             stats: sessionState.stats,
             lastUpdated: new Date().toISOString(),
+        }
+        if (persistedManualMode !== undefined) {
+            state.manualMode = persistedManualMode
+        } else if (!markerActive) {
+            state.manualMode = sessionState.manualMode === "active"
         }
 
         await writePersistedSessionState(sessionState.sessionId, state, logger, options)

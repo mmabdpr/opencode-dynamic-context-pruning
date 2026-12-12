@@ -364,6 +364,13 @@ export interface SessionState {
     sessionId: string | null
     isSubAgent: boolean
     manualMode: false | "active" | "compress-pending"
+    /**
+     * Internal bypass for an out-of-band worker write. It is deliberately
+     * separate from `manualMode`: snapshot and persistence only ever observe
+     * the user's real manual choice (or the configured default), never this
+     * transient marker.
+     */
+    manualModeBypass: boolean
     compressPermission: "ask" | "allow" | "deny" | undefined
     pendingManualTrigger: PendingManualTrigger | null
     prune: Prune
