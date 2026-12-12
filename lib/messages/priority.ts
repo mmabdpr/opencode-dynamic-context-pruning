@@ -41,9 +41,6 @@ export function buildPriorityMap(
         }
 
         const rawMessageId = message.info.id
-        if (typeof rawMessageId !== "string" || rawMessageId.length === 0) {
-            continue
-        }
 
         const ref = state.messageIds.byRawId.get(rawMessageId)
         if (!ref) {
