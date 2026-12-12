@@ -1477,6 +1477,12 @@ test("timeout revokes the run before interrupting and reports the wall-clock sto
     const notices: string[] = []
     const childID = "child-timeout"
     let runsAtInterrupt = -1
+    // Advance the monotonic clock only once the worker has actually started
+    // waiting. A loaded host can otherwise reach the pre-create deadline check
+    // late and time out before any child exists, where no interrupt is a
+    // correct result and this assertion would be meaningless.
+    let waiting = false
+    const now = () => (waiting ? 11 : 0)
 
     const session = {
         async create() {
@@ -1484,6 +1490,7 @@ test("timeout revokes the run before interrupting and reports the wall-clock sto
         },
         async prompt() {},
         async wait() {
+            waiting = true
             return new Promise(() => {})
         },
         async context() {
@@ -1513,7 +1520,8 @@ test("timeout revokes the run before interrupting and reports the wall-clock sto
         sessionID: harness.target.sessionID,
         directory: "/tmp/project",
         instruction: "compress as much as possible",
-        timeoutMs: 10,
+        now,
+        deadlineAt: 10,
     })
 
     assert.equal(result.stopped, "timeout")

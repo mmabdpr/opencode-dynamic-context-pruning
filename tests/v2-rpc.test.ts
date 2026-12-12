@@ -1478,10 +1478,13 @@ function pluginHarness(options: {
     models?: Array<{ providerID: string; id: string; limit: { context: number } }>
     /** Captures registered session hook callbacks by name. */
     hooks?: Map<string, (event: any) => Promise<unknown>>
+    /** Clock for the fake shared lock's lease metadata; defaults to Date.now. */
+    now?: () => number
 }) {
     const configIo = options.config ?? memoryConfig()
     const promptStore = options.prompts ?? memoryPromptStore()
     const logger = memoryLogger()
+    const lockNow = options.now ?? (() => Date.now())
     const handlers: Record<string, (input: any, context: any) => Promise<any>> = {}
     const events: Array<{ name: string; data: any }> = []
     const created: string[] = []
@@ -1499,20 +1502,23 @@ function pluginHarness(options: {
         directory: "/mem/locks",
         tryAcquire: async (sessionID) => {
             lockCalls.acquire += 1
+            const acquiredAt = lockNow()
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID,
+                runId: "run-registered",
+                pid: 1,
+                hostname: "host",
+                startedAt: acquiredAt,
+                heartbeatAt: acquiredAt,
+            }
             return {
                 sessionID,
                 lockPath: `/mem/locks/${sessionID}.lock`,
-                metadata: {
-                    sessionID,
-                    runId: "run-registered",
-                    pid: 1,
-                    hostname: "host",
-                    startedAt: 1,
-                    heartbeatAt: 1,
-                },
+                metadata,
                 isHeld: () => true,
                 heartbeat: async () => {
                     lockCalls.heartbeat += 1
+                    metadata.heartbeatAt = lockNow()
                     return true
                 },
                 release: async () => {
@@ -3706,6 +3712,7 @@ test("a native command request fails closed while the shared lock is held", asyn
             if (held) {
                 throw new OobLockedError("held by another process", id, `/mem/locks/${id}.lock`)
             }
+            const acquiredAt = Date.now()
             return {
                 sessionID: id,
                 lockPath: `/mem/locks/${id}.lock`,
@@ -3714,8 +3721,8 @@ test("a native command request fails closed while the shared lock is held", asyn
                     runId: "run-native",
                     pid: 1,
                     hostname: "host",
-                    startedAt: 1,
-                    heartbeatAt: 1,
+                    startedAt: acquiredAt,
+                    heartbeatAt: acquiredAt,
                 },
                 isHeld: () => true,
                 heartbeat: async () => true,
@@ -4249,6 +4256,7 @@ test("a native command waits for the deferred reset before starting its runner",
 test("a native command drops its admission when the queue outlives the lock lease", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_command_lease_expired"
+    let clock = 1_000
     const h = pluginHarness({
         directory,
         workspaceID: "ws-1",
@@ -4270,8 +4278,8 @@ test("a native command drops its admission when the queue outlives the lock leas
                 : [],
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
         config: memoryConfig(),
+        now: () => clock,
     })
-    let clock = 1_000
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
         lock: h.lock,
@@ -4339,6 +4347,7 @@ test("a native command drops its admission when the queue outlives the lock leas
 test("a delegated command drops its admission when the queue outlives the lock lease", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_host_lease_expired"
+    let clock = 1_000
     const h = pluginHarness({
         directory,
         workspaceID: "ws-1",
@@ -4360,8 +4369,8 @@ test("a delegated command drops its admission when the queue outlives the lock l
                 : [],
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
         config: memoryConfig(),
+        now: () => clock,
     })
-    let clock = 1_000
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
         lock: h.lock,
@@ -4423,6 +4432,542 @@ test("a delegated command drops its admission when the queue outlives the lock l
         assert.ok(
             h.synthetics.some((notice) => notice.includes("already running")),
             "the expired admission must announce the already-running outcome",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a takeover during a blocked target load starts no runner and releases the lease once", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_takeover_load"
+    const lockCalls = { acquire: 0, release: 0, heartbeat: 0 }
+    let takenOver = false
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            lockCalls.acquire += 1
+            const acquiredAt = Date.now()
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-takeover-load",
+                pid: 1,
+                hostname: "host",
+                startedAt: acquiredAt,
+                heartbeatAt: acquiredAt,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata,
+                isHeld: () => !takenOver,
+                heartbeat: async () => {
+                    lockCalls.heartbeat += 1
+                    if (takenOver) {
+                        throw new Error("the lock was reclaimed by another process")
+                    }
+                    metadata.heartbeatAt = Date.now()
+                    return true
+                },
+                release: async () => {
+                    lockCalls.release += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const originalGet = h.ctx.session.get.bind(h.ctx.session)
+        let releaseLoad!: () => void
+        const loadGate = new Promise<void>((resolve) => {
+            releaseLoad = resolve
+        })
+        let loadStarted = false
+        h.ctx.session.get = async (input: { sessionID: string }) => {
+            if (input.sessionID === sessionID && !loadStarted) {
+                loadStarted = true
+                await loadGate
+            }
+            return originalGet(input)
+        }
+        const writesBefore = h.memory.writes.length
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        const pending = command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        while (!loadStarted) await nextTick()
+        takenOver = true
+        releaseLoad()
+        await pending
+
+        assert.equal(h.created.length, 0, "a reclaimed lease must not start a runner")
+        assert.equal(
+            h.memory.writes.length,
+            writesBefore,
+            "nothing may be written after the takeover check fails",
+        )
+        assert.equal(lockCalls.acquire, 1)
+        assert.equal(lockCalls.release, 1, "the reclaimed handle is released exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the takeover must announce the already-running outcome",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a takeover during a blocked deferred reset starts no runner and releases the lease once", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_takeover_reset"
+    const baseEntries = [
+        { id: "m1", type: "user", text: "Investigate the cache", time: { created: 1 } },
+        {
+            id: "m2",
+            type: "assistant",
+            agent: "build",
+            time: { created: 2 },
+            content: [{ type: "text", text: "The cache is keyed by session id." }],
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+    ]
+    let currentEntries: unknown[] = baseEntries
+    const lockCalls = { acquire: 0, release: 0, heartbeat: 0 }
+    let takenOver = false
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            lockCalls.acquire += 1
+            const acquiredAt = Date.now()
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-takeover-reset",
+                pid: 1,
+                hostname: "host",
+                startedAt: acquiredAt,
+                heartbeatAt: acquiredAt,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata,
+                isHeld: () => !takenOver,
+                heartbeat: async () => {
+                    lockCalls.heartbeat += 1
+                    if (takenOver) {
+                        return false
+                    }
+                    metadata.heartbeatAt = Date.now()
+                    return true
+                },
+                release: async () => {
+                    lockCalls.release += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? currentEntries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        currentEntries = [
+            ...baseEntries,
+            {
+                id: "cmp-1",
+                type: "compaction",
+                status: "completed",
+                content: [{ type: "text", text: "Compacted history." }],
+                time: { created: 1 },
+            },
+        ]
+        const statePath = join("/mem/dcp", `${sessionID}.json`)
+        const io = h.memory.storage.io!
+        const write = io.writeFile.bind(io)
+        let releaseReset!: () => void
+        const resetGate = new Promise<void>((resolve) => {
+            releaseReset = resolve
+        })
+        let resetStarted = false
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === statePath) {
+                const payload = JSON.parse(String(args[1])) as {
+                    prune?: { messages?: { blocksById?: Record<string, unknown> } }
+                    stats?: { totalPruneTokens?: number }
+                }
+                const blocks = Object.keys(payload.prune?.messages?.blocksById ?? {}).length
+                if (!resetStarted && blocks === 0 && (payload.stats?.totalPruneTokens ?? 0) === 0) {
+                    resetStarted = true
+                    await resetGate
+                }
+            }
+            return write(...args)
+        }
+
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
+        const pending = host.runOutOfBand({ sessionID, instruction: "focus", messages: [] })
+        while (!resetStarted) await nextTick()
+        takenOver = true
+        releaseReset()
+        await pending
+
+        assert.equal(h.created.length, 0, "a reclaimed lease must not start a runner")
+        assert.equal(
+            h.memory.writes.filter((path) => path === statePath).length,
+            1,
+            "only the in-flight reset write may land; nothing is published after the check",
+        )
+        assert.equal(lockCalls.acquire, 1)
+        assert.equal(lockCalls.release, 1, "the reclaimed handle is released exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the takeover must announce the already-running outcome",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("an entry check measures the lease from the handle acquisition, not a post-acquire clock", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_slow_acquire"
+    let current = 1_000
+    const lockCalls = { acquire: 0, release: 0 }
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            lockCalls.acquire += 1
+            // A slow acquisition: the caller's clock advances past the lease
+            // after the handle baseline was taken. The baseline itself is old.
+            current += OOB_LOCK_LEASE_MS + 1
+            const acquiredAt = 1_000
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-slow-acquire",
+                pid: 1,
+                hostname: "host",
+                startedAt: acquiredAt,
+                heartbeatAt: acquiredAt,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata,
+                isHeld: () => true,
+                heartbeat: async () => {
+                    metadata.heartbeatAt = current
+                    return true
+                },
+                release: async () => {
+                    lockCalls.release += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        now: () => current,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => current,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+
+        assert.equal(lockCalls.acquire, 1)
+        assert.equal(h.sessionGets(), 0, "a stale handle must not load the target")
+        assert.equal(h.created.length, 0, "a stale handle must not start a runner")
+        assert.equal(h.memory.writes.length, 0, "a stale handle must not write")
+        assert.equal(lockCalls.release, 1, "the stale handle is released exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the stale admission must announce the already-running outcome",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a throwing admission clock cannot strand the newly acquired lock", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_clock_throw"
+    const lockCalls = { acquire: 0, release: 0, heartbeat: 0 }
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            lockCalls.acquire += 1
+            const acquiredAt = Date.now()
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-clock-throw",
+                pid: 1,
+                hostname: "host",
+                startedAt: acquiredAt,
+                heartbeatAt: acquiredAt,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata,
+                isHeld: () => true,
+                heartbeat: async () => {
+                    lockCalls.heartbeat += 1
+                    metadata.heartbeatAt = Date.now()
+                    return true
+                },
+                release: async () => {
+                    lockCalls.release += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        config: memoryConfig(),
+    })
+    let clockReads = 0
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => {
+            clockReads += 1
+            throw new Error("the admission clock exploded")
+        },
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        // The command reports the failure through its synthetic notice; the
+        // acquired handle must still be released by the finally.
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+
+        assert.equal(clockReads, 1, "the clock throws on its first read")
+        assert.equal(lockCalls.acquire, 1)
+        assert.equal(h.created.length, 0)
+        assert.equal(h.sessionGets(), 0, "nothing may load after the clock throws")
+        assert.equal(lockCalls.release, 1, "the acquired handle is released exactly once")
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a takeover during the native executor read blocks the runner at the final check", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_takeover_executor_read"
+    const lockCalls = { acquire: 0, release: 0, heartbeat: 0 }
+    let takenOver = false
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            lockCalls.acquire += 1
+            const acquiredAt = Date.now()
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-takeover-executor",
+                pid: 1,
+                hostname: "host",
+                startedAt: acquiredAt,
+                heartbeatAt: acquiredAt,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata,
+                isHeld: () => !takenOver,
+                heartbeat: async () => {
+                    lockCalls.heartbeat += 1
+                    if (takenOver) {
+                        return false
+                    }
+                    metadata.heartbeatAt = Date.now()
+                    return true
+                },
+                release: async () => {
+                    lockCalls.release += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const originalContext = h.ctx.session.context.bind(h.ctx.session)
+        let releaseExecutor!: () => void
+        const executorGate = new Promise<void>((resolve) => {
+            releaseExecutor = resolve
+        })
+        let contextCalls = 0
+        let executorBlocked = false
+        h.ctx.session.context = async (input: { sessionID: string }) => {
+            contextCalls += 1
+            // The command's preparation load is read 1; the executor reloads
+            // the target through the same adapter immediately before the runner.
+            if (contextCalls === 2 && !executorBlocked) {
+                executorBlocked = true
+                await executorGate
+            }
+            return originalContext(input)
+        }
+
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        const pending = command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        while (!executorBlocked) await nextTick()
+        takenOver = true
+        releaseExecutor()
+        await pending
+
+        assert.equal(h.created.length, 0, "the final lease check must block the runner")
+        assert.equal(lockCalls.release, 1, "the reclaimed handle is released exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the takeover must announce the already-running outcome",
         )
     } finally {
         await cleanup?.()

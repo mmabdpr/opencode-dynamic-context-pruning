@@ -186,11 +186,30 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
      * Another process cannot reclaim that lock while its heartbeat is fresh,
      * but heartbeats only start with the runner. If the queue wait outlives
      * the lease, the handle is stale: another process may already be running.
-     * Recheck on entry and fail closed instead of loading, writing, or starting
-     * a runner on a lock we can no longer prove current.
+     * Measure from the handle's own acquisition metadata, never from a clock
+     * sampled after `tryAcquire()` resolves: a slow acquisition must not
+     * reset the lease baseline and admit a handle another process can reclaim.
      */
-    function admissionLeaseExpired(admittedAt: number): boolean {
-        return now() - admittedAt > OOB_LOCK_LEASE_MS
+    function admissionLeaseExpired(handle: OobLockHandle): boolean {
+        return now() - handle.metadata.heartbeatAt > OOB_LOCK_LEASE_MS
+    }
+
+    /**
+     * Fail-closed ownership check between asynchronous preparation and the
+     * runner. A successful heartbeat both proves the handle still owns the
+     * lock and renews the lease; a lost lease, a throw, or a heartbeat that
+     * could not renew past the runner's first scheduled refresh means another
+     * process may already have reclaimed it, so no runner may start.
+     */
+    async function renewAdmissionLease(handle: OobLockHandle): Promise<boolean> {
+        try {
+            if (!(await handle.heartbeat())) {
+                return false
+            }
+        } catch {
+            return false
+        }
+        return !admissionLeaseExpired(handle)
     }
     const oobRuntime = createOutOfBandRuntime()
     // Worker writes must save through the plugin's injected adapter and a
@@ -906,10 +925,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 }
                 throw error
             }
-            const admittedAt = now()
             try {
                 const runCommand = withAutomaticSaves(async (saves) => {
-                    if (admissionLeaseExpired(admittedAt)) {
+                    if (admissionLeaseExpired(lockHandle)) {
                         await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
                         return
                     }
@@ -921,6 +939,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         saves.defer,
                     )
                     await saves.settled()
+                    // The target load and the deferred reset are both async.
+                    // Re-prove the lease immediately before the runner so a
+                    // takeover during either one cannot launch a second run.
+                    if (!(await renewAdmissionLease(lockHandle))) {
+                        await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
+                        return
+                    }
                     const params = getCurrentParams(state, messages, logger)
                     if (params.providerId && params.modelId) {
                         const limit = limits.get(`${params.providerId}/${params.modelId}`)
@@ -971,7 +996,6 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 | {
                                       entry: OobGateAdmission
                                       lockHandle: OobLockHandle
-                                      admittedAt: number
                                   }
                                 | undefined
                             let realLock: OobLockHandle | undefined
@@ -987,18 +1011,16 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 try {
                                     const handle = await oobLock.tryAcquire(invocation.sessionID)
                                     realLock = handle
-                                    // The runner must not release the real
-                                    // handle: this frame owns exactly-once
-                                    // release in the finally below. Delegating
-                                    // the other members keeps heartbeat and
-                                    // ownership unchanged.
+                                    // Nothing between the successful
+                                    // acquisition and the release scope below
+                                    // may sample a clock or otherwise throw:
+                                    // the handle must never be stranded.
                                     admitted = {
                                         entry,
                                         lockHandle: {
                                             ...handle,
                                             release: async () => {},
                                         },
-                                        admittedAt: now(),
                                     }
                                 } catch (error) {
                                     entry.release(false)
@@ -1015,7 +1037,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 }
                             }
                             const runCommand = withAutomaticSaves(async (saves) => {
-                                if (admitted && admissionLeaseExpired(admitted.admittedAt)) {
+                                if (admitted && admissionLeaseExpired(admitted.lockHandle)) {
                                     await announceOobGateRejection(invocation.sessionID, {
                                         ok: false,
                                         reason: "active",
@@ -1034,6 +1056,17 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 // delegated host does. A reset that lands after
                                 // the worker's read could erase its new block.
                                 await saves.settled()
+                                // The target load and the deferred reset are both
+                                // async. Re-prove the lease before any command
+                                // work so a takeover during either one cannot
+                                // launch a second run.
+                                if (admitted && !(await renewAdmissionLease(admitted.lockHandle))) {
+                                    await announceOobGateRejection(invocation.sessionID, {
+                                        ok: false,
+                                        reason: "active",
+                                    })
+                                    return
+                                }
                                 const params = getCurrentParams(state, messages, logger)
                                 if (params.providerId && params.modelId) {
                                     const limit = limits.get(
@@ -1053,8 +1086,22 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 const output = { parts: [] }
                                 const admittedRun = admitted
                                 const runOutOfBand: CommandHost["runOutOfBand"] = admittedRun
-                                    ? ({ sessionID, instruction, messages }) =>
-                                          runAdmittedOutOfBandCommand({
+                                    ? async ({ sessionID, instruction, messages }) => {
+                                          // The command executor performs its own
+                                          // async target read after the queued
+                                          // preparation. Final fail-closed
+                                          // check: no load or write can follow
+                                          // a lost lease before the runner.
+                                          if (
+                                              !(await renewAdmissionLease(admittedRun.lockHandle))
+                                          ) {
+                                              await announceOobGateRejection(sessionID, {
+                                                  ok: false,
+                                                  reason: "active",
+                                              })
+                                              return
+                                          }
+                                          return runAdmittedOutOfBandCommand({
                                               sessionID,
                                               instruction,
                                               state,
@@ -1062,6 +1109,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                               entry: admittedRun.entry,
                                               lockHandle: admittedRun.lockHandle,
                                           })
+                                      }
                                     : undefined
                                 await createCommandExecuteHandler(
                                     client,
