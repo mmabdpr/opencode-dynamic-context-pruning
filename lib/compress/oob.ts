@@ -1230,9 +1230,132 @@ function sliceByTokenBudget(
     }
 }
 
+/**
+ * V2-facing descriptor for a worker tool. The legacy definition remains the
+ * internal implementation for the shared V1 executor, but the plugin
+ * registration consumes only this portable schema/executor pair.
+ */
 export interface OutOfBandToolDefinition {
     name: (typeof OOB_TOOL_NAMES)[number]
+    description: string
+    input: Record<string, unknown>
+    output: Record<string, unknown>
+    execute(
+        input: Record<string, unknown>,
+        context: { sessionID: string },
+    ): Promise<{ output: string }>
     definition: ToolDefinition
+}
+
+function toolSchema(
+    properties: Record<string, unknown>,
+    required: string[],
+): Record<string, unknown> {
+    return {
+        type: "object",
+        properties,
+        required,
+        additionalProperties: false,
+    }
+}
+
+function outOfBandInputSchema(name: (typeof OOB_TOOL_NAMES)[number]): Record<string, unknown> {
+    if (name === "dcp_oob_overview") {
+        return toolSchema(
+            {
+                cursor: {
+                    type: "integer",
+                    minimum: 0,
+                    description:
+                        "Candidate-range cursor returned as nextCursor by a previous call.",
+                },
+                limit: {
+                    type: "integer",
+                    minimum: 1,
+                    maximum: 25,
+                    description: "Maximum number of candidate ranges to return (default 8).",
+                },
+            },
+            [],
+        )
+    }
+    if (name === "dcp_oob_read") {
+        return toolSchema(
+            {
+                startRef: {
+                    type: "string",
+                    description: "Message ref from overview, or a single active block ref.",
+                },
+                endRef: {
+                    type: "string",
+                    description: "Optional end message ref for a raw range. Defaults to startRef.",
+                },
+                cursor: {
+                    type: "integer",
+                    minimum: 0,
+                    description: "Character cursor returned as nextCursor by a previous read.",
+                },
+                maxTokens: {
+                    type: "integer",
+                    minimum: 1,
+                    maximum: OOB_MAX_READ_TOKENS,
+                    description: `Maximum tokens for this read (default ${OOB_DEFAULT_READ_TOKENS}). The plugin also enforces a cumulative read budget.`,
+                },
+            },
+            ["startRef"],
+        )
+    }
+    return toolSchema(
+        {
+            topic: {
+                type: "string",
+                description: "Short label (3-5 words) for the compression block.",
+            },
+            startId: {
+                type: "string",
+                description:
+                    "Start ref. Use message refs for a raw range, or the same active block ref in both startId and endId to replace one block summary.",
+            },
+            endId: {
+                type: "string",
+                description:
+                    "End ref. Must be a message ref for a raw range, or match startId for a block.",
+            },
+            summary: {
+                type: "string",
+                description: "Dense, faithful summary replacing the selected content.",
+            },
+        },
+        ["topic", "startId", "endId", "summary"],
+    )
+}
+
+/**
+ * Typed V2 executor over the shared worker implementation. Errors propagate
+ * unchanged, and the established string result is exposed as the V2 output.
+ */
+function outOfBandExecutor(definition: ToolDefinition): OutOfBandToolDefinition["execute"] {
+    return async (input, context) =>
+        (await definition.execute(
+            input as never,
+            {
+                sessionID: context.sessionID,
+            } as never,
+        )) as { output: string }
+}
+
+function outOfBandDefinition(
+    name: (typeof OOB_TOOL_NAMES)[number],
+    definition: ToolDefinition,
+): OutOfBandToolDefinition {
+    return {
+        name,
+        description: definition.description,
+        input: outOfBandInputSchema(name),
+        output: { type: "string" },
+        execute: outOfBandExecutor(definition),
+        definition,
+    }
 }
 
 export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefinition[] {
@@ -1779,9 +1902,9 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
     })
 
     return [
-        { name: "dcp_oob_overview", definition: overview },
-        { name: "dcp_oob_read", definition: read },
-        { name: "dcp_oob_compress", definition: compress },
+        outOfBandDefinition("dcp_oob_overview", overview),
+        outOfBandDefinition("dcp_oob_read", read),
+        outOfBandDefinition("dcp_oob_compress", compress),
     ]
 }
 

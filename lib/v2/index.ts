@@ -1,6 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
-import { tool, type ToolDefinition } from "@opencode-ai/plugin"
-import type { ConfigOptions } from "../config"
+import type { ConfigOptions, PluginConfig } from "../config"
 import { Logger, type LoggerDependencies } from "../logger"
 import { PromptStore, type PromptStoreOptions } from "../prompts/store"
 import { createCompressMessageTool, createCompressRangeTool } from "../compress"
@@ -78,6 +77,73 @@ import { registerV2CommandHost } from "./command-host"
 // here: its text would enter the model's context, unlike V1 ignored messages.
 export async function report(logger: Logger, text: string, sessionID?: string) {
     logger.debug("V2 report (display pending)", { sessionID, text })
+}
+
+/**
+ * Portable JSON Schema for the V2 tool registry. The shared compression
+ * executors still own argument validation and error text; this schema only
+ * describes the accepted shape across the plugin boundary.
+ */
+function toolSchema(
+    properties: Record<string, unknown>,
+    required: string[],
+): Record<string, unknown> {
+    return {
+        type: "object",
+        properties,
+        required,
+        additionalProperties: false,
+    }
+}
+
+function compressInputSchema(mode: PluginConfig["compress"]["mode"]): Record<string, unknown> {
+    const entry =
+        mode === "message"
+            ? {
+                  messageId: {
+                      type: "string",
+                      description: "Raw message ID to compress.",
+                  },
+                  topic: {
+                      type: "string",
+                      description: "Short label (3-5 words) for this one message summary.",
+                  },
+                  summary: {
+                      type: "string",
+                      description: "Complete technical summary replacing that one message.",
+                  },
+              }
+            : {
+                  startId: {
+                      type: "string",
+                      description: "Message or block ID marking the beginning of the range.",
+                  },
+                  endId: {
+                      type: "string",
+                      description: "Message or block ID marking the end of the range.",
+                  },
+                  summary: {
+                      type: "string",
+                      description: "Complete technical summary replacing all content in range.",
+                  },
+              }
+    return toolSchema(
+        {
+            topic: {
+                type: "string",
+                description: "Short label (3-5 words) for display.",
+            },
+            content: {
+                type: "array",
+                items: toolSchema(entry, Object.keys(entry)),
+                description:
+                    mode === "message"
+                        ? "Batch of individual message summaries to create in one tool call."
+                        : "One or more ranges to compress, each with start/end boundaries and a summary.",
+            },
+        },
+        ["topic", "content"],
+    )
 }
 
 export interface OobCommandRunDeps {
@@ -696,7 +762,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             return serial(event.sessionID, runHook)
         })
 
-    const define = (state: SessionState): ToolDefinition =>
+    const define = (state: SessionState) =>
         (config.compress.mode === "message" ? createCompressMessageTool : createCompressRangeTool)({
             client,
             state,
@@ -834,7 +900,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             editor.add({
                 name: "compress",
                 description: definition.description,
-                input: tool.schema.object(definition.args),
+                input: compressInputSchema(config.compress.mode),
                 options: { codemode: false, permission: "compress" },
                 execute: (input, context) => {
                     const runTool = withAutomaticSaves(async (saves) => {
@@ -848,7 +914,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         allowed(state)
                         const started = Date.now()
                         const legacy = define(state)
-                        const content = await legacy.execute(input, {
+                        const legacyInput = input as Parameters<typeof legacy.execute>[0]
+                        const content = await legacy.execute(legacyInput, {
                             sessionID: context.sessionID,
                             messageID: context.messageID,
                             callID: context.id,
@@ -899,12 +966,14 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         for (const entry of oobToolDefinitions) {
             editor.add({
                 name: entry.name,
-                description: entry.definition.description,
-                input: tool.schema.object(entry.definition.args),
-                output: tool.schema.string(),
+                description: entry.description,
+                input: entry.input,
+                output: entry.output,
                 options: { codemode: false, permission: "dcp_oob" },
                 execute: (input, context) =>
-                    entry.definition.execute(input as any, context as any) as any,
+                    entry.execute(input as Record<string, unknown>, {
+                        sessionID: context.sessionID,
+                    }),
             })
         }
     })

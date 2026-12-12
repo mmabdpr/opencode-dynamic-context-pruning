@@ -1,34 +1,44 @@
-import { randomUUID } from "node:crypto"
 import * as fsPromises from "node:fs/promises"
 import { homedir, hostname as osHostname } from "node:os"
 import { join } from "node:path"
+import { randomUUID } from "node:crypto"
 
 /**
  * One out-of-band compression run per OpenCode session, across every plugin
  * and CLI process. The lock lives in the same DCP data directory as persisted
- * session state and is created with an exclusive write, so acquisition is
+ * session state and is created with an exclusive open, so acquisition is
  * atomic even when several processes race for the same session.
  *
- * Every mutation of an existing lock (stale takeover, heartbeat, release) is
- * serialized by a second exclusive file, `${lockPath}.reclaim`. A contender
- * that cannot create it fails closed; it never queues. Inside the mutex the
- * lock is re-read and re-verified, so a stale decision taken from an earlier
- * read can never remove a lock another process acquired in the meantime.
+ * The creator keeps the lock file descriptor open for the whole run. Owner
+ * identity is written exactly once; the heartbeat is the owned inode's mtime,
+ * advanced through `futimes` on that descriptor. A holder whose path was
+ * unlinked and recreated by a successor can therefore only refresh its own
+ * orphaned inode, never the successor's file.
+ *
+ * Every mutation of an existing lock (stale takeover, release) is serialized
+ * by a second exclusive file, `${lockPath}.reclaim`. A contender that cannot
+ * create it fails closed; it never queues. Inside the mutex the lock is
+ * re-read and re-stat'ed, so a stale decision taken from an earlier read can
+ * never remove a lock another process acquired in the meantime.
  *
  * The mutex is itself crash-recoverable: it carries the owner's runId, pid,
  * hostname and creation time, and is treated as stale when the same-host pid
- * is dead or its file mtime is older than a short mutex lease. A stale mutex
- * is moved aside, re-verified and unlinked before the create is retried, so a
- * process killed mid-compression cannot wedge the session forever.
+ * is dead or its file mtime is older than a short mutex lease. Removals are
+ * gated by inode identity, so a stale owner can never unlink a successor's
+ * mutex.
+ *
+ * Freshness of an existing lock is read from the file mtime. Same-host dead
+ * pids are reclaimed immediately; otherwise a file older than the lease is
+ * stale. A lock is never renewed by rewriting its bytes.
  */
 
 /**
  * A lock is only considered stale by heartbeat after this lease. It must be
  * longer than the OOB wall-clock limit so a live run is never stolen while a
  * worker round is still in progress; a crashed same-host process is reclaimed
- * immediately through its dead pid instead. Live runs refresh the lease with
- * OOB_LOCK_HEARTBEAT_MS, so the expiry only matters for a crashed or suspended
- * process.
+ * immediately through its dead pid instead. Live runs advance the owned
+ * inode's mtime with OOB_LOCK_HEARTBEAT_MS, so the expiry only matters for a
+ * crashed or suspended process.
  */
 export const OOB_LOCK_LEASE_MS = 60 * 60 * 1000
 export const OOB_LOCK_HEARTBEAT_MS = Math.floor(OOB_LOCK_LEASE_MS / 3)
@@ -46,6 +56,13 @@ const MAX_MUTEX_ATTEMPTS = 20
 const RELEASE_MUTEX_ATTEMPTS = 60
 const MUTEX_RETRY_MS = 5
 
+/**
+ * Acquisition and release have no caller cancellation. A shared never-aborted
+ * signal keeps the mutating-syscall guard on one code path so every create and
+ * unlink is checked the same way.
+ */
+const NEVER_ABORTED = new AbortController().signal
+
 export type OobLockMetadata = {
     sessionID: string
     runId: string
@@ -54,14 +71,33 @@ export type OobLockMetadata = {
     startedAt: number
     heartbeatAt: number
 }
+
+/** File identity and mtime as needed to fence generations. */
+export interface OobLockFileStat {
+    mtimeMs: number
+    dev: number
+    ino: number
+}
+
+/**
+ * An open file descriptor for one inode. `futimes` deliberately updates the
+ * descriptor's inode, not a path, so a displaced holder cannot publish over a
+ * successor's file.
+ */
+export interface OobLockFileHandle {
+    write(data: string): Promise<unknown>
+    stat(): Promise<OobLockFileStat>
+    futimes(mtimeMs: number): Promise<unknown>
+    close(): Promise<void>
+}
+
 /** Minimal filesystem surface; production adapts node:fs/promises, tests fake it. */
 export interface OobLockFileSystem {
     mkdir(path: string, options?: { recursive?: boolean }): Promise<unknown>
     readFile(path: string, encoding: "utf8"): Promise<string>
-    writeFile(path: string, data: string, options?: { flag?: string }): Promise<unknown>
+    open(path: string, flags: "wx"): Promise<OobLockFileHandle>
     unlink(path: string): Promise<void>
-    rename(from: string, to: string): Promise<void>
-    stat(path: string): Promise<{ mtimeMs: number }>
+    stat(path: string): Promise<OobLockFileStat>
 }
 
 export interface OobLockOptions {
@@ -121,23 +157,20 @@ export interface OobLockHandle {
     /** Milliseconds before the lease can be reclaimed, clamped at zero. */
     leaseRemainingMs(): number
     /**
-     * Refresh heartbeatAt. Returns false once the lock is no longer ours.
-     * Keeps the cached ownership flag when the reclaim mutex stays busy so a
-     * transient contention never claims a live lock was lost. Admission must
-     * use `renew` instead.
+     * Refresh the owned inode's mtime. Returns false once the path no longer
+     * refers to the inode this process created; a displaced holder only ever
+     * updates its own orphaned inode. Keeps the cached ownership flag when the
+     * refresh itself cannot prove a loss.
      */
     heartbeat(): Promise<boolean>
     /**
-     * Strict admission renewal: unlike `heartbeat`, a busy reclaim mutex, an
-     * unverifiable owner, or a lease that cannot cover `minRemainingMs` all
-     * fail. On success the lock file and `metadata.heartbeatAt` are advanced.
-     *
-     * The answer is measured, not configured: after the heartbeat write and
-     * the reclaim-mutex release have both settled, the remaining lease is
-     * computed from the heartbeat this refresh actually wrote. A caller paused
-     * across those awaits therefore fails admission once the written lease no
-     * longer covers the requested window. The caller must decide from this
-     * result without awaiting anything else before starting work.
+     * Strict admission renewal. The lock path must still name the inode this
+     * process created, and the reclaim mutex must still be this process's
+     * generation. The heartbeat is then advanced through the owned descriptor
+     * and the answer is measured from the mtime that refresh actually wrote:
+     * after the heartbeat update and the mutex release have both settled, the
+     * remaining lease must cover `minRemainingMs` at that instant. No awaited
+     * work may run between this measurement and the caller's admission.
      */
     renew(minRemainingMs: number, signal?: AbortSignal): Promise<boolean>
     /** Idempotent release; never throws so it is safe in finally blocks. */
@@ -201,16 +234,24 @@ export async function notifyIfOobLocked(
     return true
 }
 
+function nodeStat(stats: { mtimeMs: number; dev: number; ino: number }): OobLockFileStat {
+    return { mtimeMs: stats.mtimeMs, dev: stats.dev, ino: stats.ino }
+}
+
 const defaultFileSystem: OobLockFileSystem = {
     mkdir: (path, options) => fsPromises.mkdir(path, options),
     readFile: (path, encoding) => fsPromises.readFile(path, encoding),
-    writeFile: (path, data, options) => fsPromises.writeFile(path, data, options),
-    unlink: (path) => fsPromises.unlink(path),
-    rename: (from, to) => fsPromises.rename(from, to),
-    stat: async (path) => {
-        const stats = await fsPromises.stat(path)
-        return { mtimeMs: stats.mtimeMs }
+    open: async (path, flags) => {
+        const handle = await fsPromises.open(path, flags)
+        return {
+            write: (data) => handle.writeFile(data, "utf8"),
+            stat: async () => nodeStat(await handle.stat()),
+            futimes: (mtimeMs) => handle.utimes(new Date(mtimeMs), new Date(mtimeMs)),
+            close: () => handle.close(),
+        }
     },
+    unlink: (path) => fsPromises.unlink(path),
+    stat: async (path) => nodeStat(await fsPromises.stat(path)),
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -278,51 +319,121 @@ function toMetadata(value: unknown): OobLockMetadata | undefined {
     }
 }
 
-interface ExistingLock {
+interface ExistingFile {
     raw: string
     metadata?: OobLockMetadata
+    stat: OobLockFileStat
 }
 
-async function readExisting(
+function sameInode(left: OobLockFileStat, right: OobLockFileStat): boolean {
+    return left.dev === right.dev && left.ino === right.ino
+}
+
+async function statFile(
     fileSystem: OobLockFileSystem,
-    lockPath: string,
-): Promise<ExistingLock | undefined> {
+    path: string,
+): Promise<OobLockFileStat | undefined> {
+    try {
+        return await fileSystem.stat(path)
+    } catch (error) {
+        if (errorCode(error) === "ENOENT") {
+            return undefined
+        }
+        throw error
+    }
+}
+
+/**
+ * Read one lock/mutex generation: stat first, then the bytes. The stat is the
+ * inode identity this decision is based on. A successor that replaces the path
+ * after this read is caught by the pre-unlink re-stat.
+ */
+async function inspectFile(
+    fileSystem: OobLockFileSystem,
+    path: string,
+): Promise<ExistingFile | undefined> {
+    const stat = await statFile(fileSystem, path)
+    if (!stat) {
+        return undefined
+    }
     let raw: string
     try {
-        raw = await fileSystem.readFile(lockPath, "utf8")
+        raw = await fileSystem.readFile(path, "utf8")
     } catch (error) {
         if (errorCode(error) === "ENOENT") {
             return undefined
         }
         throw error
     }
-    return { raw, metadata: toMetadata(parseJson(raw)) }
+    return { raw, metadata: toMetadata(parseJson(raw)), stat }
 }
 
-async function createExclusive(
-    fileSystem: OobLockFileSystem,
-    lockPath: string,
-    metadata: OobLockMetadata,
-): Promise<boolean> {
+async function closeQuietly(handle: OobLockFileHandle): Promise<void> {
     try {
-        await fileSystem.writeFile(lockPath, JSON.stringify(metadata), { flag: "wx" })
-        return true
+        await handle.close()
+    } catch {
+        // Closing is always safe; a leaked descriptor is not a data hazard.
+    }
+}
+
+/**
+ * Remove a file this process just created, but only while the path still
+ * names that inode. Used when the exclusive create succeeded and the metadata
+ * write or stat failed, so a partial lock cannot wedge the session until the
+ * lease expires. Any replacement wins and is left alone.
+ */
+async function discardCreated(
+    context: LockContext,
+    path: string,
+    handle: OobLockFileHandle,
+): Promise<void> {
+    let owned: OobLockFileStat | undefined
+    try {
+        owned = await handle.stat()
+    } catch {
+        owned = undefined
+    }
+    if (owned) {
+        const current = await statFile(context.fileSystem, path)
+        if (current && sameInode(current, owned)) {
+            try {
+                await context.fileSystem.unlink(path)
+            } catch {
+                // Best effort: the lease reclaims a leftover partial lock.
+            }
+        }
+    }
+    await closeQuietly(handle)
+}
+
+type ExclusiveCreate =
+    | { kind: "created"; handle: OobLockFileHandle; stat: OobLockFileStat }
+    | { kind: "exists" }
+
+/**
+ * Create one file atomically with `wx`. Callers recheck their abort signal
+ * immediately before this creating syscall.
+ */
+async function createExclusive(
+    context: LockContext,
+    path: string,
+    data: string,
+): Promise<ExclusiveCreate> {
+    let handle: OobLockFileHandle
+    try {
+        handle = await context.fileSystem.open(path, "wx")
     } catch (error) {
         if (errorCode(error) === "EEXIST") {
-            return false
+            return { kind: "exists" }
         }
         throw error
     }
-}
-
-async function statMtime(fileSystem: OobLockFileSystem, path: string): Promise<number | undefined> {
     try {
-        const stats = await fileSystem.stat(path)
-        return stats.mtimeMs
+        await handle.write(data)
+        const stat = await handle.stat()
+        return { kind: "created", handle, stat }
     } catch (error) {
-        if (errorCode(error) === "ENOENT") {
-            return undefined
-        }
+        await discardCreated(context, path, handle)
         throw error
     }
 }
@@ -342,24 +453,29 @@ interface LockContext {
 }
 
 type LockVerdict =
-    | { kind: "gone" }
     | { kind: "live"; holder: OobLockMetadata }
     | { kind: "stale" }
     | { kind: "invalid" }
 
 interface StaleInput {
     metadata: OobLockMetadata
+    mtimeMs: number
     now: number
     leaseMs: number
     hostname: string
     isProcessAlive: (pid: number) => boolean
 }
 
+/**
+ * A lock is stale when its same-host owner pid is dead or when the owned
+ * inode's mtime is older than the lease. Content heartbeatAt is advisory only;
+ * freshness comes from the filesystem mtime the holder advances by descriptor.
+ */
 function staleKind(input: StaleInput): "pid" | "heartbeat" | undefined {
     if (input.metadata.hostname === input.hostname && !input.isProcessAlive(input.metadata.pid)) {
         return "pid"
     }
-    if (input.now - input.metadata.heartbeatAt > input.leaseMs) {
+    if (input.now - input.mtimeMs > input.leaseMs) {
         return "heartbeat"
     }
     return undefined
@@ -367,23 +483,20 @@ function staleKind(input: StaleInput): "pid" | "heartbeat" | undefined {
 
 /**
  * Decide what an existing lock file means. Valid metadata is judged by pid and
- * heartbeat age. Invalid or truncated metadata (a crash between create and
+ * the file mtime. Invalid or truncated metadata (a crash between create and
  * write) is judged conservatively by file mtime: it is only reclaimable once
  * the file itself is older than the lease, so a live writer is never stolen.
  */
-async function judgeLock(context: LockContext, existing: ExistingLock): Promise<LockVerdict> {
+function judgeLock(context: LockContext, existing: ExistingFile): LockVerdict {
     if (!existing.metadata) {
-        const mtimeMs = await statMtime(context.fileSystem, context.lockPath)
-        if (mtimeMs === undefined) {
-            return { kind: "gone" }
-        }
-        if (context.now() - mtimeMs > context.leaseMs) {
+        if (context.now() - existing.stat.mtimeMs > context.leaseMs) {
             return { kind: "stale" }
         }
         return { kind: "invalid" }
     }
     const stale = staleKind({
         metadata: existing.metadata,
+        mtimeMs: existing.stat.mtimeMs,
         now: context.now(),
         leaseMs: context.leaseMs,
         hostname: context.hostname,
@@ -393,12 +506,11 @@ async function judgeLock(context: LockContext, existing: ExistingLock): Promise<
 }
 
 /**
- * Decide whether an existing `.reclaim` mutex belongs to a crashed process.
- * A same-host pid that is no longer alive is definitive. Otherwise the mutex
- * itself carries a short lease so a process that died before its pid could be
- * probed (or a foreign host that crashed) does not wedge the session forever.
+ * A mutex is stale when its same-host pid is dead or its mtime is older than
+ * the short mutex lease. No bytes are rewritten while it is held, so mtime is
+ * the complete liveness signal.
  */
-async function mutexIsStale(context: LockContext, existing: ExistingLock): Promise<boolean> {
+function mutexIsStale(context: LockContext, existing: ExistingFile): boolean {
     if (
         existing.metadata &&
         existing.metadata.hostname === context.hostname &&
@@ -406,163 +518,102 @@ async function mutexIsStale(context: LockContext, existing: ExistingLock): Promi
     ) {
         return true
     }
-    const mtimeMs = await statMtime(context.fileSystem, context.mutexPath)
-    if (mtimeMs === undefined) {
-        return true
-    }
-    return context.now() - mtimeMs > context.mutexLeaseMs
+    return context.now() - existing.stat.mtimeMs > context.mutexLeaseMs
 }
 
 /**
- * Identity of the reclaim mutex this process acquired. The exact bytes we
- * wrote, the runId they record and the file mtime together name one mutex
- * generation. A successor that reclaims an expired mutex creates a different
- * generation, so a displaced owner can neither publish over it nor remove it.
+ * Remove a stale mutex only while the path still names the exact inode that
+ * was judged stale. A successor that replaced it wins and is left in place.
  */
-interface MutexGeneration {
-    raw: string
-    runId: string
-    mtimeMs: number
-}
-
-/**
- * Record the generation of the mutex this process just created. The stat is
- * what fixes the mtime; a mutex that vanished between the exclusive create and
- * this stat is reported as unowned so the caller retries the bounded loop.
- */
-async function captureMutexGeneration(
-    context: LockContext,
-    owner: OobLockMetadata,
-): Promise<MutexGeneration | undefined> {
-    const mtimeMs = await statMtime(context.fileSystem, context.mutexPath)
-    if (mtimeMs === undefined) {
-        return undefined
+async function removeStaleMutex(context: LockContext, existing: ExistingFile): Promise<void> {
+    const current = await statFile(context.fileSystem, context.mutexPath)
+    if (!current || !sameInode(current, existing.stat)) {
+        return
     }
-    return { raw: JSON.stringify(owner), runId: owner.runId, mtimeMs }
-}
-
-/**
- * Re-prove that this process still owns the reclaim mutex, by generation. The
- * mutex is the only authority for mutating the lock file, so a mutex that
- * expired, was rewritten, or was taken over while a staged heartbeat was being
- * written must never publish that heartbeat over the new owner's lock. Both the
- * generation and the mutex lease are checked; the caller reads the lock again
- * as well.
- */
-async function mutexStillOwnedBy(
-    context: LockContext,
-    generation: MutexGeneration,
-): Promise<boolean> {
-    const current = await readExisting(context.fileSystem, context.mutexPath)
-    if (!current?.metadata || current.metadata.runId !== generation.runId) {
-        return false
-    }
-    if (current.raw !== generation.raw) {
-        return false
-    }
-    const mtimeMs = await statMtime(context.fileSystem, context.mutexPath)
-    if (mtimeMs === undefined || mtimeMs !== generation.mtimeMs) {
-        return false
-    }
-    return context.now() - mtimeMs <= context.mutexLeaseMs
-}
-
-/**
- * Remove a mutex judged stale, verifying the bytes we inspected are the bytes
- * we moved. The path is absent between the rename and the retried create, so
- * another contender may win the create; that is safe because only one of the
- * two `wx` creates can succeed. A live mutex that replaced the stale one in the
- * meantime is restored when the path is free and never overwritten.
- */
-async function removeStaleMutex(
-    context: LockContext,
-    existing: ExistingLock,
-    owner: OobLockMetadata,
-): Promise<void> {
-    const movedPath = `${context.mutexPath}.stale.${owner.runId}.${randomUUID()}`
     try {
-        await context.fileSystem.rename(context.mutexPath, movedPath)
+        await context.fileSystem.unlink(context.mutexPath)
     } catch (error) {
-        if (errorCode(error) === "ENOENT") {
-            return
+        if (errorCode(error) !== "ENOENT") {
+            throw error
         }
-        throw error
-    }
-
-    let moved: string
-    try {
-        moved = await context.fileSystem.readFile(movedPath, "utf8")
-    } catch {
-        return
-    }
-    if (moved !== existing.raw) {
-        const current = await readExisting(context.fileSystem, context.mutexPath)
-        if (!current) {
-            try {
-                await context.fileSystem.rename(movedPath, context.mutexPath)
-            } catch {
-                // A contender already created a new mutex; leave it in place.
-            }
-        } else {
-            try {
-                await context.fileSystem.unlink(movedPath)
-            } catch {
-                // The newer mutex wins; the moved copy is harmless.
-            }
-        }
-        return
-    }
-
-    try {
-        await context.fileSystem.unlink(movedPath)
-    } catch {
-        // Best effort; a leftover tombstone is inert and never reused.
     }
 }
 
 /**
- * Create the reclaim mutex and record its generation. `wx` makes this an atomic
- * test-and-set: exactly one contender wins the right to inspect and mutate the
- * lock. If a crashed owner left a stale mutex behind, it is removed and the
- * create retried once; the caller's bounded retry loop handles further
- * contention.
+ * Create the reclaim mutex and return its inode generation. `wx` makes this an
+ * atomic test-and-set: exactly one contender wins the right to inspect and
+ * mutate the lock. If a crashed owner left a stale mutex behind, it is removed
+ * only after the inode re-check and the create is retried once; the caller's
+ * bounded retry loop handles further contention.
  */
 async function enterMutex(
     context: LockContext,
     owner: OobLockMetadata,
-): Promise<MutexGeneration | undefined> {
-    if (await createExclusive(context.fileSystem, context.mutexPath, owner)) {
-        return captureMutexGeneration(context, owner)
+    signal: AbortSignal,
+): Promise<OobLockFileStat | undefined> {
+    const first = await createExclusive(context, context.mutexPath, JSON.stringify(owner))
+    if (first.kind === "created") {
+        await closeQuietly(first.handle)
+        return first.stat
     }
-    const existing = await readExisting(context.fileSystem, context.mutexPath)
+
+    const existing = await inspectFile(context.fileSystem, context.mutexPath)
     if (!existing) {
         return undefined
     }
-    if (!(await mutexIsStale(context, existing))) {
+    if (!mutexIsStale(context, existing)) {
         return undefined
     }
-    await removeStaleMutex(context, existing, owner)
-    if (!(await createExclusive(context.fileSystem, context.mutexPath, owner))) {
+    if (signal.aborted) {
         return undefined
     }
-    return captureMutexGeneration(context, owner)
+    await removeStaleMutex(context, existing)
+    if (signal.aborted) {
+        return undefined
+    }
+    const retry = await createExclusive(context, context.mutexPath, JSON.stringify(owner))
+    if (retry.kind !== "created") {
+        return undefined
+    }
+    await closeQuietly(retry.handle)
+    return retry.stat
 }
 
 /**
- * Remove the mutex, but only while it is still the generation this critical
- * section acquired. A successor may already own a newer mutex after a lease
- * expiry or takeover; removing that one would hand a third contender the
- * authority to mutate a lock it does not own.
- *
- * Best effort: a failed unlink only delays the next contender until the mutex
- * lease expires. Stale mutexes are recovered.
+ * Prove this process still owns the reclaim mutex by inode generation. A mutex
+ * that was unlinked and recreated by a successor has a different inode and
+ * must never be removed or published over.
  */
-async function leaveMutex(context: LockContext, generation: MutexGeneration): Promise<void> {
+async function mutexStillOwnedBy(
+    context: LockContext,
+    generation: OobLockFileStat,
+): Promise<boolean> {
+    const current = await statFile(context.fileSystem, context.mutexPath)
+    if (!current || !sameInode(current, generation) || current.mtimeMs !== generation.mtimeMs) {
+        return false
+    }
+    return context.now() - current.mtimeMs <= context.mutexLeaseMs
+}
+
+/**
+ * Remove the mutex only while the path still names the generation this
+ * critical section acquired. The unlink is a release, so it runs even when a
+ * caller's abort signal fired: leaving the mutex behind would block every
+ * other contender until the mutex lease expired.
+ */
+async function leaveMutex(context: LockContext, generation: OobLockFileStat): Promise<void> {
     try {
-        if (!(await mutexStillOwnedBy(context, generation))) {
+        const current = await statFile(context.fileSystem, context.mutexPath)
+        if (!current || !sameInode(current, generation) || current.mtimeMs !== generation.mtimeMs) {
             return
         }
-        await context.fileSystem.unlink(context.mutexPath)
+        try {
+            await context.fileSystem.unlink(context.mutexPath)
+        } catch (error) {
+            if (errorCode(error) !== "ENOENT") {
+                throw error
+            }
+        }
     } catch {
         // Never mask the compression result because the mutex file vanished.
     }
@@ -570,26 +621,21 @@ async function leaveMutex(context: LockContext, generation: MutexGeneration): Pr
 
 /**
  * Inspect the lock again while holding the mutex, then remove it only when it
- * is still stale. Because every mutation runs under the mutex and the path is
- * never renamed away, the bytes we verified cannot change before the unlink.
+ * is still stale and the path still names the inode that was judged. A
+ * successor that replaced the expired file wins; this process simply retries
+ * its exclusive create in the bounded acquisition loop.
  */
-async function reclaimStale(
-    context: LockContext,
-    owner: OobLockMetadata,
-): Promise<"removed" | "gone" | "busy"> {
-    const generation = await enterMutex(context, owner)
+async function reclaimStale(context: LockContext, owner: OobLockMetadata): Promise<void> {
+    const generation = await enterMutex(context, owner, NEVER_ABORTED)
     if (!generation) {
-        return "busy"
+        return
     }
     try {
-        const current = await readExisting(context.fileSystem, context.lockPath)
+        const current = await inspectFile(context.fileSystem, context.lockPath)
         if (!current) {
-            return "gone"
+            return
         }
-        const verdict = await judgeLock(context, current)
-        if (verdict.kind === "gone") {
-            return "gone"
-        }
+        const verdict = judgeLock(context, current)
         if (verdict.kind === "invalid") {
             throw new OobLockedError(
                 `An out-of-band compression lock exists but has invalid metadata for session ${context.sessionID}.`,
@@ -605,14 +651,18 @@ async function reclaimStale(
                 verdict.holder,
             )
         }
+        // Re-verify the inode immediately before the mutating syscall: the
+        // path may have been replaced by a successor after the read above.
+        const currentStat = await statFile(context.fileSystem, context.lockPath)
+        if (!currentStat || !sameInode(currentStat, current.stat)) {
+            return
+        }
         try {
             await context.fileSystem.unlink(context.lockPath)
-            return "removed"
         } catch (error) {
-            if (errorCode(error) === "ENOENT") {
-                return "gone"
+            if (errorCode(error) !== "ENOENT") {
+                throw error
             }
-            throw error
         }
     } finally {
         await leaveMutex(context, generation)
@@ -627,105 +677,131 @@ async function reclaimStale(
 async function withMutex<T>(
     context: LockContext,
     owner: OobLockMetadata,
-    action: (generation: MutexGeneration) => Promise<T>,
+    action: (generation: OobLockFileStat) => Promise<T>,
     attempts = MAX_MUTEX_ATTEMPTS,
-    signal?: AbortSignal,
+    signal: AbortSignal = NEVER_ABORTED,
 ): Promise<T | undefined> {
     for (let attempt = 0; attempt < attempts; attempt++) {
         // A caller that already abandoned the operation (for example the RPC
         // deadline expired) must not keep contending for the mutex and then
         // mutate the lock after it reported a timeout.
-        if (signal?.aborted) {
+        if (signal.aborted) {
             return undefined
         }
-        const generation = await enterMutex(context, owner)
+        const generation = await enterMutex(context, owner, signal)
         if (generation) {
             try {
+                // Recheck after the awaited mutex acquisition: the abort may
+                // have landed while the create or stale recovery was in
+                // flight. The finally still releases the mutex exactly once.
+                if (signal.aborted) {
+                    return undefined
+                }
                 return await action(generation)
             } finally {
                 await leaveMutex(context, generation)
             }
+        }
+        if (signal.aborted) {
+            return undefined
         }
         await context.sleep(MUTEX_RETRY_MS)
     }
     return undefined
 }
 
-function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockHandle {
+function createHandle(
+    context: LockContext,
+    metadata: OobLockMetadata,
+    file: OobLockFileHandle,
+    owned: OobLockFileStat,
+): OobLockHandle {
     const { fileSystem, lockPath, now } = context
     let held = true
-
-    function owns(current: ExistingLock | undefined): boolean {
-        return !!current?.metadata && current.metadata.runId === metadata.runId
-    }
+    let closed = false
+    let lastHeartbeat = owned.mtimeMs
+    metadata.heartbeatAt = lastHeartbeat
 
     function remainingMs(): number {
         // A stale handle (age strictly beyond the lease) is fresh for nothing,
         // including a zero requirement, so do not clamp the stale case up.
-        return metadata.heartbeatAt + context.leaseMs - now()
+        return lastHeartbeat + context.leaseMs - now()
+    }
+
+    async function pathStillOwned(): Promise<boolean> {
+        const current = await statFile(fileSystem, lockPath)
+        return !!current && sameInode(current, owned)
+    }
+
+    async function closeOnce(): Promise<void> {
+        if (closed) {
+            return
+        }
+        closed = true
+        await closeQuietly(file)
     }
 
     /**
-     * Re-read the lock under the reclaim mutex and refresh heartbeatAt. Returns
-     * undefined when another process kept the mutex for the whole retry window,
-     * false when the lock is no longer ours, and true on a proven refresh.
-     *
-     * Publishing the staged heartbeat is itself an admission: the mutex that
-     * authorized the read can expire or be taken over while the staged file is
-     * written. Both ownership facts are therefore re-proven immediately before
-     * the rename, and a displaced owner discards its staged file instead of
-     * overwriting a newer owner's lock.
+     * Advance the owned inode's mtime. The path check makes a displaced
+     * holder report false, but the descriptor update can only ever touch the
+     * inode this process created, even when a successor now owns the path.
      */
-    function refresh(signal?: AbortSignal): Promise<boolean | undefined> {
+    async function heartbeat(): Promise<boolean> {
+        if (!held) {
+            return false
+        }
+        if (!(await pathStillOwned())) {
+            held = false
+            return false
+        }
+        await file.futimes(now())
+        const stat = await file.stat()
+        lastHeartbeat = stat.mtimeMs
+        metadata.heartbeatAt = stat.mtimeMs
+        if (!(await pathStillOwned())) {
+            held = false
+            return false
+        }
+        return true
+    }
+
+    async function refresh(signal?: AbortSignal): Promise<boolean | undefined> {
         return withMutex(
             context,
             metadata,
             async (generation) => {
-                const current = await readExisting(fileSystem, lockPath)
-                if (!owns(current)) {
+                const current = await statFile(fileSystem, lockPath)
+                if (!current || !sameInode(current, owned)) {
                     held = false
                     return false
                 }
-                const next = { ...metadata, heartbeatAt: now() }
-                const temp = `${lockPath}.heartbeat.${metadata.runId}`
-                const discardStaged = async () => {
-                    try {
-                        await fileSystem.unlink(temp)
-                    } catch {
-                        // Best-effort cleanup; the lock itself is untouched.
-                    }
-                }
-                await fileSystem.writeFile(temp, JSON.stringify(next))
-                // Read the lock one last time under the mutex. The read is not
-                // atomic with the ownership check: it can capture our bytes and
-                // then stall while a successor takes the mutex and lock over.
-                if (!owns(await readExisting(fileSystem, lockPath))) {
-                    held = false
-                    await discardStaged()
-                    return false
-                }
-                // The caller may have abandoned the refresh while those reads
-                // were in flight; publishing now would extend a lock everyone
-                // else already treats as timed out.
+                // Recheck after the awaited stat: an abort that landed while
+                // reading must leave the inode's mtime untouched.
                 if (signal?.aborted) {
-                    await discardStaged()
                     return false
                 }
-                // The mutex generation is the final authority for this rename.
-                // A mutex that expired, was rewritten, or was taken over after
-                // acquisition must discard the staged bytes instead of
-                // publishing them over the newer owner's lock.
                 if (!(await mutexStillOwnedBy(context, generation))) {
-                    await discardStaged()
                     return false
                 }
-                try {
-                    await fileSystem.rename(temp, lockPath)
-                } catch (error) {
-                    await discardStaged()
-                    throw error
+                // Final recheck immediately before the mutating syscall. The
+                // descriptor update itself cannot reach a successor's file.
+                if (signal?.aborted) {
+                    return false
                 }
-                metadata.heartbeatAt = next.heartbeatAt
+                await file.futimes(now())
+                const stat = await file.stat()
+                lastHeartbeat = stat.mtimeMs
+                metadata.heartbeatAt = stat.mtimeMs
+                if (signal?.aborted) {
+                    return false
+                }
+                // A successor may have replaced the path while the update was
+                // in flight; the write touched only this process's inode, but
+                // admission must not succeed for a displaced holder.
+                if (!(await pathStillOwned())) {
+                    held = false
+                    return false
+                }
                 return true
             },
             MAX_MUTEX_ATTEMPTS,
@@ -753,15 +829,7 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
         leaseRemainingMs() {
             return Math.max(0, remainingMs())
         },
-        async heartbeat() {
-            if (!held) {
-                return false
-            }
-            const result = await refresh()
-            // If the mutex stayed busy we keep the current ownership state
-            // rather than claiming a lock we may still hold was lost.
-            return result ?? held
-        },
+        heartbeat,
         async renew(minRemainingMs: number, signal?: AbortSignal) {
             if (!held) {
                 return false
@@ -771,21 +839,21 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
             if (context.leaseMs < minRemainingMs) {
                 return false
             }
+            if (signal?.aborted) {
+                return false
+            }
             const result = await refresh(signal)
             if (result !== true) {
                 return false
             }
-            if (signal?.aborted) {
-                return false
-            }
-            // The refresh wrote heartbeatAt from the lock's own clock and has
-            // already released the reclaim mutex. Measure the lease that is
-            // actually left at this instant instead of trusting the configured
-            // length: a process paused between the write and this point can
-            // resume after a contender reclaimed the lock. Admission succeeds
-            // only when the measured remainder still covers the caller's
-            // window; no awaited work may run before the caller uses it.
-            const remaining = metadata.heartbeatAt + context.leaseMs - now()
+            // The refresh advanced the owned inode's mtime and has already
+            // released the reclaim mutex. Measure the lease actually left at
+            // this instant instead of trusting the configured length: a
+            // process paused between the write and this point can resume
+            // after a contender reclaimed the lock. Admission succeeds only
+            // when the measured remainder still covers the caller's window;
+            // no awaited work may run before the caller uses it.
+            const remaining = lastHeartbeat + context.leaseMs - now()
             if (remaining < 0) {
                 return false
             }
@@ -793,6 +861,7 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
         },
         async release() {
             if (!held) {
+                await closeOnce()
                 return
             }
             held = false
@@ -801,10 +870,18 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
                     context,
                     metadata,
                     async () => {
-                        const current = await readExisting(fileSystem, lockPath)
-                        if (!owns(current)) {
-                            // The lock was taken over or removed by another run;
-                            // never touch a foreign live lock.
+                        let ownedNow: OobLockFileStat
+                        try {
+                            // The descriptor remains the authority even if a
+                            // successor replaced the path.
+                            ownedNow = await file.stat()
+                        } catch {
+                            return true
+                        }
+                        const current = await statFile(fileSystem, lockPath)
+                        if (!current || !sameInode(current, ownedNow)) {
+                            // The path names a successor's inode or is gone:
+                            // fail closed and never unlink it.
                             return true
                         }
                         try {
@@ -827,6 +904,8 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
             } catch {
                 // Releasing must never mask the compression result. A failed
                 // release leaves a lock that dead-pid or lease recovery clears.
+            } finally {
+                await closeOnce()
             }
         },
     }
@@ -874,20 +953,18 @@ export function createOobSessionLock(options: OobLockOptions = {}): OobSessionLo
             await fileSystem.mkdir(directory, { recursive: true })
 
             for (let attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt++) {
-                if (await createExclusive(fileSystem, lockPath, metadata)) {
-                    return createHandle(context, metadata)
+                const created = await createExclusive(context, lockPath, JSON.stringify(metadata))
+                if (created.kind === "created") {
+                    return createHandle(context, metadata, created.handle, created.stat)
                 }
 
-                const existing = await readExisting(fileSystem, lockPath)
+                const existing = await inspectFile(fileSystem, lockPath)
                 if (!existing) {
                     // The lock disappeared between the failed create and the
                     // read; retry within the bounded attempt budget.
                     continue
                 }
-                const verdict = await judgeLock(context, existing)
-                if (verdict.kind === "gone") {
-                    continue
-                }
+                const verdict = judgeLock(context, existing)
                 if (verdict.kind === "invalid") {
                     throw new OobLockedError(
                         `An out-of-band compression lock exists but has invalid metadata for session ${sessionID}.`,
@@ -905,7 +982,7 @@ export function createOobSessionLock(options: OobLockOptions = {}): OobSessionLo
                 }
 
                 // Stale: only the mutex holder may remove it, and only after
-                // re-verifying staleness. A busy mutex just consumes one
+                // re-verifying the inode. A busy mutex just consumes one
                 // bounded attempt and fails closed if it never frees.
                 await reclaimStale(context, metadata)
             }

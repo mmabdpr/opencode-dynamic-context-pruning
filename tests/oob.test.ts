@@ -36,6 +36,8 @@ import {
     createOobSessionLock,
     OOB_ALREADY_RUNNING_NOTICE,
     OobLockedError,
+    type OobLockFileHandle,
+    type OobLockFileStat,
     type OobLockFileSystem,
     type OobSessionLock,
 } from "../lib/compress/oob-lock"
@@ -878,66 +880,64 @@ test("v1 command host routes out-of-band through the registered V2 host", async 
 })
 
 class MemoryLockFileSystem implements OobLockFileSystem {
-    files = new Map<string, string>()
-    mtimes = new Map<string, number>()
+    inodes = new Map<number, { data: string; mtimeMs: number; closed: boolean }>()
+    paths = new Map<string, number>()
+    nextIno = 1
     now = () => Date.now()
+
+    get files(): Map<string, string> {
+        const view = new Map<string, string>()
+        for (const [path, ino] of this.paths) {
+            view.set(path, this.inodes.get(ino)!.data)
+        }
+        return view
+    }
+
+    private error(code: string): NodeJS.ErrnoException {
+        const error = new Error(code) as NodeJS.ErrnoException
+        error.code = code
+        return error
+    }
 
     async mkdir(): Promise<unknown> {
         return undefined
     }
 
     async readFile(path: string): Promise<string> {
-        const value = this.files.get(path)
-        if (value === undefined) {
-            const error = new Error("ENOENT") as NodeJS.ErrnoException
-            error.code = "ENOENT"
-            throw error
-        }
-        return value
+        const ino = this.paths.get(path)
+        if (ino === undefined) throw this.error("ENOENT")
+        return this.inodes.get(ino)!.data
     }
 
-    async writeFile(path: string, data: string, options?: { flag?: string }): Promise<unknown> {
-        if (options?.flag === "wx" && this.files.has(path)) {
-            const error = new Error("EEXIST") as NodeJS.ErrnoException
-            error.code = "EEXIST"
-            throw error
+    async open(path: string): Promise<OobLockFileHandle> {
+        if (this.paths.has(path)) throw this.error("EEXIST")
+        const ino = this.nextIno++
+        const inode = { data: "", mtimeMs: this.now(), closed: false }
+        this.inodes.set(ino, inode)
+        this.paths.set(path, ino)
+        return {
+            write: async (data: string) => {
+                inode.data = data
+                inode.mtimeMs = this.now()
+            },
+            stat: async () => ({ mtimeMs: inode.mtimeMs, dev: 1, ino }),
+            futimes: async (mtimeMs: number) => {
+                inode.mtimeMs = mtimeMs
+            },
+            close: async () => {
+                inode.closed = true
+            },
         }
-        this.files.set(path, data)
-        this.mtimes.set(path, this.now())
-        return undefined
     }
 
     async unlink(path: string): Promise<void> {
-        if (!this.files.delete(path)) {
-            const error = new Error("ENOENT") as NodeJS.ErrnoException
-            error.code = "ENOENT"
-            throw error
-        }
-        this.mtimes.delete(path)
+        if (!this.paths.delete(path)) throw this.error("ENOENT")
     }
 
-    async rename(from: string, to: string): Promise<void> {
-        const value = this.files.get(from)
-        if (value === undefined) {
-            const error = new Error("ENOENT") as NodeJS.ErrnoException
-            error.code = "ENOENT"
-            throw error
-        }
-        const mtime = this.mtimes.get(from) ?? this.now()
-        this.files.delete(from)
-        this.mtimes.delete(from)
-        this.files.set(to, value)
-        this.mtimes.set(to, mtime)
-    }
-
-    async stat(path: string): Promise<{ mtimeMs: number }> {
-        const mtime = this.mtimes.get(path)
-        if (mtime === undefined && !this.files.has(path)) {
-            const error = new Error("ENOENT") as NodeJS.ErrnoException
-            error.code = "ENOENT"
-            throw error
-        }
-        return { mtimeMs: mtime ?? this.now() }
+    async stat(path: string): Promise<OobLockFileStat> {
+        const ino = this.paths.get(path)
+        if (ino === undefined) throw this.error("ENOENT")
+        return { mtimeMs: this.inodes.get(ino)!.mtimeMs, dev: 1, ino }
     }
 }
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import test from "node:test"
 import type { ConfigOptions, PluginConfig } from "../lib/config"
@@ -24,6 +25,8 @@ import {
     OOB_LOCK_LEASE_MS,
     OobLockedError,
     createOobSessionLock,
+    type OobLockFileHandle,
+    type OobLockFileStat,
     type OobLockFileSystem,
     type OobLockHandle,
     type OobSessionLock,
@@ -63,11 +66,12 @@ const FIXED_RPC_PROJECT = "/mem/project"
  * lease measurement in `createOobSessionLock` rather than a stubbed handle.
  */
 class MemoryLockFileSystem implements OobLockFileSystem {
-    files = new Map<string, string>()
-    mtimes = new Map<string, number>()
+    inodes = new Map<number, { data: string; mtimeMs: number; closed: boolean }>()
+    paths = new Map<string, number>()
     directories = new Set<string>()
+    nextIno = 1
     now = () => 0
-    afterWrite?: (path: string) => void
+    afterFutimes?: (path: string) => void
 
     private error(code: string): NodeJS.ErrnoException {
         const error = new Error(code) as NodeJS.ErrnoException
@@ -81,48 +85,41 @@ class MemoryLockFileSystem implements OobLockFileSystem {
     }
 
     async readFile(path: string): Promise<string> {
-        const value = this.files.get(path)
-        if (value === undefined) {
-            throw this.error("ENOENT")
-        }
-        return value
+        const ino = this.paths.get(path)
+        if (ino === undefined) throw this.error("ENOENT")
+        return this.inodes.get(ino)!.data
     }
 
-    async writeFile(path: string, data: string, options?: { flag?: string }): Promise<unknown> {
-        if (options?.flag === "wx" && this.files.has(path)) {
-            throw this.error("EEXIST")
+    async open(path: string): Promise<OobLockFileHandle> {
+        if (this.paths.has(path)) throw this.error("EEXIST")
+        const ino = this.nextIno++
+        const inode = { data: "", mtimeMs: this.now(), closed: false }
+        this.inodes.set(ino, inode)
+        this.paths.set(path, ino)
+        return {
+            write: async (data: string) => {
+                inode.data = data
+                inode.mtimeMs = this.now()
+            },
+            stat: async () => ({ mtimeMs: inode.mtimeMs, dev: 1, ino }),
+            futimes: async (mtimeMs: number) => {
+                inode.mtimeMs = mtimeMs
+                this.afterFutimes?.(path)
+            },
+            close: async () => {
+                inode.closed = true
+            },
         }
-        this.files.set(path, data)
-        this.mtimes.set(path, this.now())
-        this.afterWrite?.(path)
-        return undefined
     }
 
     async unlink(path: string): Promise<void> {
-        if (!this.files.delete(path)) {
-            throw this.error("ENOENT")
-        }
-        this.mtimes.delete(path)
+        if (!this.paths.delete(path)) throw this.error("ENOENT")
     }
 
-    async rename(from: string, to: string): Promise<void> {
-        const value = this.files.get(from)
-        if (value === undefined) {
-            throw this.error("ENOENT")
-        }
-        const mtime = this.mtimes.get(from) ?? this.now()
-        this.files.delete(from)
-        this.mtimes.delete(from)
-        this.files.set(to, value)
-        this.mtimes.set(to, mtime)
-    }
-
-    async stat(path: string): Promise<{ mtimeMs: number }> {
-        const mtime = this.mtimes.get(path)
-        if (mtime === undefined && !this.files.has(path)) {
-            throw this.error("ENOENT")
-        }
-        return { mtimeMs: mtime ?? this.now() }
+    async stat(path: string): Promise<OobLockFileStat> {
+        const ino = this.paths.get(path)
+        if (ino === undefined) throw this.error("ENOENT")
+        return { mtimeMs: this.inodes.get(ino)!.mtimeMs, dev: 1, ino }
     }
 }
 
@@ -1999,6 +1996,97 @@ test("a write-capable load whose record id differs from the request is rejected"
         assert.equal(h.lockCalls.release, 1)
     } finally {
         await cleanup?.()
+    }
+})
+
+test("worker tools register through the V2 JSON schema and typed executor", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_v2_worker_tools"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        for (const name of ["dcp_oob_overview", "dcp_oob_read", "dcp_oob_compress"]) {
+            const tool = h.tools.get(name)
+            assert.ok(tool, `${name} must be registered`)
+            assert.equal(tool.input.type, "object")
+            assert.equal(tool.input.additionalProperties, false)
+            assert.equal(tool.output.type, "string")
+            assert.equal(typeof tool.execute, "function")
+            assert.equal(
+                "parse" in tool.input,
+                false,
+                "the registry must not receive a legacy Zod schema",
+            )
+        }
+        const compress = h.tools.get("dcp_oob_compress")!
+        assert.equal(compress.input.properties.startId.type, "string")
+        assert.deepEqual(compress.input.required, ["topic", "startId", "endId", "summary"])
+
+        const source = await readFile(new URL("../lib/v2/index.ts", import.meta.url), "utf8")
+        assert.equal(
+            source.includes("@opencode-ai/plugin"),
+            false,
+            "lib/v2/index.ts must not import the legacy V1 plugin API",
+        )
+    } finally {
+        await cleanup()
+    }
+
+    const messageConfig = memoryConfig()
+    messageConfig.files.set(
+        messageConfig.configPath,
+        JSON.stringify({ compress: { mode: "message" } }),
+    )
+    const mh = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map(),
+        entries: () => [],
+        permissions: [],
+        config: messageConfig,
+    })
+    const messageCleanup = await setup(mh.ctx as any, {
+        storage: mh.storage,
+        lock: mh.lock,
+        config: mh.config.options,
+        prompts: mh.promptStore,
+        logger: mh.logger,
+    })
+    try {
+        const compress = mh.tools.get("compress")!
+        const entry = compress.input.properties.content.items.properties
+        assert.equal(entry.messageId.type, "string")
+        assert.equal(entry.startId, undefined)
+        assert.equal(
+            compress.input.properties.content.description,
+            "Batch of individual message summaries to create in one tool call.",
+        )
+    } finally {
+        await messageCleanup()
     }
 })
 
@@ -6085,8 +6173,8 @@ test("a lease that expires during the renewal write starts no runner", async () 
         releases += 1
         await realRelease()
     }
-    fileSystem.afterWrite = (path) => {
-        if (path === `${acquired.lockPath}.heartbeat.run-renew-window`) {
+    fileSystem.afterFutimes = (path) => {
+        if (path === acquired.lockPath) {
             // The process resumes one millisecond after the write, leaving the
             // written lease one millisecond short of the runner's window.
             clock += 1

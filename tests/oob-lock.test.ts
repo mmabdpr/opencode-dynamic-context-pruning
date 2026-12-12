@@ -13,6 +13,8 @@ import {
     OobLockedError,
     notifyIfOobLocked,
     sendOobLockedNotice,
+    type OobLockFileHandle,
+    type OobLockFileStat,
     type OobLockFileSystem,
     type OobLockMetadata,
 } from "../lib/compress/oob-lock"
@@ -23,30 +25,87 @@ function errno(code: string): NodeJS.ErrnoException {
     return error
 }
 
+interface FakeInode {
+    data: string
+    mtimeMs: number
+    closed: boolean
+}
+
+/**
+ * In-memory filesystem with real inode identity. Unlinking a path detaches it
+ * but leaves the inode alive for open descriptors, which is exactly what the
+ * descriptor-owned heartbeat relies on.
+ */
 class FakeFileSystem implements OobLockFileSystem {
-    files = new Map<string, string>()
-    mtimes = new Map<string, number>()
+    inodes = new Map<number, FakeInode>()
+    paths = new Map<string, number>()
     directories = new Set<string>()
+    nextIno = 1
     now: () => number = () => 0
-    readError?: NodeJS.ErrnoException
+    counts = { open: 0, read: 0, stat: 0, unlink: 0, futimes: 0, close: 0, write: 0 }
+    statCalls = new Map<string, number>()
+    openError?: NodeJS.ErrnoException
+    openErrorOnce?: NodeJS.ErrnoException
+    openErrorFor = new Map<string, NodeJS.ErrnoException>()
+    handleStatErrorFor = new Map<string, NodeJS.ErrnoException>()
     writeError?: NodeJS.ErrnoException
-    writeErrorFor = new Map<string, NodeJS.ErrnoException>()
+    writeErrorOnce?: NodeJS.ErrnoException
+    handleStatError?: NodeJS.ErrnoException
+    handleStatErrorOnce?: NodeJS.ErrnoException
+    statError?: NodeJS.ErrnoException
+    statErrorOnce?: NodeJS.ErrnoException
+    futimesError?: NodeJS.ErrnoException
+    futimesErrorOnce?: NodeJS.ErrnoException
+    closeError?: NodeJS.ErrnoException
+    closeErrorOnce?: NodeJS.ErrnoException
     unlinkError?: NodeJS.ErrnoException
     unlinkErrorOnce?: NodeJS.ErrnoException
     unlinkErrorFor = new Map<string, NodeJS.ErrnoException>()
-    renameError?: NodeJS.ErrnoException
-    renameErrorOnce?: NodeJS.ErrnoException
-    renameErrorFor = new Map<string, NodeJS.ErrnoException>()
-    statError?: NodeJS.ErrnoException
-    statErrorOnce?: NodeJS.ErrnoException
-    afterRead?: (path: string) => Promise<void> | void
-    afterWrite?: (path: string, options?: { flag?: string }) => Promise<void> | void
-    afterUnlink?: (path: string) => Promise<void> | void
-    afterRename?: (from: string, to: string) => Promise<void> | void
+    readError?: NodeJS.ErrnoException
+    readErrorOnce?: NodeJS.ErrnoException
+    onOpen?: (path: string) => Promise<void> | void
+    onWrite?: (path: string) => Promise<void> | void
+    onRead?: (path: string) => Promise<void> | void
+    onStat?: (path: string, count: number) => Promise<void> | void
+    afterStat?: (path: string, count: number) => Promise<void> | void
+    beforeFutimes?: (path: string, ino: number) => Promise<void> | void
+    afterFutimes?: (path: string, ino: number) => Promise<void> | void
+    beforeUnlink?: (path: string) => Promise<void> | void
+    onUnlink?: (path: string) => Promise<void> | void
 
-    setFile(path: string, data: string, mtime = this.now()): void {
-        this.files.set(path, data)
-        this.mtimes.set(path, mtime)
+    setFile(path: string, data: string, mtime = this.now()): number {
+        const ino = this.nextIno++
+        this.inodes.set(ino, { data, mtimeMs: mtime, closed: false })
+        this.paths.set(path, ino)
+        return ino
+    }
+
+    touch(path: string, mtime: number): void {
+        const ino = this.paths.get(path)
+        if (ino === undefined) throw errno("ENOENT")
+        this.inodes.get(ino)!.mtimeMs = mtime
+    }
+
+    data(path: string): string | undefined {
+        const ino = this.paths.get(path)
+        return ino === undefined ? undefined : this.inodes.get(ino)?.data
+    }
+
+    mtime(path: string): number | undefined {
+        const ino = this.paths.get(path)
+        return ino === undefined ? undefined : this.inodes.get(ino)?.mtimeMs
+    }
+
+    inode(path: string): number | undefined {
+        return this.paths.get(path)
+    }
+
+    private statOf(ino: number, inode: FakeInode): OobLockFileStat {
+        return { mtimeMs: inode.mtimeMs, dev: 7, ino }
+    }
+
+    private async maybeThrow(error: NodeJS.ErrnoException | undefined): Promise<void> {
+        if (error) throw error
     }
 
     async mkdir(path: string): Promise<unknown> {
@@ -55,22 +114,85 @@ class FakeFileSystem implements OobLockFileSystem {
     }
 
     async readFile(path: string): Promise<string> {
-        if (this.readError) throw this.readError
-        const value = this.files.get(path)
-        if (value === undefined) throw errno("ENOENT")
-        await this.afterRead?.(path)
-        return value
+        if (this.readErrorOnce) {
+            const error = this.readErrorOnce
+            this.readErrorOnce = undefined
+            throw error
+        }
+        await this.maybeThrow(this.readError)
+        const ino = this.paths.get(path)
+        if (ino === undefined) throw errno("ENOENT")
+        this.counts.read += 1
+        await this.onRead?.(path)
+        return this.inodes.get(ino)!.data
     }
 
-    async writeFile(path: string, data: string, options?: { flag?: string }): Promise<unknown> {
-        if (this.writeError) throw this.writeError
-        const specificWrite = this.writeErrorFor.get(path)
-        if (specificWrite) throw specificWrite
-        if (options?.flag === "wx" && this.files.has(path)) throw errno("EEXIST")
-        this.files.set(path, data)
-        this.mtimes.set(path, this.now())
-        await this.afterWrite?.(path, options)
-        return undefined
+    async open(path: string): Promise<OobLockFileHandle> {
+        if (this.openErrorOnce) {
+            const error = this.openErrorOnce
+            this.openErrorOnce = undefined
+            throw error
+        }
+        await this.maybeThrow(this.openError)
+        const specificOpen = this.openErrorFor.get(path)
+        if (specificOpen) throw specificOpen
+        if (this.paths.has(path)) throw errno("EEXIST")
+        this.counts.open += 1
+        const ino = this.nextIno++
+        const inode: FakeInode = { data: "", mtimeMs: this.now(), closed: false }
+        this.inodes.set(ino, inode)
+        this.paths.set(path, ino)
+        await this.onOpen?.(path)
+        return {
+            write: async (data: string) => {
+                if (this.writeErrorOnce) {
+                    const error = this.writeErrorOnce
+                    this.writeErrorOnce = undefined
+                    throw error
+                }
+                await this.maybeThrow(this.writeError)
+                this.counts.write += 1
+                inode.data = data
+                inode.mtimeMs = this.now()
+                await this.onWrite?.(path)
+                return undefined
+            },
+            stat: async () => {
+                if (this.handleStatErrorOnce) {
+                    const error = this.handleStatErrorOnce
+                    this.handleStatErrorOnce = undefined
+                    throw error
+                }
+                await this.maybeThrow(this.handleStatError)
+                const specificStat = this.handleStatErrorFor.get(path)
+                if (specificStat) throw specificStat
+                return this.statOf(ino, inode)
+            },
+            futimes: async (mtimeMs: number) => {
+                if (this.futimesErrorOnce) {
+                    const error = this.futimesErrorOnce
+                    this.futimesErrorOnce = undefined
+                    throw error
+                }
+                await this.maybeThrow(this.futimesError)
+                this.counts.futimes += 1
+                await this.beforeFutimes?.(path, ino)
+                inode.mtimeMs = mtimeMs
+                await this.afterFutimes?.(path, ino)
+                return undefined
+            },
+            close: async () => {
+                if (this.closeErrorOnce) {
+                    const error = this.closeErrorOnce
+                    this.closeErrorOnce = undefined
+                    throw error
+                }
+                await this.maybeThrow(this.closeError)
+                this.counts.close += 1
+                inode.closed = true
+                return undefined
+            },
+        }
     }
 
     async unlink(path: string): Promise<void> {
@@ -79,43 +201,35 @@ class FakeFileSystem implements OobLockFileSystem {
             this.unlinkErrorOnce = undefined
             throw error
         }
-        if (this.unlinkError) throw this.unlinkError
-        const specificUnlink = this.unlinkErrorFor.get(path)
-        if (specificUnlink) throw specificUnlink
-        if (!this.files.delete(path)) throw errno("ENOENT")
-        this.mtimes.delete(path)
-        await this.afterUnlink?.(path)
+        await this.maybeThrow(this.unlinkError)
+        const specific = this.unlinkErrorFor.get(path)
+        if (specific) throw specific
+        const ino = this.paths.get(path)
+        if (ino === undefined) throw errno("ENOENT")
+        this.counts.unlink += 1
+        await this.beforeUnlink?.(path)
+        this.paths.delete(path)
+        await this.onUnlink?.(path)
     }
 
-    async rename(from: string, to: string): Promise<void> {
-        if (this.renameErrorOnce) {
-            const error = this.renameErrorOnce
-            this.renameErrorOnce = undefined
-            throw error
-        }
-        if (this.renameError) throw this.renameError
-        const specificRename = this.renameErrorFor.get(from)
-        if (specificRename) throw specificRename
-        const value = this.files.get(from)
-        if (value === undefined) throw errno("ENOENT")
-        const mtime = this.mtimes.get(from) ?? this.now()
-        this.files.delete(from)
-        this.mtimes.delete(from)
-        this.files.set(to, value)
-        this.mtimes.set(to, mtime)
-        await this.afterRename?.(from, to)
-    }
-
-    async stat(path: string): Promise<{ mtimeMs: number }> {
+    async stat(path: string): Promise<OobLockFileStat> {
         if (this.statErrorOnce) {
             const error = this.statErrorOnce
             this.statErrorOnce = undefined
             throw error
         }
-        if (this.statError) throw this.statError
-        const mtime = this.mtimes.get(path)
-        if (mtime === undefined && !this.files.has(path)) throw errno("ENOENT")
-        return { mtimeMs: mtime ?? this.now() }
+        await this.maybeThrow(this.statError)
+        const ino = this.paths.get(path)
+        if (ino === undefined) throw errno("ENOENT")
+        this.counts.stat += 1
+        const count = (this.statCalls.get(path) ?? 0) + 1
+        this.statCalls.set(path, count)
+        await this.onStat?.(path, count)
+        const current = this.paths.get(path)
+        if (current === undefined) throw errno("ENOENT")
+        const result = this.statOf(current, this.inodes.get(current)!)
+        await this.afterStat?.(path, count)
+        return result
     }
 }
 
@@ -150,28 +264,31 @@ function setup(
         isProcessAlive?: (pid: number) => boolean
         sleep?: (ms: number) => Promise<void>
         onWarning?: (message: string, detail: Record<string, unknown>) => void
+        directory?: string
+        hostname?: () => string
     } = {},
 ) {
     const fileSystem = overrides.fileSystem ?? new FakeFileSystem()
     const time = overrides.time ?? clock()
     fileSystem.now = time.now
+    const directory = overrides.directory ?? "/locks"
     const lock = createOobSessionLock({
-        directory: "/locks",
+        directory,
         fileSystem,
         now: time.now,
         pid: () => 999,
-        hostname: () => "host-a",
+        hostname: overrides.hostname ?? (() => "host-a"),
         leaseMs: overrides.leaseMs ?? 1_000,
         mutexLeaseMs: overrides.mutexLeaseMs ?? OOB_MUTEX_LEASE_MS,
         isProcessAlive: overrides.isProcessAlive ?? (() => true),
         sleep: overrides.sleep ?? (async () => {}),
         onWarning: overrides.onWarning,
     })
-    const lockPath = join("/locks", "ses_a.lock")
+    const lockPath = join(directory, "ses_a.lock")
     return { fileSystem, time, lock, lockPath, mutexPath: `${lockPath}.reclaim` }
 }
 
-test("acquires a session lock with complete metadata and releases it", async () => {
+test("acquires a session lock with complete metadata and releases its inode", async () => {
     const { fileSystem, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
 
@@ -180,7 +297,7 @@ test("acquires a session lock with complete metadata and releases it", async () 
     assert.equal(handle.lockPath, lockPath)
     assert.equal(fileSystem.directories.has("/locks"), true)
 
-    const stored = JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata
+    const stored = JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata
     assert.deepEqual(stored, {
         sessionID: "ses_a",
         runId: "run-a",
@@ -190,10 +307,14 @@ test("acquires a session lock with complete metadata and releases it", async () 
         heartbeatAt: 1_000,
     })
     assert.deepEqual(handle.metadata, stored)
+    const owned = fileSystem.inode(lockPath)!
+    assert.equal(fileSystem.inodes.get(owned)!.closed, false)
 
     await handle.release()
     assert.equal(handle.isHeld(), false)
-    assert.equal(fileSystem.files.has(lockPath), false)
+    assert.equal(fileSystem.paths.has(lockPath), false)
+    assert.equal(fileSystem.inodes.get(owned)!.closed, true)
+    assert.equal(fileSystem.paths.has(`${lockPath}.reclaim`), false)
 })
 
 test("fails closed while a live run owns the session", async () => {
@@ -212,7 +333,7 @@ test("fails closed while a live run owns the session", async () => {
             return true
         },
     )
-    assert.equal(fileSystem.files.has(lockPath), true)
+    assert.equal(fileSystem.paths.has(lockPath), true)
 })
 
 test("reclaims a lock whose same-host process is dead", async () => {
@@ -225,47 +346,21 @@ test("reclaims a lock whose same-host process is dead", async () => {
 
     const handle = await lock.tryAcquire("ses_a", "run-a")
     assert.equal(handle.isHeld(), true)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
+    assert.equal((JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId, "run-a")
 })
 
-test("reclaims a lock whose heartbeat exceeded the lease", async () => {
+test("reclaims a lock whose owned inode mtime exceeded the lease", async () => {
     const fileSystem = new FakeFileSystem()
     const time = clock(10_000)
     const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
     fileSystem.setFile(
         lockPath,
-        JSON.stringify(metadata({ runId: "old", hostname: "host-b", pid: 1, heartbeatAt: 1_000 })),
+        JSON.stringify(metadata({ runId: "old", hostname: "host-b", pid: 1 })),
+        1_000,
     )
 
     const handle = await lock.tryAcquire("ses_a", "run-a")
     assert.equal(handle.isHeld(), true)
-})
-
-test("reclaims a same-host lock once its heartbeat expires", async () => {
-    const fileSystem = new FakeFileSystem()
-    const time = clock(10_000)
-    const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "old", heartbeatAt: 1_000 })))
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-})
-
-test("heartbeat keeps a live holder from being stolen when the lease would expire", async () => {
-    const { fileSystem, time, lock, lockPath } = setup({ leaseMs: 1_000 })
-    const holder = await lock.tryAcquire("ses_a", "run-a")
-
-    time.advance(900)
-    assert.equal(await holder.heartbeat(), true)
-    time.advance(900)
-
-    // Without the heartbeat refresh the original lease would have elapsed.
-    assert.equal(time.now() - 1_000, 1_800)
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-b"),
-        (error: unknown) => error instanceof OobLockedError && error.holder?.runId === "run-a",
-    )
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
 })
 
 test("does not steal a fresh lock from another host", async () => {
@@ -274,9 +369,8 @@ test("does not steal a fresh lock from another host", async () => {
     const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
     fileSystem.setFile(
         lockPath,
-        JSON.stringify(
-            metadata({ runId: "other", hostname: "host-b", pid: 1, heartbeatAt: 1_000 }),
-        ),
+        JSON.stringify(metadata({ runId: "other", hostname: "host-b", pid: 1 })),
+        1_000,
     )
 
     await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), OobLockedError)
@@ -306,23 +400,10 @@ test("recovers a truncated lock file once it is older than the lease", async () 
 
     const handle = await lock.tryAcquire("ses_a", "run-a")
     assert.equal(handle.isHeld(), true)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
+    assert.equal((JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId, "run-a")
 })
 
-test("fails closed on a fresh empty lock file", async () => {
-    const fileSystem = new FakeFileSystem()
-    const time = clock(10_000)
-    const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
-    fileSystem.setFile(lockPath, "", 10_000)
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-a"),
-        (error: unknown) =>
-            error instanceof OobLockedError && /invalid metadata/.test(error.message),
-    )
-})
-
-test("rejects metadata missing any required field", async () => {
+test("rejects metadata missing any required field and non-object payloads", async () => {
     const required: Array<keyof OobLockMetadata> = [
         "sessionID",
         "runId",
@@ -348,51 +429,25 @@ test("rejects metadata missing any required field", async () => {
     }
 })
 
-test("release is idempotent and leaves a lock owned by another run untouched", async () => {
+test("release is idempotent and leaves a successor's lock inode untouched", async () => {
     const { fileSystem, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-b" })))
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-b" })), 2_000)
 
     await handle.release()
     await handle.release()
     assert.equal(handle.isHeld(), false)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
-    assert.equal(fileSystem.files.size, 1)
+    assert.equal((JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId, "run-b")
+    assert.equal(fileSystem.mtime(lockPath), 2_000)
 })
 
-test("release never moves a foreign live lock aside", async () => {
+test("release is a no-op when the lock path already disappeared", async () => {
     const { fileSystem, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-b" })))
-    let renames = 0
-    fileSystem.afterRename = () => {
-        renames += 1
-    }
-
-    await handle.release()
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    assert.equal(handle.isHeld(), false)
-    assert.equal(renames, 0)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
-})
-
-test("release is a no-op when the lock file already disappeared", async () => {
-    const { fileSystem, lock, lockPath } = setup()
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.files.delete(lockPath)
+    await fileSystem.unlink(lockPath)
 
     await handle.release()
     assert.equal(handle.isHeld(), false)
-})
-
-test("release leaves unreadable metadata untouched", async () => {
-    const { fileSystem, lock, lockPath } = setup()
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.setFile(lockPath, "{not json")
-
-    await handle.release()
-    assert.equal(handle.isHeld(), false)
-    assert.equal(fileSystem.files.get(lockPath), "{not json")
 })
 
 test("release swallows filesystem failures so it cannot mask a run result", async () => {
@@ -403,21 +458,76 @@ test("release swallows filesystem failures so it cannot mask a run result", asyn
 
     await handle.release()
     assert.equal(handle.isHeld(), false)
-    assert.equal(fileSystem.files.has(lockPath), true)
+    assert.equal(fileSystem.paths.has(lockPath), true)
 })
 
-test("heartbeat refreshes metadata atomically only while the lock is still ours", async () => {
+test("release fails closed when fstat cannot prove the owned inode", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.handleStatErrorFor.set(lockPath, errno("EIO"))
+
+    await handle.release()
+    assert.equal(handle.isHeld(), false)
+    assert.equal(fileSystem.paths.has(lockPath), true)
+})
+
+test("release swallows an ENOENT unlink race", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock } = setup({ fileSystem })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.unlinkErrorOnce = errno("ENOENT")
+
+    await handle.release()
+    assert.equal(handle.isHeld(), false)
+})
+
+test("release warns when the reclaim mutex stays busy", async () => {
+    const fileSystem = new FakeFileSystem()
+    const warnings: string[] = []
+    const { lock, lockPath } = setup({
+        fileSystem,
+        onWarning: (message) => warnings.push(message),
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(`${lockPath}.reclaim`, "busy")
+
+    await handle.release()
+    assert.equal(handle.isHeld(), false)
+    assert.equal(fileSystem.paths.has(lockPath), true)
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0]!, /reclaim mutex stayed busy/)
+})
+
+test("release stays quiet when the mutex is busy and no warning sink is configured", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(`${lockPath}.reclaim`, "busy")
+
+    await handle.release()
+    assert.equal(fileSystem.paths.has(lockPath), true)
+})
+
+test("release swallows a failing mutex stat and a failing close", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.statError = errno("EIO")
+    fileSystem.closeError = errno("EIO")
+
+    await handle.release()
+    assert.equal(fileSystem.paths.has(lockPath), true)
+})
+
+test("heartbeat advances the owned inode mtime and keeps the path fresh", async () => {
     const { fileSystem, time, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
     time.advance(500)
 
     assert.equal(await handle.heartbeat(), true)
     assert.equal(handle.metadata.heartbeatAt, 1_500)
-    assert.equal(
-        (JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).heartbeatAt,
-        1_500,
-    )
-    assert.equal(fileSystem.files.has(`${lockPath}.heartbeat.run-a`), false)
+    assert.equal(fileSystem.mtime(lockPath), 1_500)
+    assert.equal(fileSystem.data(lockPath)!.includes('"heartbeatAt":1000'), true)
 
     fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-b" })))
     assert.equal(await handle.heartbeat(), false)
@@ -427,42 +537,32 @@ test("heartbeat refreshes metadata atomically only while the lock is still ours"
     await handle.release()
 })
 
-test("heartbeat cleans up its staging file when the rename fails", async () => {
+test("heartbeat surfaces futimes failures", async () => {
     const fileSystem = new FakeFileSystem()
-    const { lock, lockPath } = setup({ fileSystem })
+    const { lock } = setup({ fileSystem })
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
+    fileSystem.futimesError = errno("EIO")
 
-    fileSystem.renameErrorFor.set(temp, errno("EIO"))
     await assert.rejects(() => handle.heartbeat(), /EIO/)
-    assert.equal(fileSystem.files.has(temp), false)
     assert.equal(handle.isHeld(), true)
 })
 
-test("heartbeat surfaces the rename failure even when cleanup fails", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath } = setup({ fileSystem })
+test("heartbeat reports loss when the path is replaced during its update", async () => {
+    const { fileSystem, time, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
+    time.advance(500)
+    let replaced = false
+    fileSystem.beforeFutimes = () => {
+        if (!replaced) {
+            replaced = true
+            fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-b" })), 2_000)
+        }
+    }
 
-    fileSystem.renameErrorFor.set(temp, errno("EIO"))
-    fileSystem.unlinkErrorFor.set(temp, errno("EACCES"))
-    await assert.rejects(() => handle.heartbeat(), /EIO/)
-    assert.equal(fileSystem.files.has(temp), true)
-    assert.equal(handle.isHeld(), true)
-})
-
-test("heartbeat stays held when the mutex never frees", async () => {
-    const { fileSystem, lock, lockPath, mutexPath } = setup()
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.setFile(mutexPath, "busy")
-
-    assert.equal(await handle.heartbeat(), true)
-    assert.equal(handle.isHeld(), true)
-    assert.equal(
-        (JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).heartbeatAt,
-        1_000,
-    )
+    assert.equal(await handle.heartbeat(), false)
+    assert.equal(handle.isHeld(), false)
+    assert.equal((JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId, "run-b")
+    assert.equal(fileSystem.mtime(lockPath), 2_000)
 })
 
 test("freshFor admits exactly at the lease boundary and rejects one millisecond past it", async () => {
@@ -480,14 +580,15 @@ test("freshFor admits exactly at the lease boundary and rejects one millisecond 
     assert.equal(handle.leaseRemainingMs(), 0)
 })
 
-test("renew refreshes the lease and requires the window to fit inside it", async () => {
+test("renew advances the owned inode mtime and requires the window to fit", async () => {
     const time = clock(1_000)
-    const { lock } = setup({ time, leaseMs: 1_000 })
+    const { fileSystem, lock, lockPath } = setup({ time, leaseMs: 1_000 })
     const handle = await lock.tryAcquire("ses_a", "run-a")
     time.advance(500)
 
     assert.equal(await handle.renew(1_000), true)
     assert.equal(handle.metadata.heartbeatAt, 1_500)
+    assert.equal(fileSystem.mtime(lockPath), 1_500)
     assert.equal(handle.freshFor(1_000), true)
 })
 
@@ -498,10 +599,7 @@ test("renew fails closed when the requested window cannot be covered", async () 
 
     assert.equal(await handle.renew(1_001), false)
     assert.equal(handle.metadata.heartbeatAt, 1_000)
-    assert.equal(
-        (JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).heartbeatAt,
-        1_000,
-    )
+    assert.equal(fileSystem.mtime(lockPath), 1_000)
 })
 
 test("renew fails when the reclaim mutex stays busy instead of accepting a cached heartbeat", async () => {
@@ -509,13 +607,13 @@ test("renew fails when the reclaim mutex stays busy instead of accepting a cache
     const handle = await lock.tryAcquire("ses_a", "run-a")
     fileSystem.setFile(mutexPath, "busy")
 
-    assert.equal(await handle.heartbeat(), true, "heartbeat keeps the cached held flag")
+    assert.equal(await handle.heartbeat(), true, "heartbeat does not need the mutex")
     assert.equal(await handle.renew(1), false, "admission renewal is strict")
     assert.equal(handle.metadata.heartbeatAt, 1_000)
     assert.equal(handle.isHeld(), true)
 })
 
-test("renew fails once the handle is no longer held", async () => {
+test("renew fails once the handle is released", async () => {
     const { lock } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
     await handle.release()
@@ -524,30 +622,80 @@ test("renew fails once the handle is no longer held", async () => {
     assert.equal(handle.freshFor(0), false, "a released handle is never fresh")
 })
 
-test("renew fails when another run has taken over the lock", async () => {
+test("renew fails when a successor replaced the lock path inode", async () => {
     const time = clock(1_000)
     const { fileSystem, lock, lockPath } = setup({ time })
     const handle = await lock.tryAcquire("ses_a", "run-a")
     fileSystem.setFile(
         lockPath,
-        JSON.stringify(metadata({ runId: "other", hostname: "host-b", heartbeatAt: 1_000 })),
+        JSON.stringify(metadata({ runId: "other", hostname: "host-b" })),
+        1_000,
     )
 
     assert.equal(await handle.renew(1), false)
     assert.equal(handle.isHeld(), false)
 })
 
-test("renew measures the lease remaining after the staged heartbeat is written", async () => {
+test("renew refuses an already-aborted signal without touching either inode", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const stored = fileSystem.data(lockPath)
+    const storedMtime = fileSystem.mtime(lockPath)
+    const controller = new AbortController()
+    controller.abort()
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(fileSystem.data(lockPath), stored)
+    assert.equal(fileSystem.mtime(lockPath), storedMtime)
+    assert.equal(fileSystem.counts.futimes, 0)
+})
+
+test("abort during the mutex read leaves both files unmutated and releases once", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const stored = fileSystem.data(lockPath)
+    const storedMtime = fileSystem.mtime(lockPath)
+    const controller = new AbortController()
+    let released = 0
+    const unlink = fileSystem.unlink.bind(fileSystem)
+    fileSystem.unlink = async (path: string) => {
+        if (path === mutexPath) released += 1
+        return unlink(path)
+    }
+    fileSystem.onStat = (path) => {
+        if (path === lockPath) controller.abort()
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(fileSystem.data(lockPath), stored)
+    assert.equal(fileSystem.mtime(lockPath), storedMtime)
+    assert.equal(fileSystem.counts.futimes, 0)
+    assert.equal(released, 1, "the mutex is released exactly once")
+    assert.equal(fileSystem.paths.has(mutexPath), false)
+})
+
+test("renew reports false when the caller aborts after the heartbeat update", async () => {
+    const { fileSystem, time, lock, lockPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const controller = new AbortController()
+    time.advance(500)
+    fileSystem.afterFutimes = (path) => {
+        if (path === lockPath) controller.abort()
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(handle.metadata.heartbeatAt, 1_500)
+    assert.equal(handle.isHeld(), true)
+})
+
+test("renew measures the lease remaining after the heartbeat was written", async () => {
     const time = clock(1_000)
     const { fileSystem, lock } = setup({ time, leaseMs: 1_000 })
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${handle.lockPath}.heartbeat.run-a`
     // The process is paused after the write: 900ms pass before the refresh
     // settles, leaving only 100ms of the written lease.
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            time.advance(900)
-        }
+    fileSystem.afterFutimes = () => {
+        time.advance(900)
     }
 
     assert.equal(await handle.renew(500), false)
@@ -559,11 +707,8 @@ test("renew rejects a lease that expired to a negative remainder during the writ
     const time = clock(1_000)
     const { fileSystem, lock } = setup({ time, leaseMs: 1_000 })
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${handle.lockPath}.heartbeat.run-a`
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            time.advance(1_100)
-        }
+    fileSystem.afterFutimes = () => {
+        time.advance(1_100)
     }
 
     assert.equal(await handle.renew(0), false)
@@ -577,348 +722,370 @@ test("renew accepts an unaborted signal", async () => {
     assert.equal(await handle.renew(1, new AbortController().signal), true)
 })
 
-test("renew refuses an already-aborted signal without touching the lock", async () => {
-    const { fileSystem, lock, lockPath } = setup()
+test("a displaced renewer cannot mutate a successor's lock or mutex", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const stored = fileSystem.files.get(lockPath)
-    const controller = new AbortController()
-    controller.abort()
-
-    assert.equal(await handle.renew(1, controller.signal), false)
-    assert.equal(fileSystem.files.get(lockPath), stored)
-    assert.equal(fileSystem.files.has(`${lockPath}.heartbeat.run-a`), false)
-})
-
-test("renew discards a staged heartbeat when the caller aborts mid-refresh", async () => {
-    const { fileSystem, lock, lockPath } = setup()
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    const controller = new AbortController()
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            controller.abort()
+    const ownerInode = fileSystem.inode(lockPath)!
+    const successorLock = JSON.stringify(metadata({ runId: "run-b", pid: 2 }))
+    const successorMutex = JSON.stringify(metadata({ runId: "run-b", pid: 2 }))
+    let replaced = false
+    fileSystem.beforeFutimes = (path, ino) => {
+        if (path === lockPath && ino === ownerInode && !replaced) {
+            replaced = true
+            // Successor generation is really present while A is paused after
+            // its final proof and before its mutating syscall.
+            fileSystem.setFile(lockPath, successorLock, 2_000)
+            fileSystem.setFile(mutexPath, successorMutex, 2_000)
         }
     }
 
-    assert.equal(await handle.renew(1, controller.signal), false)
-    assert.equal(fileSystem.files.has(temp), false)
-    assert.equal(
-        (JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).heartbeatAt,
-        1_000,
-    )
+    assert.equal(await handle.renew(1), false, "a displaced renewer is not admitted")
+    assert.equal(replaced, true)
+    assert.equal(fileSystem.data(lockPath), successorLock)
+    assert.equal(fileSystem.mtime(lockPath), 2_000)
+    assert.equal(fileSystem.data(mutexPath), successorMutex)
+    assert.equal(fileSystem.mtime(mutexPath), 2_000)
+    assert.equal(fileSystem.paths.has(mutexPath), true, "the successor's mutex survives")
+    assert.equal(fileSystem.inode(lockPath), fileSystem.paths.get(lockPath))
 })
 
-test("renew reports false when its refresh settles after the caller aborted", async () => {
+test("a heartbeat after the lock was replaced only updates its own orphaned inode", async () => {
     const { fileSystem, time, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const controller = new AbortController()
+    const ownerInode = fileSystem.inode(lockPath)!
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2 }))
     time.advance(500)
-    fileSystem.afterRename = (from, to) => {
-        if (from.endsWith(".heartbeat.run-a") && to === lockPath) {
-            controller.abort()
+    let replaced = false
+    fileSystem.beforeFutimes = (path, ino) => {
+        if (path === lockPath && ino === ownerInode && !replaced) {
+            replaced = true
+            fileSystem.setFile(lockPath, successor, 2_000)
         }
     }
 
-    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(await handle.heartbeat(), false)
+    assert.equal(fileSystem.data(lockPath), successor)
+    assert.equal(fileSystem.mtime(lockPath), 2_000)
+    assert.equal(fileSystem.inodes.get(ownerInode)!.mtimeMs, 1_500)
     assert.equal(handle.metadata.heartbeatAt, 1_500)
 })
 
-test("renew never publishes a staged heartbeat over a lock another run installed", async () => {
+test("release with the path naming a successor inode does not unlink it and closes", async () => {
     const { fileSystem, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    let renames = 0
-    fileSystem.afterRename = () => {
-        renames += 1
-    }
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            fileSystem.setFile(
-                lockPath,
-                JSON.stringify(metadata({ runId: "run-b", heartbeatAt: 2_000 })),
-            )
-        }
-    }
+    const ownerInode = fileSystem.inode(lockPath)!
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2 }))
+    fileSystem.setFile(lockPath, successor, 2_000)
 
-    assert.equal(await handle.renew(1), false)
-    assert.equal(renames, 0)
-    assert.equal(fileSystem.files.has(temp), false)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
+    await handle.release()
+    assert.equal(fileSystem.data(lockPath), successor)
+    assert.equal(fileSystem.mtime(lockPath), 2_000)
+    assert.equal(fileSystem.inodes.get(ownerInode)!.closed, true)
+    assert.equal(handle.isHeld(), false)
 })
 
-test("renew never publishes after the reclaim mutex is taken over", async () => {
-    const time = clock(1_000)
-    const { fileSystem, lock, lockPath, mutexPath } = setup({
-        time,
-        leaseMs: 5_000,
-        mutexLeaseMs: 1_000,
-    })
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    let renames = 0
-    fileSystem.afterRename = () => {
-        renames += 1
-    }
-    fileSystem.afterWrite = (path) => {
-        if (path !== temp) {
-            return
-        }
-        // A contender's mutex expired and it took over while this process was
-        // paused after the ownership read; it installed its own lock.
-        fileSystem.setFile(mutexPath, JSON.stringify(metadata({ runId: "run-b", pid: 2 })))
-        fileSystem.setFile(
-            lockPath,
-            JSON.stringify(metadata({ runId: "run-b", pid: 2, heartbeatAt: 2_000 })),
-        )
-        time.advance(1_100)
-    }
-
-    assert.equal(await handle.renew(1), false)
-    assert.equal(renames, 0, "a displaced owner must not rename over the new lock")
-    assert.equal(fileSystem.files.has(temp), false)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
-})
-
-test("renew discards a staged heartbeat when its mutex lease expired", async () => {
-    const time = clock(1_000)
-    const { fileSystem, lock, lockPath } = setup({
-        time,
-        leaseMs: 60_000,
-        mutexLeaseMs: 1_000,
-    })
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            // The mutex still names this run but has aged past its lease; a
-            // contender could already have displaced it.
-            time.advance(1_100)
-        }
-    }
-
-    assert.equal(await handle.renew(1), false)
-    assert.equal(fileSystem.files.has(temp), false)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
-})
-
-test("renew discards a staged heartbeat when the mutex vanishes before verification", async () => {
+test("renew never admits after the mutex is taken over", async () => {
     const { fileSystem, lock, lockPath, mutexPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            fileSystem.files.delete(mutexPath)
-            fileSystem.mtimes.delete(mutexPath)
-        }
-    }
-
-    assert.equal(await handle.renew(1), false)
-    assert.equal(fileSystem.files.has(temp), false)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
-})
-
-test("renew discards a staged heartbeat when the mutex stat disappears", async () => {
-    const { fileSystem, lock, lockPath } = setup()
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            fileSystem.statErrorOnce = errno("ENOENT")
-        }
-    }
-
-    assert.equal(await handle.renew(1), false)
-    assert.equal(fileSystem.files.has(temp), false)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
-})
-
-test("renew never publishes after another run reclaims the mutex and lock during the final read", async () => {
-    const time = clock(1_000)
-    const { fileSystem, lock, lockPath, mutexPath } = setup({
-        time,
-        leaseMs: 5_000,
-        mutexLeaseMs: 5_000,
-    })
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    const storedHeartbeat = handle.metadata.heartbeatAt
-    let renames = 0
-    fileSystem.afterRename = () => {
-        renames += 1
-    }
-    let lockReads = 0
-    let paused = false
-    let resume!: () => void
-    const gate = new Promise<void>((resolve) => {
-        resume = resolve
-    })
-    let successor: Awaited<ReturnType<typeof lock.tryAcquire>> | undefined
-    fileSystem.afterRead = async (path) => {
-        if (path !== lockPath) {
-            return
-        }
-        lockReads += 1
-        if (lockReads !== 2) {
-            return
-        }
-        // The read above has already captured this process's bytes. While it
-        // is stalled, its mutex and lock leases lapse and another run claims
-        // both, then starts.
-        fileSystem.files.delete(mutexPath)
-        fileSystem.mtimes.delete(mutexPath)
-        fileSystem.files.delete(lockPath)
-        fileSystem.mtimes.delete(lockPath)
-        successor = await lock.tryAcquire("ses_a", "run-b")
-        paused = true
-        await gate
-    }
-
-    const renewal = handle.renew(1)
-    while (!paused) {
-        await new Promise((resolve) => setImmediate(resolve))
-    }
-    assert.ok(successor?.isHeld(), "the successor owns the reclaimed lock")
-    const successorLock = fileSystem.files.get(lockPath)
-    const successorMutex = fileSystem.files.get(mutexPath)
-    resume()
-
-    const admitted = await renewal
-    assert.equal(admitted, false, "a displaced renewer is not admitted, so no runner starts")
-    assert.equal(renames, 0, "the displaced renewer must not rename over the successor")
-    assert.equal(fileSystem.files.get(lockPath), successorLock, "the successor's lock is intact")
-    assert.equal(fileSystem.files.get(mutexPath), successorMutex, "the successor's mutex is intact")
-    assert.equal(fileSystem.files.has(temp), false, "the staged heartbeat is discarded")
-    assert.equal(handle.metadata.heartbeatAt, storedHeartbeat)
-})
-
-test("renew never publishes when only the mutex owner id changes", async () => {
-    const { fileSystem, lock, lockPath, mutexPath } = setup()
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    const storedLock = fileSystem.files.get(lockPath)
-    let renames = 0
-    fileSystem.afterRename = () => {
-        renames += 1
-    }
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            // The lock still names this run; only the mutex generation moved.
+    const stored = fileSystem.data(lockPath)
+    fileSystem.onStat = (path) => {
+        if (path === mutexPath) {
             fileSystem.setFile(mutexPath, JSON.stringify(metadata({ runId: "run-b", pid: 2 })))
         }
     }
 
     assert.equal(await handle.renew(1), false)
-    assert.equal(renames, 0)
-    assert.equal(fileSystem.files.get(lockPath), storedLock)
-    assert.equal(fileSystem.files.has(`${lockPath}.heartbeat.run-a`), false)
+    assert.equal(fileSystem.data(lockPath), stored)
     assert.equal(
-        (JSON.parse(fileSystem.files.get(mutexPath)!) as OobLockMetadata).runId,
+        (JSON.parse(fileSystem.data(mutexPath)!) as OobLockMetadata).runId,
         "run-b",
         "a mutex this process no longer owns is left in place",
     )
 })
 
-test("renew never publishes when the mutex bytes change under the same owner id", async () => {
-    const { fileSystem, lock, lockPath, mutexPath } = setup()
+test("renew never admits when the mutex mtime changed under the same inode", async () => {
+    const { fileSystem, time, lock, lockPath, mutexPath } = setup({
+        time: clock(1_000),
+        mutexLeaseMs: 5_000,
+    })
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    const storedLock = fileSystem.files.get(lockPath)
-    let renames = 0
-    fileSystem.afterRename = () => {
-        renames += 1
-    }
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            fileSystem.setFile(
-                mutexPath,
-                JSON.stringify(metadata({ runId: "run-a", heartbeatAt: 999 })),
-            )
-        }
+    const stored = fileSystem.data(lockPath)
+    fileSystem.onStat = (path) => {
+        if (path === mutexPath) fileSystem.touch(mutexPath, time.now() + 1)
     }
 
     assert.equal(await handle.renew(1), false)
-    assert.equal(renames, 0)
-    assert.equal(fileSystem.files.get(lockPath), storedLock)
-    assert.equal(fileSystem.files.has(temp), false)
+    assert.equal(fileSystem.data(lockPath), stored)
 })
 
-test("renew never publishes when the mutex mtime changes under identical bytes", async () => {
+test("renew never admits when the mutex lease expired during the lock read", async () => {
     const time = clock(1_000)
-    const { fileSystem, lock, lockPath, mutexPath } = setup({ time })
+    const { fileSystem, lock, lockPath } = setup({ time, leaseMs: 60_000, mutexLeaseMs: 1_000 })
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    const storedLock = fileSystem.files.get(lockPath)
-    const storedMutex = fileSystem.files.get(mutexPath)!
-    let renames = 0
-    fileSystem.afterRename = () => {
-        renames += 1
+    fileSystem.onStat = (path) => {
+        if (path === lockPath) time.advance(1_100)
     }
-    fileSystem.afterWrite = (path) => {
-        if (path === temp) {
-            fileSystem.setFile(mutexPath, storedMutex, time.now() + 1)
+
+    assert.equal(await handle.renew(1), false)
+})
+
+test("renew never admits when the mutex vanished during the lock read", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.onStat = (path) => {
+        if (path === lockPath) {
+            fileSystem.paths.delete(mutexPath)
         }
     }
 
     assert.equal(await handle.renew(1), false)
-    assert.equal(renames, 0)
-    assert.equal(fileSystem.files.get(lockPath), storedLock)
-    assert.equal(fileSystem.files.has(temp), false)
 })
 
-test("renew discards the staged heartbeat when the caller aborts during the final read", async () => {
-    const { fileSystem, lock, lockPath, mutexPath } = setup()
+test("renew keeps a successor mutex when its own mutex was displaced", async () => {
+    const { fileSystem, lock, mutexPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    const temp = `${lockPath}.heartbeat.run-a`
-    const storedLock = fileSystem.files.get(lockPath)
-    const controller = new AbortController()
-    let lockReads = 0
-    let renames = 0
-    let mutexReleases = 0
-    const unlink = fileSystem.unlink.bind(fileSystem)
-    fileSystem.unlink = async (path) => {
-        if (path === mutexPath) {
-            mutexReleases += 1
-        }
-        return unlink(path)
-    }
-    fileSystem.afterRename = () => {
-        renames += 1
-    }
-    fileSystem.afterRead = (path) => {
-        if (path !== lockPath) {
-            return
-        }
-        lockReads += 1
-        if (lockReads === 2) {
-            // The ownership read already captured our bytes; the timeout lands
-            // only after both async reads completed.
-            controller.abort()
-        }
+    const successorMutex = JSON.stringify(metadata({ runId: "run-b", pid: 2 }))
+    fileSystem.afterFutimes = () => {
+        fileSystem.setFile(mutexPath, successorMutex, 2_000)
     }
 
-    assert.equal(await handle.renew(1, controller.signal), false)
-    assert.equal(renames, 0, "an aborted refresh must not publish")
-    assert.equal(fileSystem.files.get(lockPath), storedLock, "the lock is not mutated")
-    assert.equal(fileSystem.files.has(temp), false)
-    assert.equal(mutexReleases, 1, "the mutex is released exactly once")
+    assert.equal(await handle.renew(1), true)
+    assert.equal(fileSystem.data(mutexPath), successorMutex)
+    assert.equal(fileSystem.mtime(mutexPath), 2_000)
 })
 
-test("retries acquisition when the claimed mutex vanishes after its create", async () => {
+test("leaveMutex keeps a same-inode mutex whose mtime was advanced", async () => {
+    const { fileSystem, time, lock, mutexPath } = setup({ mutexLeaseMs: 5_000 })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    let mutexStats = 0
+    fileSystem.onStat = (path) => {
+        if (path === mutexPath) {
+            mutexStats += 1
+            // Only mutate while the leaveMutex check runs; the ownership
+            // proof must still see the generation the refresh acquired.
+            if (mutexStats === 2) fileSystem.touch(mutexPath, time.now() + 99)
+        }
+    }
+
+    assert.equal(await handle.renew(1), true)
+    assert.equal(fileSystem.paths.has(mutexPath), true)
+})
+
+test("leaveMutex swallows its own unlink failure", async () => {
     const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({ fileSystem, isProcessAlive: () => false })
+    const { lock, mutexPath } = setup({ fileSystem })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.unlinkErrorFor.set(mutexPath, errno("EACCES"))
+
+    assert.equal(await handle.renew(1), true)
+    assert.equal(fileSystem.paths.has(mutexPath), true)
+})
+
+test("retries acquisition when a failed create finds the lock gone", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem })
+    fileSystem.openErrorOnce = errno("EEXIST")
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    assert.equal(fileSystem.paths.has(lockPath), true)
+})
+
+test("recovers when the lock disappears between stat and read", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem })
     fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
     let first = true
-    fileSystem.afterWrite = (path, options) => {
-        if (path === mutexPath && options?.flag === "wx" && first) {
+    fileSystem.afterStat = (path) => {
+        if (path === lockPath && first) {
             first = false
-            fileSystem.files.delete(mutexPath)
-            fileSystem.mtimes.delete(mutexPath)
+            fileSystem.paths.delete(lockPath)
         }
     }
 
     const handle = await lock.tryAcquire("ses_a", "run-a")
     assert.equal(handle.isHeld(), true)
-    assert.equal(fileSystem.files.has(mutexPath), false)
+})
+
+test("treats a vanished mutex between create and inspect as contention", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.openErrorFor.set(mutexPath, errno("EEXIST"))
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /Could not acquire/.test(error.message),
+    )
+    assert.equal(fileSystem.paths.has(mutexPath), false)
+})
+
+test("aborts a renewal during mutex stale inspection before removal", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+        0,
+    )
+    const controller = new AbortController()
+    fileSystem.onRead = (path) => {
+        if (path === mutexPath) controller.abort()
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(fileSystem.paths.has(mutexPath), true, "aborted recovery removes nothing")
+})
+
+test("aborts a renewal immediately after acquiring the reclaim mutex", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, mutexPath } = setup({ fileSystem })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const controller = new AbortController()
+    fileSystem.onOpen = (path) => {
+        if (path === mutexPath) controller.abort()
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(fileSystem.paths.has(mutexPath), false, "the acquired mutex is released")
+})
+
+test("aborts a renewal after the mutex proof and before futimes", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, mutexPath } = setup({ fileSystem })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const controller = new AbortController()
+    fileSystem.onStat = (path) => {
+        if (path === mutexPath) controller.abort()
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(fileSystem.counts.futimes, 0)
+})
+
+test("aborts a busy mutex retry loop between attempts", async () => {
+    const fileSystem = new FakeFileSystem()
+    const controller = new AbortController()
+    const { lock, mutexPath } = setup({
+        fileSystem,
+        sleep: async () => {
+            controller.abort()
+        },
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(mutexPath, "busy")
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+})
+
+test("reclaim retries when the stale lock vanished before inspection", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+        0,
+    )
+    fileSystem.onRead = (path) => {
+        if (path === mutexPath) fileSystem.paths.delete(lockPath)
+    }
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+})
+
+test("reclaim fails closed when fresh invalid metadata appears under the mutex", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+        0,
+    )
+    fileSystem.onRead = (path) => {
+        if (path === mutexPath) fileSystem.setFile(lockPath, "{not json", 1_000)
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /invalid metadata/.test(error.message),
+    )
+})
+
+test("reclaim fails closed when a live lock appears under the mutex", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+        0,
+    )
+    fileSystem.onRead = (path) => {
+        if (path === mutexPath) {
+            fileSystem.setFile(
+                lockPath,
+                JSON.stringify(metadata({ runId: "holder", pid: 1, hostname: "host-b" })),
+                1_000,
+            )
+        }
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) => error instanceof OobLockedError && error.holder?.runId === "holder",
+    )
+})
+
+test("reclaim retries when the stale lock vanishes before the unlink", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: (pid) => pid !== 42 })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.onStat = (path, count) => {
+        if (path === lockPath && count === 3) fileSystem.paths.delete(lockPath)
+    }
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+})
+
+test("reclaim swallows an ENOENT lock unlink race", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: (pid) => pid !== 42 })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.unlinkErrorOnce = errno("ENOENT")
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+})
+
+test("reclaim propagates an unexpected lock unlink failure", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: (pid) => pid !== 42 })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.unlinkErrorFor.set(lockPath, errno("EIO"))
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
 })
 
 test("default retry delay is used when the mutex stays busy", async () => {
@@ -940,9 +1107,303 @@ test("default retry delay is used when the mutex stays busy", async () => {
 
     await handle.release()
     assert.equal(handle.isHeld(), false)
-    assert.equal(fileSystem.files.has(lockPath), true)
+    assert.equal(fileSystem.paths.has(lockPath), true)
     assert.equal(warnings.length, 1)
     assert.match(warnings[0]!, /reclaim mutex stayed busy/)
+})
+
+test("gives up after the bounded acquire attempts", async () => {
+    const fileSystem = new FakeFileSystem()
+    fileSystem.openError = errno("EEXIST")
+    const { lock } = setup({ fileSystem })
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) => {
+            assert.ok(error instanceof OobLockedError)
+            assert.match(error.message, /Could not acquire/)
+            return true
+        },
+    )
+})
+
+test("propagates unexpected read and open failures", async () => {
+    const readFileSystem = new FakeFileSystem()
+    readFileSystem.setFile(join("/locks", "ses_a.lock"), "stale")
+    readFileSystem.openErrorOnce = errno("EEXIST")
+    readFileSystem.readError = errno("EIO")
+    const reader = setup({ fileSystem: readFileSystem }).lock
+    await assert.rejects(() => reader.tryAcquire("ses_a", "run-a"), /EIO/)
+
+    const openFileSystem = new FakeFileSystem()
+    openFileSystem.openError = errno("EIO")
+    const opener = setup({ fileSystem: openFileSystem }).lock
+    await assert.rejects(() => opener.tryAcquire("ses_a", "run-a"), /EIO/)
+})
+
+test("propagates a non-error filesystem failure", async () => {
+    const fileSystem = new FakeFileSystem()
+    fileSystem.open = async () => {
+        throw "boom"
+    }
+    const { lock } = setup({ fileSystem })
+
+    let caught: unknown
+    try {
+        await lock.tryAcquire("ses_a", "run-a")
+    } catch (error) {
+        caught = error
+    }
+    assert.equal(caught, "boom")
+})
+
+test("discards a partial lock when the metadata write fails", async () => {
+    const fileSystem = new FakeFileSystem()
+    fileSystem.writeError = errno("EIO")
+    const { lock, lockPath } = setup({ fileSystem })
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+    assert.equal(fileSystem.paths.has(lockPath), false)
+})
+
+test("leaves a partial lock when fstat also fails after a write failure", async () => {
+    const fileSystem = new FakeFileSystem()
+    fileSystem.writeError = errno("EIO")
+    fileSystem.handleStatError = errno("EIO")
+    const { lock, lockPath } = setup({ fileSystem })
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+    assert.equal(fileSystem.paths.has(lockPath), true)
+})
+
+test("keeps a successor's file when discarding a partial lock", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem })
+    fileSystem.handleStatErrorOnce = errno("EIO")
+    const successor = JSON.stringify(metadata({ runId: "run-b" }))
+    fileSystem.onWrite = () => {
+        fileSystem.setFile(lockPath, successor)
+    }
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+    assert.equal(fileSystem.data(lockPath), successor)
+})
+
+test("swallows an unlink failure while discarding a partial lock", async () => {
+    const fileSystem = new FakeFileSystem()
+    fileSystem.writeError = errno("EIO")
+    fileSystem.unlinkError = errno("EACCES")
+    const { lock, lockPath } = setup({ fileSystem })
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+    assert.equal(fileSystem.paths.has(lockPath), true)
+})
+
+test("close failures never block acquisition or renewal", async () => {
+    const fileSystem = new FakeFileSystem()
+    fileSystem.closeError = errno("EIO")
+    const { lock } = setup({ fileSystem })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+
+    assert.equal(await handle.renew(1), true)
+    await handle.release()
+})
+
+test("fails closed while a live foreign mutex exists", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "holder", pid: 999, hostname: "host-b" })),
+    )
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /Could not acquire/.test(error.message),
+    )
+    assert.equal((JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId, "dead")
+    assert.equal(fileSystem.paths.has(mutexPath), true)
+})
+
+test("recovers a leaked mutex whose same-host owner pid is dead", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+    )
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    assert.equal((JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId, "run-a")
+    assert.equal(fileSystem.paths.has(mutexPath), false)
+})
+
+test("recovers a leaked mutex older than the mutex lease", async () => {
+    const fileSystem = new FakeFileSystem()
+    const time = clock(10_000)
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        time,
+        leaseMs: 1_000,
+        mutexLeaseMs: 1_000,
+    })
+    fileSystem.setFile(
+        lockPath,
+        JSON.stringify(metadata({ runId: "old", hostname: "host-b" })),
+        1_000,
+    )
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "leaked", pid: 999, hostname: "host-a" })),
+        1_000,
+    )
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    assert.equal(fileSystem.paths.has(mutexPath), false)
+})
+
+test("recovers a leaked invalid mutex older than the mutex lease", async () => {
+    const fileSystem = new FakeFileSystem()
+    const time = clock(10_000)
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        time,
+        leaseMs: 1_000,
+        mutexLeaseMs: 1_000,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(mutexPath, "{truncated", 1_000)
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    assert.equal(fileSystem.paths.has(mutexPath), false)
+})
+
+test("keeps a mutex that a successor installed before stale removal", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+    )
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2, hostname: "host-a" }))
+    fileSystem.onRead = (path) => {
+        if (path === mutexPath) fileSystem.setFile(mutexPath, successor, 2_000)
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /Could not acquire/.test(error.message),
+    )
+    assert.equal(fileSystem.data(mutexPath), successor)
+})
+
+test("retries when a contender wins the mutex create after stale removal", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+    )
+    fileSystem.onUnlink = (path) => {
+        if (path === mutexPath) {
+            fileSystem.setFile(
+                mutexPath,
+                JSON.stringify(metadata({ runId: "winner", pid: 2, hostname: "host-b" })),
+            )
+        }
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /Could not acquire/.test(error.message),
+    )
+})
+
+test("propagates a stale mutex unlink failure", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+    )
+    fileSystem.unlinkErrorFor.set(mutexPath, errno("EIO"))
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+})
+
+test("aborts mutex recovery during stale removal and leaves no mutex behind", async () => {
+    const fileSystem = new FakeFileSystem()
+    const time = clock(1_000)
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        time,
+        leaseMs: 1_000,
+        mutexLeaseMs: 1_000,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+        1_000,
+    )
+    const controller = new AbortController()
+    fileSystem.onUnlink = (path) => {
+        if (path === mutexPath) controller.abort()
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(fileSystem.paths.has(mutexPath), false)
+})
+
+test("reclaiming a lock that a successor replaced before the unlink wins, leaving it in place", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    const successor = JSON.stringify(metadata({ runId: "run-b", pid: 2, hostname: "host-b" }))
+    // The successor replaces the expired file after the reclaim read but
+    // before the pre-unlink re-stat.
+    fileSystem.onStat = (path, count) => {
+        if (path === lockPath && count === 3) {
+            fileSystem.setFile(lockPath, successor, 2_000)
+        }
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) => error instanceof OobLockedError && error.holder?.runId === "run-b",
+    )
+    assert.equal(fileSystem.data(lockPath), successor)
 })
 
 test("recognizes OOB lock errors by type or code", () => {
@@ -1002,37 +1463,9 @@ test("notifies only when the failure is an OOB lock race", async () => {
     assert.equal(calls.length, 1)
 })
 
-test("propagates unexpected read and write failures", async () => {
-    const readFileSystem = new FakeFileSystem()
-    readFileSystem.writeError = errno("EEXIST")
-    readFileSystem.readError = errno("EIO")
-    const reader = setup({ fileSystem: readFileSystem }).lock
-    await assert.rejects(() => reader.tryAcquire("ses_a", "run-a"), /EIO/)
-
-    const writeFileSystem = new FakeFileSystem()
-    writeFileSystem.writeError = errno("EIO")
-    const writer = setup({ fileSystem: writeFileSystem }).lock
-    await assert.rejects(() => writer.tryAcquire("ses_a", "run-a"), /EIO/)
-})
-
-test("propagates a non-error filesystem failure", async () => {
-    const fileSystem = new FakeFileSystem()
-    fileSystem.writeFile = async () => {
-        throw "boom"
-    }
-    const { lock } = setup({ fileSystem })
-
-    let caught: unknown
-    try {
-        await lock.tryAcquire("ses_a", "run-a")
-    } catch (error) {
-        caught = error
-    }
-    assert.equal(caught, "boom")
-})
-
 test("uses the default clock, pid, hostname, lease, and liveness probe", async () => {
     const fileSystem = new FakeFileSystem()
+    fileSystem.now = () => Date.now()
     const lock = createOobSessionLock({ directory: "/locks", fileSystem })
 
     const first = await lock.tryAcquire("ses_defaults")
@@ -1040,650 +1473,6 @@ test("uses the default clock, pid, hostname, lease, and liveness probe", async (
     assert.equal(typeof first.metadata.hostname, "string")
     await assert.rejects(() => lock.tryAcquire("ses_defaults"), OobLockedError)
     await first.release()
-})
-
-test("propagates unexpected takeover failures", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: () => false })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.unlinkErrorFor.set(lockPath, errno("EIO"))
-
-    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
-})
-
-test("propagates an unexpected mutex write failure", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({ fileSystem, isProcessAlive: () => false })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.writeErrorFor.set(mutexPath, errno("EIO"))
-
-    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
-})
-
-test("acquisition survives a mutex unlink failure", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({ fileSystem, isProcessAlive: () => false })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.unlinkErrorFor.set(mutexPath, errno("EACCES"))
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-})
-
-test("retries when a contender removes the stale lock during takeover", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: () => false })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    let reads = 0
-    fileSystem.afterRead = (path) => {
-        if (path === lockPath) {
-            reads += 1
-            if (reads === 2) {
-                fileSystem.files.delete(lockPath)
-            }
-        }
-    }
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-})
-
-test("gives up after the bounded acquire attempts", async () => {
-    const fileSystem = new FakeFileSystem()
-    fileSystem.writeFile = async () => {
-        throw errno("EEXIST")
-    }
-    fileSystem.readFile = async () => {
-        throw errno("ENOENT")
-    }
-    const { lock } = setup({ fileSystem })
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-a"),
-        (error: unknown) => {
-            assert.ok(error instanceof OobLockedError)
-            assert.match(error.message, /Could not acquire/)
-            return true
-        },
-    )
-})
-
-test("recovers when the lock file disappears before staleness can be read", async () => {
-    const fileSystem = new FakeFileSystem()
-    const time = clock(10_000)
-    const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
-    fileSystem.setFile(lockPath, "{not json", 10_000)
-    fileSystem.statErrorOnce = errno("ENOENT")
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-a"),
-        (error: unknown) =>
-            error instanceof OobLockedError && /invalid metadata/.test(error.message),
-    )
-})
-
-test("propagates an unexpected stat failure", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath } = setup({ fileSystem })
-    fileSystem.setFile(lockPath, "{not json")
-    fileSystem.statError = errno("EIO")
-
-    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
-})
-
-test("recovers a leaked mutex whose same-host owner pid is dead", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
-    assert.equal(fileSystem.files.has(mutexPath), false)
-})
-
-test("recovers a leaked mutex older than the mutex lease", async () => {
-    const fileSystem = new FakeFileSystem()
-    const time = clock(10_000)
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        time,
-        leaseMs: 1_000,
-        mutexLeaseMs: 1_000,
-    })
-    fileSystem.setFile(
-        lockPath,
-        JSON.stringify(metadata({ runId: "old", hostname: "host-b", heartbeatAt: 1_000 })),
-    )
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "leaked", pid: 999, hostname: "host-a" })),
-        1_000,
-    )
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-    assert.equal(fileSystem.files.has(mutexPath), false)
-})
-
-test("recovers a leaked invalid mutex older than the mutex lease", async () => {
-    const fileSystem = new FakeFileSystem()
-    const time = clock(10_000)
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        time,
-        leaseMs: 1_000,
-        mutexLeaseMs: 1_000,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(mutexPath, "{truncated", 1_000)
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-    assert.equal(fileSystem.files.has(mutexPath), false)
-})
-
-test("recovers a mutex whose mtime disappears during the stale check", async () => {
-    const fileSystem = new FakeFileSystem()
-    const time = clock(10_000)
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        time,
-        leaseMs: 1_000,
-        mutexLeaseMs: 1_000,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "leaked", pid: 999, hostname: "host-a" })),
-    )
-    fileSystem.statErrorOnce = errno("ENOENT")
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-})
-
-test("fails closed while a live foreign mutex exists", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "holder", pid: 999, hostname: "host-b" })),
-    )
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-a"),
-        (error: unknown) =>
-            error instanceof OobLockedError && /Could not acquire/.test(error.message),
-    )
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "dead")
-    assert.equal(fileSystem.files.has(mutexPath), true)
-})
-
-test("fails closed when the stale mutex cannot be moved", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-    fileSystem.renameErrorFor.set(mutexPath, errno("EACCES"))
-
-    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EACCES/)
-})
-
-test("restores a live mutex that replaced the stale one during recovery", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-    fileSystem.afterRename = (from, to) => {
-        if (from === mutexPath && to.startsWith(`${mutexPath}.stale.`)) {
-            fileSystem.files.set(to, "fresh-bytes")
-        }
-    }
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-a"),
-        (error: unknown) =>
-            error instanceof OobLockedError && /Could not acquire/.test(error.message),
-    )
-    assert.equal(fileSystem.files.get(mutexPath), "fresh-bytes")
-})
-
-test("drops the moved mutex copy when a newer mutex already holds the path", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-    fileSystem.afterRename = (from, to) => {
-        if (from === mutexPath && to.startsWith(`${mutexPath}.stale.`)) {
-            fileSystem.files.set(to, "fresh-bytes")
-            fileSystem.setFile(
-                mutexPath,
-                JSON.stringify(metadata({ runId: "newer", pid: 999, hostname: "host-a" })),
-            )
-        }
-    }
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-a"),
-        (error: unknown) =>
-            error instanceof OobLockedError && /Could not acquire/.test(error.message),
-    )
-    const stored = JSON.parse(fileSystem.files.get(mutexPath)!) as OobLockMetadata
-    assert.equal(stored.runId, "newer")
-    assert.equal(
-        [...fileSystem.files.keys()].some((path) => path.startsWith(`${mutexPath}.stale.`)),
-        false,
-    )
-})
-
-test("release recovers a leaked dead-pid mutex instead of becoming a no-op", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-
-    await handle.release()
-    assert.equal(handle.isHeld(), false)
-    assert.equal(fileSystem.files.has(lockPath), false)
-    assert.equal(fileSystem.files.has(mutexPath), false)
-})
-
-test("heartbeat recovers a leaked dead-pid mutex and refreshes the lease", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { time, lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    time.advance(500)
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-
-    assert.equal(await handle.heartbeat(), true)
-    assert.equal(
-        (JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).heartbeatAt,
-        1_500,
-    )
-    assert.equal(fileSystem.files.has(mutexPath), false)
-})
-
-test("recovers a stale mutex that vanished before it could be moved", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-    const originalRename = fileSystem.rename.bind(fileSystem)
-    let firstMutexRename = true
-    fileSystem.rename = async (from, to) => {
-        if (from === mutexPath && firstMutexRename) {
-            firstMutexRename = false
-            fileSystem.files.delete(mutexPath)
-            throw errno("ENOENT")
-        }
-        return originalRename(from, to)
-    }
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-    assert.equal(fileSystem.files.has(mutexPath), false)
-})
-
-test("leaves the mutex path free when the moved copy vanishes before verification", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-    fileSystem.afterRename = (from, to) => {
-        if (from === mutexPath) {
-            fileSystem.files.delete(to)
-        }
-    }
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-    assert.equal(fileSystem.files.has(mutexPath), false)
-})
-
-test("acquires when restoring a raced mutex copy fails and the path is free", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-    fileSystem.afterRename = (from, to) => {
-        if (from === mutexPath && to.startsWith(`${mutexPath}.stale.`)) {
-            fileSystem.files.set(to, "fresh-bytes")
-            fileSystem.renameErrorOnce = errno("ENOENT")
-        }
-    }
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
-})
-
-test("keeps a newer mutex when dropping the moved copy fails", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-    fileSystem.afterRename = (from, to) => {
-        if (from === mutexPath && to.startsWith(`${mutexPath}.stale.`)) {
-            fileSystem.files.set(to, "fresh-bytes")
-            fileSystem.setFile(
-                mutexPath,
-                JSON.stringify(metadata({ runId: "newer", pid: 999, hostname: "host-a" })),
-            )
-            fileSystem.unlinkErrorOnce = errno("EACCES")
-        }
-    }
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-a"),
-        (error: unknown) =>
-            error instanceof OobLockedError && /Could not acquire/.test(error.message),
-    )
-    const stored = JSON.parse(fileSystem.files.get(mutexPath)!) as OobLockMetadata
-    assert.equal(stored.runId, "newer")
-})
-
-test("keeps a leftover verified tombstone when its unlink fails", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.setFile(
-        mutexPath,
-        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
-    )
-    fileSystem.afterRename = (from, to) => {
-        if (from === mutexPath && to.startsWith(`${mutexPath}.stale.`)) {
-            fileSystem.unlinkErrorOnce = errno("EACCES")
-        }
-    }
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-    assert.equal(
-        [...fileSystem.files.keys()].some((path) => path.startsWith(`${mutexPath}.stale.`)),
-        true,
-    )
-})
-
-test("fails closed when the mutex disappears between create and read", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.writeErrorFor.set(mutexPath, errno("EEXIST"))
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-a"),
-        (error: unknown) =>
-            error instanceof OobLockedError && /Could not acquire/.test(error.message),
-    )
-})
-
-test("release stays quiet when the mutex is busy and no warning sink is configured", async () => {
-    const { fileSystem, lock, lockPath, mutexPath } = setup()
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.setFile(mutexPath, "busy")
-
-    await handle.release()
-    assert.equal(handle.isHeld(), false)
-    assert.equal(fileSystem.files.has(lockPath), true)
-})
-
-test("[interleave a] a stale read cannot remove the lock another run acquired", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: (pid) => pid !== 42 })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-
-    const contender = createOobSessionLock({
-        directory: "/locks",
-        fileSystem,
-        now: () => 1_000,
-        pid: () => 999,
-        hostname: () => "host-a",
-        leaseMs: 1_000,
-        isProcessAlive: (pid) => pid !== 42,
-        sleep: async () => {},
-    })
-    let holder: Awaited<ReturnType<typeof contender.tryAcquire>> | undefined
-    let interleaved = false
-    fileSystem.afterRead = async (path) => {
-        if (path === lockPath && !interleaved) {
-            interleaved = true
-            holder = await contender.tryAcquire("ses_a", "run-a")
-        }
-    }
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-b"),
-        (error: unknown) => error instanceof OobLockedError && error.holder?.runId === "run-a",
-    )
-
-    assert.ok(holder)
-    assert.equal(holder.isHeld(), true)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
-    assert.equal(fileSystem.files.has(`${lockPath}.reclaim`), false)
-})
-
-test("[interleave b] a fresh acquire that wins during takeover is never overwritten", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: (pid) => pid !== 42 })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.afterUnlink = (path) => {
-        if (path === lockPath) {
-            fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-c" })))
-        }
-    }
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-b"),
-        (error: unknown) => error instanceof OobLockedError && error.holder?.runId === "run-c",
-    )
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-c")
-    assert.equal(fileSystem.files.has(`${lockPath}.reclaim`), false)
-})
-
-test("[interleave c] a release racing a reclaim fails closed and never deletes the new holder", async () => {
-    const fileSystem = new FakeFileSystem()
-    const warnings: string[] = []
-    const { time, lock, lockPath } = setup({
-        fileSystem,
-        leaseMs: 1_000,
-        onWarning: (message) => warnings.push(message),
-    })
-    const holder = await lock.tryAcquire("ses_a", "run-a")
-    time.advance(2_000)
-
-    fileSystem.afterUnlink = async (path) => {
-        if (path === lockPath) {
-            await holder.release()
-        }
-    }
-
-    const next = await lock.tryAcquire("ses_a", "run-b")
-    assert.equal(holder.isHeld(), false)
-    assert.equal(next.isHeld(), true)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
-    assert.equal(warnings.length, 1)
-    assert.match(warnings[0]!, /reclaim mutex stayed busy/)
-    assert.equal(fileSystem.files.has(`${lockPath}.reclaim`), false)
-})
-
-test("[interleave c2] a release between the stale read and reclaim lets the new run acquire", async () => {
-    const { fileSystem, time, lock, lockPath } = setup({ leaseMs: 1_000 })
-    const holder = await lock.tryAcquire("ses_a", "run-a")
-    time.advance(2_000)
-
-    let released = false
-    fileSystem.afterRead = async (path) => {
-        if (path === lockPath && !released) {
-            released = true
-            await holder.release()
-        }
-    }
-
-    const next = await lock.tryAcquire("ses_a", "run-b")
-    assert.equal(holder.isHeld(), false)
-    assert.equal(next.isHeld(), true)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
-})
-
-test("[interleave d] two contenders reclaiming one stale lock yield exactly one winner", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: (pid) => pid !== 42,
-    })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-
-    const other = createOobSessionLock({
-        directory: "/locks",
-        fileSystem,
-        now: () => 1_000,
-        pid: () => 999,
-        hostname: () => "host-a",
-        leaseMs: 1_000,
-        isProcessAlive: (pid) => pid !== 42,
-        sleep: async () => {},
-    })
-    let loss: unknown
-    let interleaved = false
-    fileSystem.afterWrite = async (path, options) => {
-        if (path === mutexPath && options?.flag === "wx" && !interleaved) {
-            interleaved = true
-            try {
-                await other.tryAcquire("ses_a", "run-c")
-            } catch (error) {
-                loss = error
-            }
-        }
-    }
-
-    const winner = await lock.tryAcquire("ses_a", "run-b")
-    assert.equal(winner.isHeld(), true)
-    assert.ok(loss instanceof OobLockedError)
-    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
-    assert.equal(fileSystem.files.has(mutexPath), false)
-})
-
-test("[interleave e] a reclaim that finds the lock gone retries instead of stealing", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath, mutexPath } = setup({
-        fileSystem,
-        isProcessAlive: () => false,
-        leaseMs: 1_000,
-    })
-    fileSystem.setFile(lockPath, "{not json", -10_000)
-
-    let reads = 0
-    fileSystem.afterRead = (path) => {
-        if (path === lockPath) {
-            reads += 1
-            if (reads === 2) {
-                fileSystem.statErrorOnce = errno("ENOENT")
-            }
-        }
-    }
-
-    const handle = await lock.tryAcquire("ses_a", "run-a")
-    assert.equal(handle.isHeld(), true)
-    assert.equal(reads >= 2, true)
-    assert.equal(fileSystem.files.has(mutexPath), false)
-})
-
-test("[interleave f] a reclaim that finds fresh invalid metadata fails closed", async () => {
-    const fileSystem = new FakeFileSystem()
-    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: () => false })
-    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-
-    let reads = 0
-    fileSystem.afterRead = (path) => {
-        if (path === lockPath) {
-            reads += 1
-            if (reads === 1) {
-                fileSystem.setFile(lockPath, "{not json", 1_000)
-            }
-        }
-    }
-
-    await assert.rejects(
-        () => lock.tryAcquire("ses_a", "run-a"),
-        (error: unknown) =>
-            error instanceof OobLockedError && /invalid metadata/.test(error.message),
-    )
-    assert.equal(fileSystem.files.has(lockPath), true)
-    assert.equal(fileSystem.files.has(`${lockPath}.reclaim`), false)
 })
 
 test("uses the DCP data directory and its lease defaults", () => {
