@@ -82,6 +82,8 @@ function lockHandle(calls: LockCalls): OobLockHandle {
 interface HarnessOptions {
     permission?: "ask" | "allow" | "deny"
     configPermission?: "ask" | "allow" | "deny"
+    subAgent?: boolean
+    allowSubAgents?: boolean
     verifyTarget?: (sessionID: string) => Promise<void>
     tryAcquire?: (sessionID: string) => Promise<OobLockHandle>
     load?: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
@@ -103,6 +105,7 @@ function harness(options: HarnessOptions = {}) {
     const state = createSessionState("compact")
     state.sessionId = SESSION_ID
     state.compressPermission = "permission" in options ? options.permission : "allow"
+    state.isSubAgent = options.subAgent ?? false
 
     const lockCalls: LockCalls = { acquire: 0, release: 0, heartbeat: 0, held: true }
     const held = lockHandle(lockCalls)
@@ -135,6 +138,7 @@ function harness(options: HarnessOptions = {}) {
     const deps: CompressRpcDeps = {
         config: {
             compress: { permission: options.configPermission ?? "allow" },
+            experimental: { allowSubAgents: options.allowSubAgents ?? false },
         } as PluginConfig,
         verifyTarget: async (sessionID) => {
             calls.verifyTarget += 1
@@ -533,6 +537,31 @@ test("a target location mismatch is rejected before any load, lock, or run", asy
     assert.ok(!JSON.stringify(h.events).includes("secret"))
 })
 
+test("a subagent is denied before the lock when allowSubAgents is false", async () => {
+    const h = harness({ subAgent: true })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "permissionDenied")
+    assert.equal(h.lockCalls.acquire, 0)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.calls.persist, 0)
+    assert.equal(h.events.at(-1)?.name, "compressError")
+    assert.equal((h.events.at(-1)?.data as { code: string }).code, "permission-denied")
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.subagentDenied,
+    )
+})
+
+test("a subagent is allowed when allowSubAgents is true", async () => {
+    const h = harness({ subAgent: true, allowSubAgents: true })
+    const output = (await h.handler(input(), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "completed")
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.calls.run, 1)
+})
+
 test("an unexpected lock acquisition error fails the request", async () => {
     const h = harness({
         tryAcquire: async () => {
@@ -725,6 +754,7 @@ function pluginHarness(options: {
     const created: string[] = []
     const removed: string[] = []
     const synthetics: string[] = []
+    const prompts: string[] = []
     const getAttempts = new Map<string, number>()
 
     const ctx = {
@@ -760,7 +790,9 @@ function pluginHarness(options: {
                 created.push(id)
                 return { id }
             },
-            prompt: async () => {},
+            prompt: async (input: any) => {
+                prompts.push(input?.path?.id ?? input?.sessionID ?? "unknown")
+            },
             wait: async () => {},
             synthetic: async (input: { text: string }) => {
                 synthetics.push(input.text)
@@ -819,7 +851,7 @@ function pluginHarness(options: {
         },
     }
 
-    return { ctx, handlers, events, created, removed, synthetics }
+    return { ctx, handlers, events, created, removed, synthetics, prompts }
 }
 
 function rpcCallContext() {
@@ -1039,10 +1071,10 @@ test("a target with a workspace ID is rejected when the plugin has none", async 
     }
 })
 
-test("a failed production save reports the typed persistence failure", async () => {
+test("both missing workspace IDs are rejected before planning", async () => {
     process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
-    const sessionID = "ses_rpc_persist_failure"
+    const sessionID = "ses_rpc_no_workspace_pair"
     const h = pluginHarness({
         directory,
         sessions: new Map([
@@ -1051,8 +1083,118 @@ test("a failed production save reports the typed persistence failure", async () 
                 {
                     id: sessionID,
                     agent: "build",
-                    model: { providerID: "provider", id: "model" },
                     location: { directory },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+    })
+    const cleanup = await setup(h.ctx as any)
+    try {
+        const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
+        assert.equal(output.type, "runFailed")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.equal(h.created.length, 0)
+        assert.deepEqual(
+            h.events.map((event) => event.name),
+            ["compressError"],
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("snapshot and manual keep working for a target outside this workspace", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_cross_location_snapshot"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    location: { directory: join(directory, "other"), workspaceID: "ws-2" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+    })
+    const cleanup = await setup(h.ctx as any)
+    try {
+        const before = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        assert.equal(before.manualMode, false)
+        assert.equal(before.canCompress, true)
+
+        const manual = await h.handlers.manual!({ sessionID, enabled: true }, rpcCallContext())
+        assert.deepEqual(manual, {})
+
+        const after = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        assert.equal(after.manualMode, true)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a subagent target is denied before any worker starts", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_subagent_denied"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    parentID: "ses_rpc_parent",
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    })
+    const cleanup = await setup(h.ctx as any)
+    try {
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.equal(output.type, "permissionDenied")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.subagentDenied)
+        assert.equal(h.created.length, 0)
+        assert.deepEqual(h.prompts, [])
+        assert.equal(h.events.at(-1)?.name, "compressError")
+        assert.equal(h.events.at(-1)?.data.code, "permission-denied")
+        assert.ok(!h.events.some((event) => event.name === "compressRound"))
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a failed production save reports the typed persistence failure", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_persist_failure"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
                     permissions: [],
                 },
             ],
@@ -1091,11 +1233,12 @@ test("the dry-run planner covers agent and permission fallbacks", async () => {
     const sessionID = "ses_rpc_agent_fallback"
     const h = pluginHarness({
         directory,
+        workspaceID: "ws-1",
         sessions: new Map([
             [
                 sessionID,
                 // No session agent and no session permissions.
-                { id: sessionID, location: { directory } },
+                { id: sessionID, location: { directory, workspaceID: "ws-1" } },
             ],
         ]),
         entries: () => [
@@ -1126,7 +1269,10 @@ test("a target without a selected agent is rejected before planning", async () =
     const sessionID = "ses_rpc_no_agent"
     const h = pluginHarness({
         directory,
-        sessions: new Map([[sessionID, { id: sessionID, location: { directory } }]]),
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [sessionID, { id: sessionID, location: { directory, workspaceID: "ws-1" } }],
+        ]),
         entries: () => [],
     })
     const cleanup = await setup(h.ctx as any)
@@ -1165,13 +1311,14 @@ test("the registered handler applies deny and ask compress rules to a dry-run pl
         const sessionID = `ses_rpc_permission_${effect}`
         const h = pluginHarness({
             directory,
+            workspaceID: "ws-1",
             sessions: new Map([
                 [
                     sessionID,
                     {
                         id: sessionID,
                         agent: "build",
-                        location: { directory },
+                        location: { directory, workspaceID: "ws-1" },
                         permissions: [],
                     },
                 ],
@@ -1201,13 +1348,14 @@ test("a config-level deny is reflected in a dry-run plan", async () => {
     const sessionID = "ses_rpc_config_deny"
     const h = pluginHarness({
         directory,
+        workspaceID: "ws-1",
         sessions: new Map([
             [
                 sessionID,
                 {
                     id: sessionID,
                     agent: "build",
-                    location: { directory },
+                    location: { directory, workspaceID: "ws-1" },
                     permissions: [],
                 },
             ],

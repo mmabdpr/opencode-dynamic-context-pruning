@@ -1193,6 +1193,96 @@ test("a manual toggle is not lost when a CONTINUE round reinstalls the marker", 
     assert.equal(state.manualMode, false)
 })
 
+test("the latest manual toggle wins across opposite toggles in two rounds", async () => {
+    const sessionID = `ses_oob_manual_opposite_${Date.now()}`
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    state.manualMode = "active"
+    state.modelContextLimit = 100_000
+    const messages = [message("m1", "user", 1, "hello"), message("m2", "assistant", 2, "done")]
+    assignMessageRefs(state, messages)
+
+    let round = 0
+    const reports = [
+        "Found more to compress.\nDCP-OOB: CONTINUE",
+        "Finished compressing.\nDCP-OOB: DONE",
+    ]
+    const session = {
+        async create() {
+            round += 1
+            return { id: `child-opposite-${round}` }
+        },
+        async prompt() {
+            // Round 1 disables manual mode, then round 2 re-enables it after a
+            // CONTINUE round has already reinstalled the worker's marker.
+            state.manualMode = round === 1 ? false : "active"
+        },
+        async wait() {},
+        async context() {
+            return [
+                {
+                    id: `report-${round}`,
+                    type: "assistant",
+                    agent: "build",
+                    time: { created: 10 + round },
+                    content: [{ type: "text", text: reports[round - 1] }],
+                },
+            ]
+        },
+        async get() {
+            return {
+                id: `child-opposite-${round}`,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+        async remove() {},
+    }
+
+    const runtime = createOutOfBandRuntime()
+    const originalRegister = runtime.register.bind(runtime)
+    runtime.register = (run) => {
+        originalRegister(run)
+        run.writes = 1
+        run.reclaimedTokens = round * 5000
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 10 }),
+        logger: logger(),
+        runtime,
+        loadTarget: async () => {
+            assignMessageRefs(state, messages)
+            return { state, messages }
+        },
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        suppressSyntheticNotice: true,
+        lockOptions: {
+            directory: "/locks",
+            fileSystem: new MemoryLockFileSystem(),
+            pid: () => 1,
+            hostname: () => "host",
+            isProcessAlive: () => true,
+        },
+    })
+
+    assert.equal(result.stopped, "completed")
+    assert.equal(result.rounds, 2)
+    assert.equal(state.manualMode, "active")
+})
+
 test("a failed target still releases a host-provided lock", async () => {
     const fileSystem = new MemoryLockFileSystem()
     const lock = createOobSessionLock({

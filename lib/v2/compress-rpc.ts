@@ -35,6 +35,7 @@ const DEFAULT_TIMEOUT_MINUTES = OOB_WALL_CLOCK_MS / 60_000
  */
 export const COMPRESS_PUBLIC_ERRORS = {
     loadFailed: "The target session could not be loaded for compression.",
+    subagentDenied: "Out-of-band compression is disabled in subagents.",
     lockFailed: "The out-of-band compression lock could not be acquired.",
     runFailed: "The out-of-band compression run failed.",
     persistFailed: "The compressed session state could not be saved.",
@@ -299,6 +300,17 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             // broadcast result free of the plan and caller text.
             emitBestEffort(deps.emit, "compressResult", { sessionID, dryRun: true })
             return output
+        }
+
+        if (state.isSubAgent && !deps.config.experimental.allowSubAgents) {
+            return reportFailure(
+                deps.emit,
+                fail,
+                sessionID,
+                "permission-denied",
+                COMPRESS_PUBLIC_ERRORS.subagentDenied,
+                "permissionDenied",
+            )
         }
 
         if (permission !== "allow") {

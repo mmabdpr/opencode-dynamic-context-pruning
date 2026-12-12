@@ -2033,13 +2033,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             await disposeActiveWorker(activeRun?.status)
             const restoreState = loaded?.state ?? input.state
             // The run owns the "compress-pending" marker it sets each round.
-            // A user toggle made while a worker was paused is tracked
-            // separately: without it, the next CONTINUE round would reinstall
-            // the marker and cleanup would restore the pre-run mode.
-            if (userManualMode !== undefined) {
-                restoreState.manualMode = userManualMode
-            } else if (restoreState.manualMode === "compress-pending") {
-                restoreState.manualMode = previousManualMode
+            // A value other than the marker at cleanup is the user's latest
+            // explicit toggle, including one made during the final round after
+            // the last reload, so it must win over any earlier tracked choice.
+            if (restoreState.manualMode === "compress-pending") {
+                restoreState.manualMode =
+                    userManualMode !== undefined ? userManualMode : previousManualMode
             }
             try {
                 await saveSessionState(restoreState, logger)

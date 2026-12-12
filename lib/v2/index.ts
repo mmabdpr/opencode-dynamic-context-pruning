@@ -226,10 +226,6 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             ctx.session.get({ sessionID }),
             ctx.session.context({ sessionID }),
         ])
-        // Validate the exact record this loader will use: the verified target
-        // and the loader's own refetch are separate reads, so a target that
-        // moved between them must not reach agent or permission resolution.
-        assertTargetLocation(session)
         const selected =
             agentID ??
             session.agent ??
@@ -263,6 +259,18 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         return { state, entries, session, messages }
     }
 
+    /**
+     * Loads a target that this process will compress. The location guard is
+     * deliberately outside the shared loader: snapshot and manual keep their
+     * historical behavior, while RPC compression and worker reloads validate
+     * the exact record they will operate on.
+     */
+    async function loadCompressionTarget(sessionID: string, agentID?: string) {
+        const loaded = await load(sessionID, agentID)
+        assertTargetLocation(loaded.session)
+        return loaded
+    }
+
     function compressPermissionFor(
         agent: { permissions?: Array<{ action: string; resource: string; effect: string }> },
         session: { permissions?: Array<{ action: string; resource: string; effect: string }> },
@@ -283,9 +291,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     /**
      * Reject a target that belongs to another directory/workspace before any
      * permission lookup, lock, or worker launch can use this plugin's rules.
-     * Workspace IDs must match exactly, including the case where only one side
-     * carries one: an unknown workspace is not evidence that the target is
-     * local, so the check fails closed.
+     * Workspace IDs are required on both sides and must match exactly: an
+     * absent or unknown workspace is not evidence that the target is local,
+     * so the check fails closed.
      */
     function assertTargetLocation(session: {
         location?: { directory?: string; workspaceID?: string }
@@ -294,7 +302,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         if (!target || target.directory !== ctx.location.directory) {
             throw new Error("The target session is outside this plugin's workspace directory.")
         }
-        if ((target.workspaceID ?? null) !== (ctx.location.workspaceID ?? null)) {
+        const targetWorkspace = target.workspaceID
+        const pluginWorkspace = ctx.location.workspaceID
+        if (!targetWorkspace || !pluginWorkspace) {
+            throw new Error("The target session workspace is unknown; refusing to compress it.")
+        }
+        if (targetWorkspace !== pluginWorkspace) {
             throw new Error("The target session belongs to a different workspace.")
         }
     }
@@ -491,7 +504,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         runtime: oobRuntime,
         lock: oobLock,
         loadTarget: async (sessionID) => {
-            const loaded = await load(sessionID)
+            const loaded = await loadCompressionTarget(sessionID)
             const params = getCurrentParams(loaded.state, loaded.messages, logger)
             if (params.providerId && params.modelId) {
                 const limit = limits.get(`${params.providerId}/${params.modelId}`)
@@ -780,7 +793,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         config,
         verifyTarget: verifyCompressTarget,
         load: async (sessionID) => {
-            const { state, messages } = await load(sessionID)
+            const { state, messages } = await loadCompressionTarget(sessionID)
             return { state, messages }
         },
         loadPlan,
