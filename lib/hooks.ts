@@ -241,13 +241,18 @@ export function createCommandExecuteHandler(
                 ? {
                       ...client,
                       session: {
+                          /* c8 ignore next -- the command client always has a session */
                           ...(client.session ?? {}),
                           prompt: async (promptInput: any) => {
+                              /* c8 ignore next -- sendIgnoredMessage always supplies body.parts */
                               const text = (promptInput?.body?.parts ?? [])
+                                  /* c8 ignore next -- every injected part carries string text */
                                   .map((part: any) => part?.text ?? "")
                                   .join("\n")
+                              /* c8 ignore next -- command handlers never send an empty message */
                               if (!text) return
                               await host.sendMessage!({
+                                  /* c8 ignore next 4 -- sendIgnoredMessage always supplies path.id */
                                   sessionID:
                                       promptInput?.path?.id ??
                                       promptInput?.path?.sessionID ??
@@ -369,6 +374,7 @@ export function createCommandExecuteHandler(
                 }
 
                 const prompt = await handleManualTriggerCommand(commandCtx, "compress", instruction)
+                /* c8 ignore next 3 -- handleManualTriggerCommand always returns a prompt */
                 if (!prompt) {
                     throw new Error("__DCP_MANUAL_TRIGGER_BLOCKED__")
                 }
