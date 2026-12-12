@@ -5,6 +5,7 @@ import {
     buildBasicAuthHeader,
     createSdkClient,
     defaultClientFactory,
+    probeServerHealth,
 } from "../cli/client"
 import {
     DEFAULT_SERVER_USERNAME,
@@ -14,7 +15,7 @@ import {
     ServerDiscoveryError,
     stateServicePath,
 } from "../cli/discovery"
-import { DEFAULT_CLI_CONFIG, loadCliConfig } from "../cli/config"
+import { createCliConfigLoader, DEFAULT_CLI_CONFIG, loadCliConfig } from "../cli/config"
 import { formatProbe, parseArgs, runProbe, UsageError, USAGE } from "../cli/probe-run"
 import {
     legacySessionClient,
@@ -130,6 +131,7 @@ function sdk(input: {
     sessionData?: boolean
     contextData?: boolean
     agentData?: boolean
+    onAgentList?: (value: any) => void
 }): SdkClient {
     return {
         v2: {
@@ -146,9 +148,13 @@ function sdk(input: {
                 }),
             },
             agent: {
-                list: async () => ({
-                    data: input.agentData === false ? undefined : (input.agents ?? [agentInfo()]),
-                }),
+                list: async (value?: any) => {
+                    input.onAgentList?.(value)
+                    return {
+                        data:
+                            input.agentData === false ? undefined : (input.agents ?? [agentInfo()]),
+                    }
+                },
             },
         },
     }
@@ -344,6 +350,51 @@ test("resolveServer reports a missing or malformed registration", async () => {
     )
 })
 
+test("resolveServer health-checks a discovered registration before trusting it", async () => {
+    const path = "/home/user/.local/state/opencode/service.json"
+    const registration = JSON.stringify({
+        url: "http://127.0.0.1:49374",
+        password: "local-secret",
+    })
+    const checked: ServerInfo[] = []
+    const resolved = await resolveServer({
+        env: {},
+        fs: fakeFs({ [path]: registration }),
+        homeDir: "/home/user",
+        healthCheck: async (info) => {
+            checked.push(info)
+            return true
+        },
+    })
+    assert.equal(resolved.source, "discovery")
+    assert.equal(checked[0]?.url, "http://127.0.0.1:49374")
+    assert.equal(checked[0]?.password, "local-secret")
+
+    await assert.rejects(
+        resolveServer({
+            env: {},
+            fs: fakeFs({ [path]: registration }),
+            homeDir: "/home/user",
+            healthCheck: async () => false,
+        }),
+        (error: any) =>
+            error instanceof ServerDiscoveryError &&
+            /health check/.test(error.message) &&
+            /not health-checked/.test(error.message),
+    )
+    await assert.rejects(
+        resolveServer({
+            env: {},
+            fs: fakeFs({ [path]: registration }),
+            homeDir: "/home/user",
+            healthCheck: async () => {
+                throw new Error("connection refused")
+            },
+        }),
+        (error: any) => error instanceof ServerDiscoveryError && /health check/.test(error.message),
+    )
+})
+
 test("loadCliConfig returns defaults when no config files exist", async () => {
     const result = await loadCliConfig({
         fs: fakeFs({}),
@@ -396,6 +447,30 @@ test("loadCliConfig falls back to dcp.json and honors OPENCODE_CONFIG_DIR", asyn
     assert.equal(result.compress.permission, "deny")
 })
 
+test("createCliConfigLoader reads the project config from the supplied directory", async () => {
+    const path = "/work/project/.opencode/dcp.json"
+    const loader = createCliConfigLoader({
+        fs: fakeFs({ [path]: JSON.stringify({ debug: true }) }),
+        env: {},
+        homeDir: "/home/user",
+    })
+    const result = await loader("/work/project")
+    assert.equal(result.debug, true)
+})
+
+test("loadCliConfig ignores OPENCODE_CONFIG_DIR when it has no config file", async () => {
+    const fs = fakeFs({})
+    const result = await loadCliConfig({
+        fs,
+        env: { OPENCODE_CONFIG_DIR: "/scoped" },
+        homeDir: "/home/user",
+        cwd: "/",
+    })
+    assert.deepEqual(result, DEFAULT_CLI_CONFIG)
+    assert.ok(fs.reads.includes("/scoped/dcp.jsonc"))
+    assert.ok(fs.reads.includes("/scoped/dcp.json"))
+})
+
 test("loadCliConfig walks up to the nearest project config", async () => {
     const path = "/work/project/.opencode/dcp.jsonc"
     const result = await loadCliConfig({
@@ -428,6 +503,9 @@ test("loadCliConfig ignores invalid field types", async () => {
         [path, JSON.stringify({ manualMode: 1 })],
         [path, JSON.stringify({ manualMode: null })],
         [path, JSON.stringify({ manualMode: [] })],
+        [path, JSON.stringify({ manualMode: {} })],
+        [path, JSON.stringify({ manualMode: { enabled: "yes" } })],
+        [path, JSON.stringify({ manualMode: { enabled: null } })],
         [path, JSON.stringify({ compress: 1 })],
         [path, JSON.stringify({ compress: null })],
         [path, JSON.stringify({ compress: [] })],
@@ -488,6 +566,28 @@ test("createSdkClient builds the V2 SDK surface without network access", () => {
     assert.equal(typeof viaFactory.v2.session.get, "function")
 })
 
+test("probeServerHealth checks /global/health with basic auth", async () => {
+    const originalFetch = globalThis.fetch
+    const calls: Array<{ url: string; init: any }> = []
+    const responses = [{ ok: true }, { ok: false }]
+    globalThis.fetch = (async (url: any, init: any) => {
+        calls.push({ url: String(url), init })
+        return responses.shift()
+    }) as any
+    try {
+        assert.equal(await probeServerHealth(server({ password: "pw" })), true)
+        assert.equal(calls[0]?.url, "http://127.0.0.1:4096/global/health")
+        assert.equal(
+            calls[0]?.init.headers.Authorization,
+            `Basic ${Buffer.from("opencode:pw", "utf8").toString("base64")}`,
+        )
+        assert.equal(await probeServerHealth(server()), false)
+        assert.equal(calls[1]?.init.headers, undefined)
+    } finally {
+        globalThis.fetch = originalFetch
+    }
+})
+
 test("legacySessionClient adapts get/messages to the V2 SDK", async () => {
     const client = sdk({})
     const adapter = legacySessionClient(client)
@@ -497,6 +597,12 @@ test("legacySessionClient adapts get/messages to the V2 SDK", async () => {
     assert.equal(messages.data.length, 2)
     assert.equal(messages.data[0].parts[0].text, "hello")
     assert.equal(messages.data[1].parts[1].text, "world")
+
+    const noContext = legacySessionClient(sdk({ contextData: false }))
+    assert.deepEqual(await noContext.session.messages({ path: { id: "ses_1" } }), { data: [] })
+
+    const noSession = legacySessionClient(sdk({ sessionData: false }))
+    assert.deepEqual(await noSession.session.messages({ path: { id: "ses_1" } }), { data: [] })
 
     const empty = legacySessionClient(sdk({ sessionData: false, contextData: false }))
     assert.deepEqual(await empty.session.messages({ path: { id: "ses_1" } }), { data: [] })
@@ -521,10 +627,14 @@ test("resolveCompressPermission mirrors the V2 permission resolution", () => {
 })
 
 test("loadTarget builds messages, state, and permissions", async () => {
+    let agentListInput: any
     const client = sdk({
         agents: [
             agentInfo({ permissions: [{ action: "compress", resource: "*", effect: "ask" }] }),
         ],
+        onAgentList: (value) => {
+            agentListInput = value
+        },
     })
     let initialized: any
     const loaded = await loadTarget({
@@ -551,6 +661,7 @@ test("loadTarget builds messages, state, and permissions", async () => {
     assert.equal(loaded.state.compressPermission, "ask")
     assert.equal(initialized[2], "ses_1")
     assert.equal(initialized[5], false)
+    assert.deepEqual(agentListInput, { location: { directory: "/tmp/project" } })
 
     const legacy = initialized[0]
     assert.equal((await legacy.session.get({ path: { id: "ses_1" } })).data.id, "ses_1")
@@ -577,6 +688,55 @@ test("loadTarget honors an explicit agent and the assistant fallback", async () 
         initializeState: initializeNoop,
     })
     assert.equal(fallback.agentID, "plan")
+})
+
+test("loadTarget reuses a pre-fetched session", async () => {
+    let gets = 0
+    const base = sdk({})
+    const client: SdkClient = {
+        v2: {
+            session: {
+                get: async () => {
+                    gets++
+                    return { data: sessionInfo() }
+                },
+                context: base.v2.session.context,
+            },
+            agent: base.v2.agent,
+        },
+    }
+    const loaded = await loadTarget({
+        sessionID: "ses_1",
+        client,
+        session: sessionInfo(),
+        config: config(),
+        logger: logger(),
+        initializeState: initializeNoop,
+    })
+    assert.equal(gets, 0)
+    assert.equal(loaded.session.id, "ses_1")
+})
+
+test("loadTarget evaluates session permissions after agent rules", async () => {
+    const run = async (session: any, agents: any) =>
+        loadTarget({
+            sessionID: "ses_1",
+            client: sdk({ session, agents }),
+            config: config(),
+            logger: logger(),
+            initializeState: initializeNoop,
+        })
+    const compress = (effect: string) => ({ action: "compress", resource: "*", effect })
+
+    const sessionDeny = await run(sessionInfo({ permissions: [compress("deny")] }), [agentInfo()])
+    assert.equal(sessionDeny.state.compressPermission, "deny")
+
+    const sessionAsk = await run(sessionInfo({ permissions: [compress("ask")] }), [agentInfo()])
+    assert.equal(sessionAsk.state.compressPermission, "ask")
+
+    const agentDeny = agentInfo({ permissions: [compress("deny")] })
+    const sessionAllow = await run(sessionInfo({ permissions: [compress("allow")] }), [agentDeny])
+    assert.equal(sessionAllow.state.compressPermission, "allow")
 })
 
 test("loadTarget rejects incomplete SDK responses", async () => {
@@ -695,7 +855,7 @@ function probeDependencies(overrides: Partial<any> = {}): any {
         stderr: (text: string) => err.push(text),
         resolveServer: async () => server(),
         createClient: () => sdk({}),
-        loadConfig: async () => config(),
+        loadConfig: async (_cwd: string) => config(),
         initializeState: initializeNoop,
         ...overrides,
     }
@@ -726,6 +886,26 @@ test("runProbe prints the target summary", async () => {
     assert.match(output, /messages: 2/)
     assert.match(output, /discovery: flag/)
     assert.match(output, /auth: none/)
+})
+
+test("runProbe loads config from the session directory and forwards the health check", async () => {
+    const directories: string[] = []
+    const resolveInputs: any[] = []
+    const healthCheck = async () => true
+    const deps = probeDependencies({
+        loadConfig: async (cwd: string) => {
+            directories.push(cwd)
+            return config()
+        },
+        resolveServer: async (input: any) => {
+            resolveInputs.push(input)
+            return server()
+        },
+        healthCheck,
+    })
+    assert.equal(await runProbe(["ses_1"], deps), 0)
+    assert.deepEqual(directories, ["/tmp/project"])
+    assert.equal(resolveInputs[0]?.healthCheck, healthCheck)
 })
 
 test("runProbe reports discovery and target failures", async () => {

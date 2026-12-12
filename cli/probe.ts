@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { createSdkClient } from "./client"
-import { loadCliConfig } from "./config"
+import { createSdkClient, probeServerHealth } from "./client"
+import { createCliConfigLoader } from "./config"
 import { resolveServer } from "./discovery"
 import { runProbe, type ProbeDependencies } from "./probe-run"
 import { defaultInitializeSessionState } from "./target"
@@ -22,14 +22,10 @@ const deps: ProbeDependencies = {
     stderr: process.stderr.write.bind(process.stderr),
     resolveServer,
     createClient: createSdkClient,
-    // Bound closures keep the entry free of uncalled helper functions.
-    loadConfig: loadCliConfig.bind(null, {
-        fs,
-        env,
-        homeDir,
-        cwd: process.cwd(),
-    }),
+    // The loader resolves the project config from the session directory.
+    loadConfig: createCliConfigLoader({ fs, env, homeDir }),
     initializeState: defaultInitializeSessionState,
+    healthCheck: probeServerHealth,
 }
 
 const exitCode = await runProbe(process.argv.slice(2), deps)

@@ -14,6 +14,11 @@
  * `~/.config/opencode/service.json` file only carries host/port settings and
  * is not usable for URL discovery.
  *
+ * A discovered registration is not trusted on its own: callers can pass a
+ * `healthCheck` and a failed check rejects the registration with a clear error
+ * instead of sending credentials to a stale process. The probe composition
+ * root passes the cheap `GET /global/health` adapter.
+ *
  * Explicit and environment URLs only take a password from the environment.
  * This keeps a locally discovered service password from being sent to an
  * arbitrary host supplied on the command line.
@@ -48,6 +53,12 @@ export interface ResolveServerInput {
     fs: ReadFileSystem
     /** Injected so the fallback path is testable without touching `$HOME`. */
     homeDir: string
+    /**
+     * Cheap liveness probe for a discovered registration. Without it the
+     * registration is used as-is; with it, a failed or throwing check makes
+     * discovery fail closed.
+     */
+    healthCheck?: (server: ServerInfo) => Promise<boolean>
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -157,7 +168,7 @@ export async function resolveServer(input: ResolveServerInput): Promise<ServerIn
     }
 
     const password = envPassword ?? service.password
-    return {
+    const discovered: ServerInfo = {
         url: normalizeServerUrl(service.url),
         source: "discovery",
         authSource: envPassword ? "env" : service.password !== undefined ? "discovery" : "none",
@@ -167,4 +178,20 @@ export async function resolveServer(input: ResolveServerInput): Promise<ServerIn
         ...(service.version !== undefined ? { version: service.version } : {}),
         serviceFile,
     }
+
+    if (input.healthCheck) {
+        let healthy = false
+        try {
+            healthy = await input.healthCheck(discovered)
+        } catch {
+            healthy = false
+        }
+        if (!healthy) {
+            throw new ServerDiscoveryError(
+                `The OpenCode service registration at ${serviceFile} was found but failed its health check (/global/health); the registration was not health-checked successfully. Start OpenCode again, pass --server, or set OPENCODE_SERVER_URL.`,
+            )
+        }
+    }
+
+    return discovered
 }

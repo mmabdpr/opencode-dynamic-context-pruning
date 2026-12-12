@@ -5,7 +5,7 @@
 
 import { Logger } from "../lib/logger"
 import type { ResolveServerInput } from "./discovery"
-import { loadTarget, type LoadedTarget, type InitializeSessionState } from "./target"
+import { fetchSession, loadTarget, type LoadedTarget, type InitializeSessionState } from "./target"
 import type {
     CliConfig,
     DiscoveryEnvironment,
@@ -57,8 +57,11 @@ export interface ProbeDependencies {
     stderr: (text: string) => void
     resolveServer: (input: ResolveServerInput) => Promise<ServerInfo>
     createClient: SdkClientFactory
-    loadConfig: () => Promise<CliConfig>
+    /** Resolve config from the session's directory, not the process cwd. */
+    loadConfig: (cwd: string) => Promise<CliConfig>
     initializeState: InitializeSessionState
+    /** Optional health probe for discovered registrations. */
+    healthCheck?: (server: ServerInfo) => Promise<boolean>
 }
 
 function messageOf(error: unknown): string {
@@ -145,15 +148,18 @@ export async function runProbe(argv: string[], deps: ProbeDependencies): Promise
             env: deps.env,
             fs: deps.fs,
             homeDir: deps.homeDir,
+            healthCheck: deps.healthCheck,
         })
         const client = deps.createClient(server)
-        const config = await deps.loadConfig()
+        const session = await fetchSession(client, sessionID)
+        const config = await deps.loadConfig(session.location.directory)
         const logger = new Logger(config.debug)
         const loaded = await loadTarget({
             sessionID,
             client,
             config,
             logger,
+            session,
             initializeState: deps.initializeState,
         })
         deps.stdout(`${formatProbe(loaded, server)}\n`)

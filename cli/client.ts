@@ -26,6 +26,17 @@ export function authHeaders(server: ServerInfo): Record<string, string> | undefi
     }
 }
 
+/**
+ * Cheap liveness probe for a discovered registration. The OpenCode server
+ * exposes `GET /global/health`; Basic auth is forwarded when configured.
+ */
+export async function probeServerHealth(server: ServerInfo): Promise<boolean> {
+    const response = await fetch(`${server.url}/global/health`, {
+        headers: authHeaders(server),
+    })
+    return response.ok === true
+}
+
 export function createSdkClient(server: ServerInfo): SdkClient {
     return createOpencodeClient({
         baseUrl: server.url,

@@ -25,6 +25,22 @@ export interface LoadCliConfigInput {
     cwd: string
 }
 
+export interface CliConfigSource {
+    fs: ReadFileSystem
+    env: DiscoveryEnvironment
+    homeDir: string
+}
+
+/**
+ * Bind the I/O seams once and resolve the project config from a caller-supplied
+ * directory (the session's `location.directory`), not the process cwd.
+ */
+export function createCliConfigLoader(
+    source: CliConfigSource,
+): (cwd: string) => Promise<CliConfig> {
+    return (cwd) => loadCliConfig({ ...source, cwd })
+}
+
 function nonEmpty(value: string | undefined): string | undefined {
     const trimmed = value?.trim()
     return trimmed ? trimmed : undefined

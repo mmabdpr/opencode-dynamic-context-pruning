@@ -9,7 +9,8 @@
  *   - project entries with `history()`
  *   - initialize `SessionState` (persistence stays inside the injected
  *     initializer so unit tests never touch the real state directory)
- *   - resolve `compressPermission` from config plus host agent permissions
+ *   - resolve `compressPermission` from config plus host agent and session
+ *     permissions (session rules are evaluated last, as in `lib/v2/index.ts`)
  */
 
 import type { AgentV2Info, SessionMessage, SessionV2Info } from "@opencode-ai/sdk/v2/types"
@@ -49,6 +50,11 @@ export interface LoadTargetInput {
     /** Overrides the agent recorded on the session/context. */
     agentID?: string
     /**
+     * Pre-fetched session, used when the caller already loaded it (for example
+     * to resolve the project config directory) to avoid a second request.
+     */
+    session?: SessionV2Info
+    /**
      * Injected so unit tests can avoid the filesystem-backed initializer.
      * Callers that want the real behavior pass `defaultInitializeSessionState`.
      */
@@ -61,6 +67,26 @@ export interface LoadedTarget {
     session: SessionV2Info
     agent: AgentV2Info
     agentID: string
+}
+
+/**
+ * Fetch one session or throw the CLI's stable error.
+ *
+ * `@opencode-ai/sdk`'s generated `SessionV2Info` type is older than the live
+ * payload: it omits `permissions`, while `@opencode/schema` documents the field
+ * and the server sends it. Keep the cast in one place.
+ */
+export async function fetchSession(client: SdkClient, sessionID: string): Promise<SessionV2Info> {
+    const result = await client.v2.session.get({ sessionID })
+    if (!result.data) {
+        throw new Error(`OpenCode returned no session for ${sessionID}`)
+    }
+    return result.data
+}
+
+function sessionPermissionRules(session: SessionV2Info): PermissionRule[] {
+    const permissions = (session as SessionV2Info & { permissions?: PermissionRule[] }).permissions
+    return permissions ?? []
 }
 
 /**
@@ -136,22 +162,24 @@ export function resolveCompressPermission(
 }
 
 export async function loadTarget(input: LoadTargetInput): Promise<LoadedTarget> {
-    const [sessionResult, contextResult] = await Promise.all([
-        input.client.v2.session.get({ sessionID: input.sessionID }),
+    const sessionPromise = input.session
+        ? Promise.resolve(input.session)
+        : fetchSession(input.client, input.sessionID)
+    const [session, contextResult] = await Promise.all([
+        sessionPromise,
         input.client.v2.session.context({ sessionID: input.sessionID }),
     ])
-    if (!sessionResult.data) {
-        throw new Error(`OpenCode returned no session for ${input.sessionID}`)
-    }
     if (!Array.isArray(contextResult.data)) {
         throw new Error(`OpenCode returned no context for ${input.sessionID}`)
     }
 
-    const session = sessionResult.data
     const entries = contextResult.data
     const agentID = selectAgent(session, entries, input.agentID)
 
-    const agentsResult = await input.client.v2.agent.list()
+    // Agents are directory-scoped, so list them for the session's directory.
+    const agentsResult = await input.client.v2.agent.list({
+        location: { directory: session.location.directory },
+    })
     const agent = agentsResult.data?.find((candidate) => candidate.id === agentID)
     if (!agent) {
         throw new Error(`OpenCode did not return agent ${agentID}`)
@@ -167,12 +195,11 @@ export async function loadTarget(input: LoadTargetInput): Promise<LoadedTarget> 
         messages,
         input.config.manualMode.enabled,
     )
-    // SessionV2Info has no permission rules, so only agent rules are available
-    // here; resolveCompressPermission keeps the session-rules parameter for
-    // parity with lib/v2/index.ts and future SDK support.
+    // Session rules are evaluated after agent rules, matching lib/v2/index.ts.
     state.compressPermission = resolveCompressPermission(
         input.config.compress.permission,
         agent.permissions as PermissionRule[],
+        sessionPermissionRules(session),
     )
 
     return { state, messages, session, agent, agentID }
