@@ -1,5 +1,4 @@
 import type { Plugin } from "@opencode/plugin"
-import { AsyncLocalStorage } from "node:async_hooks"
 import type { ConfigOptions, PluginConfig } from "../config"
 import { Logger, type LoggerDependencies } from "../logger"
 import { PromptStore, type PromptStoreOptions } from "../prompts/store"
@@ -230,7 +229,6 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     )
     const sessions = new Map<string, SessionState>()
     const queues = new Map<string, Promise<unknown>>()
-    const serialContext = new AsyncLocalStorage<string>()
     const limits = new Map<string, number>()
     const compressionGate = createOobGate()
     const oobSessions = new Set<string>()
@@ -336,19 +334,17 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     }
 
     /**
-     * Per-session critical section. The section is reentrancy-aware: a route
-     * that already holds it (for example a command handler loading the target
-     * before running out-of-band) runs inline instead of queueing behind
-     * itself. Write-capable RPC loads join this same section so their deferred
-     * automatic saves settle before any in-band command can publish.
+     * Per-session critical section. This is a plain promise queue with NO
+     * reentrancy: an independently dispatched worker tool callback must be able
+     * to acquire it normally. Callers that need a nested write must either run
+     * inline inside an explicit section they already hold (worker write body) or
+     * release the section before starting work that waits on another process
+     * (the command paths release it before the runner).
      */
     function serial<T>(sessionID: string, operation: () => Promise<T>): Promise<T> {
-        if (serialContext.getStore() === sessionID) {
-            return operation()
-        }
         const pending = (queues.get(sessionID) ?? Promise.resolve())
             .catch(() => {})
-            .then(() => serialContext.run(sessionID, operation))
+            .then(() => operation())
         queues.set(sessionID, pending)
         void pending
             .finally(() => {
@@ -808,6 +804,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         runtime: oobRuntime,
         lock: oobLock,
         storage: oobWriteStorage,
+        serialize: serial,
         loadTarget: async (sessionID, loadOptions) => {
             // Projection/reload loads are read-only: they must never
             // initialize, migrate, or save state. Write-capable loads carry the
@@ -840,8 +837,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // Write-capable loads and their deferred automatic saves join the
             // session's critical section, the same one an in-band command
             // publishes in. Read-only projections stay outside it. A caller
-            // already holding the section (the command path) runs inline.
-            const loaded = loadOptions?.readOnly ? await load() : await serial(sessionID, load)
+            // that already holds the section (the worker write body) passes
+            // `alreadySerialized` so it runs inline instead of queueing behind
+            // itself.
+            const loaded =
+                loadOptions?.readOnly || loadOptions?.alreadySerialized
+                    ? await load()
+                    : await serial(sessionID, load)
             const params = getCurrentParams(loaded.state, loaded.messages, logger)
             if (params.providerId && params.modelId) {
                 const limit = limits.get(`${params.providerId}/${params.modelId}`)
@@ -1045,58 +1047,68 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
                     return
                 }
-                const runCommand = withAutomaticSaves(async (saves) => {
-                    // The early probe can go stale while this callback waits
-                    // for the per-target serial queue. Re-probe inside the
-                    // queue immediately before the write-capable load so a
-                    // mutex that became busy (or a lease that can no longer be
-                    // renewed) rejects before any load or reset write.
-                    if (
-                        admissionLeaseExpired(lockHandle) ||
-                        !(await renewAdmissionLease(lockHandle))
-                    ) {
-                        await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
-                        return
-                    }
-                    const { state, messages } = await load(
-                        sessionID,
-                        undefined,
-                        false,
-                        undefined,
-                        saves.defer,
-                    )
-                    await saves.settled()
-                    // The target load and the deferred reset are both async.
-                    // Re-prove the lease immediately before the runner so a
-                    // takeover during either one cannot launch a second run.
-                    if (!(await renewAdmissionLease(lockHandle))) {
-                        await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
-                        return
-                    }
-                    const params = getCurrentParams(state, messages, logger)
-                    if (params.providerId && params.modelId) {
-                        const limit = limits.get(`${params.providerId}/${params.modelId}`)
-                        if (limit) {
-                            state.modelContextLimit = limit
+                const prepared = await serial(
+                    sessionID,
+                    withAutomaticSaves(async (saves) => {
+                        // The early probe can go stale while this callback waits
+                        // for the per-target serial queue. Re-probe inside the
+                        // queue immediately before the write-capable load so a
+                        // mutex that became busy (or a lease that can no longer
+                        // be renewed) rejects before any load or reset write.
+                        if (
+                            admissionLeaseExpired(lockHandle) ||
+                            !(await renewAdmissionLease(lockHandle))
+                        ) {
+                            await announceOobGateRejection(sessionID, {
+                                ok: false,
+                                reason: "active",
+                            })
+                            return undefined
                         }
-                    }
-                    // The runner must not release the real handle: this frame
-                    // owns exactly-once release in the finally below. Delegating
-                    // the other members keeps them unchanged by this branch.
-                    const runnerHandle: OobLockHandle = {
-                        ...lockHandle,
-                        release: async () => {},
-                    }
-                    return runAdmittedOutOfBandCommand({
-                        sessionID,
-                        instruction,
-                        state,
-                        messages,
-                        entry,
-                        lockHandle: runnerHandle,
-                    })
+                        const { state, messages } = await load(
+                            sessionID,
+                            undefined,
+                            false,
+                            undefined,
+                            saves.defer,
+                        )
+                        await saves.settled()
+                        const params = getCurrentParams(state, messages, logger)
+                        if (params.providerId && params.modelId) {
+                            const limit = limits.get(`${params.providerId}/${params.modelId}`)
+                            if (limit) {
+                                state.modelContextLimit = limit
+                            }
+                        }
+                        return { state, messages }
+                    }),
+                )
+                if (!prepared) {
+                    return
+                }
+                // The session section ends here. The strict renewal is the last
+                // await before the runner, and the runner must not hold the
+                // section: a worker write tool dispatched by the server is a
+                // separate async context and must be able to queue for it.
+                if (!(await renewAdmissionLease(lockHandle))) {
+                    await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
+                    return
+                }
+                // The runner must not release the real handle: this frame owns
+                // exactly-once release in the finally below. Delegating the
+                // other members keeps them unchanged by this branch.
+                const runnerHandle: OobLockHandle = {
+                    ...lockHandle,
+                    release: async () => {},
+                }
+                return await runAdmittedOutOfBandCommand({
+                    sessionID,
+                    instruction,
+                    state: prepared.state,
+                    messages: prepared.messages,
+                    entry,
+                    lockHandle: runnerHandle,
                 })
-                return await serial(sessionID, runCommand)
             } finally {
                 // The gate release is idempotent: when the admitted command
                 // already settled it is a no-op; a load failure still frees the
@@ -1163,6 +1175,14 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     throw error
                                 }
                             }
+                            let deferredRun:
+                                | {
+                                      sessionID: string
+                                      instruction: string
+                                      state: SessionState
+                                      messages: WithParts[]
+                                  }
+                                | undefined
                             const runCommand = withAutomaticSaves(async (saves) => {
                                 // The early probe can go stale while this
                                 // callback waits for the per-target serial
@@ -1224,29 +1244,20 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 const output = { parts: [] }
                                 const admittedRun = admitted
                                 const runOutOfBand: CommandHost["runOutOfBand"] = admittedRun
-                                    ? async ({ sessionID, instruction, messages }) => {
-                                          // The command executor performs its own
-                                          // async target read after the queued
-                                          // preparation. Final fail-closed
-                                          // check: no load or write can follow
-                                          // a lost lease before the runner.
-                                          if (
-                                              !(await renewAdmissionLease(admittedRun.lockHandle))
-                                          ) {
-                                              await announceOobGateRejection(sessionID, {
-                                                  ok: false,
-                                                  reason: "active",
-                                              })
-                                              return
-                                          }
-                                          return runAdmittedOutOfBandCommand({
+                                    ? async ({ sessionID, instruction }) => {
+                                          // Capture the admitted run instead of
+                                          // starting it here: the outer frame
+                                          // releases the session section before
+                                          // the runner so a worker write tool
+                                          // dispatched by the server can queue
+                                          // for it normally.
+                                          deferredRun ??= {
                                               sessionID,
                                               instruction,
                                               state,
                                               messages,
-                                              entry: admittedRun.entry,
-                                              lockHandle: admittedRun.lockHandle,
-                                          })
+                                          }
+                                          return { accepted: true } as any
                                       }
                                     : undefined
                                 await createCommandExecuteHandler(
@@ -1319,6 +1330,29 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 }
                                 const promptTask = serial(invocation.sessionID, runCommand)
                                 const prompt = await promptTask
+                                if (deferredRun && admitted) {
+                                    // The section is released. The strict
+                                    // renewal is the last await before the
+                                    // runner, and the runner is started outside
+                                    // the session queue.
+                                    if (
+                                        !(await renewAdmissionLease(admitted.lockHandle))
+                                    ) {
+                                        await announceOobGateRejection(deferredRun.sessionID, {
+                                            ok: false,
+                                            reason: "active",
+                                        })
+                                        return
+                                    }
+                                    await runAdmittedOutOfBandCommand({
+                                        sessionID: deferredRun.sessionID,
+                                        instruction: deferredRun.instruction,
+                                        state: deferredRun.state,
+                                        messages: deferredRun.messages,
+                                        entry: admitted.entry,
+                                        lockHandle: admitted.lockHandle,
+                                    })
+                                }
                                 if (prompt)
                                     await ctx.session.prompt({
                                         sessionID: invocation.sessionID,

@@ -30,6 +30,7 @@ import {
     OobPublicationBlockedError,
     OobWriteRevokedError,
     type OutOfBandToolHost,
+    type OobRun,
     type OobRunOwnership,
 } from "../lib/compress/oob"
 import {
@@ -940,6 +941,17 @@ class MemoryLockFileSystem implements OobLockFileSystem {
         return { mtimeMs: this.inodes.get(ino)!.mtimeMs, dev: 1, ino }
     }
 
+    async readdir(path: string): Promise<string[]> {
+        const prefix = path.endsWith("/") ? path : `${path}/`
+        const names: string[] = []
+        for (const full of this.paths.keys()) {
+            if (full.startsWith(prefix) && !full.slice(prefix.length).includes("/")) {
+                names.push(full.slice(prefix.length))
+            }
+        }
+        return names
+    }
+
     async rename(from: string, to: string): Promise<void> {
         const ino = this.paths.get(from)
         if (ino === undefined) throw this.error("ENOENT")
@@ -1565,6 +1577,180 @@ test("the final cleanup read and save share the per-session serial section", asy
     assert.ok(scheduled, "the test must queue an in-band save")
     await scheduled
     assert.equal(inBandStarted, true, "the queued in-band save must still run afterwards")
+})
+
+test("a worker write from an independent context queues and two publications both survive", async () => {
+    const target = "ses_oob_worker_section"
+    const child = "child-worker-section"
+    const messages = [message("m1", "user", 1, "hello"), message("m2", "assistant", 2, "world")]
+    let persisted: number[] = []
+    let nextBlockId = 1
+    let loads = 0
+    let tail: Promise<unknown> = Promise.resolve()
+    const serialize = <T>(sid: string, operation: () => Promise<T>): Promise<T> => {
+        assert.equal(sid, target)
+        const run = tail.then(() => operation())
+        tail = run.then(
+            () => undefined,
+            () => undefined,
+        )
+        return run
+    }
+    const buildState = () => {
+        const state = createSessionState("compact")
+        state.sessionId = target
+        state.compressPermission = "allow"
+        state.modelContextLimit = 100_000
+        assignMessageRefs(state, messages)
+        for (const blockId of persisted) {
+            state.prune.messages.blocksById.set(blockId, {
+                blockId,
+                runId: 1,
+                active: true,
+                deactivatedByUser: false,
+                compressedTokens: 10,
+                summaryTokens: 5,
+                durationMs: 0,
+                summary: "[Compressed conversation section]\nsummary",
+                topic: "t",
+                startId: "@1@",
+                endId: "@2@",
+                anchorMessageId: "m2",
+                compressMessageId: "m2",
+                includedBlockIds: [],
+                consumedBlockIds: [],
+                parentBlockIds: [],
+                directMessageIds: [],
+                directToolIds: [],
+                effectiveMessageIds: [],
+                effectiveToolIds: [],
+                createdAt: 1,
+            } as any)
+            state.prune.messages.activeBlockIds.add(blockId)
+        }
+        return state
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 10 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        serialize,
+        loadTarget: async (_id, options) => {
+            if (!options?.alreadySerialized) {
+                return serialize(target, async () => ({ state: buildState(), messages }))
+            }
+            loads += 1
+            return { state: buildState(), messages }
+        },
+        legacyFor: (state) => ({
+            execute: async (_args, toolCtx) => {
+                const blockId = nextBlockId++
+                // A real range writer persists the block before finalize; the
+                // fake records the same publication shape.
+                state.prune.messages.blocksById.set(blockId, {
+                    blockId,
+                    runId: 1,
+                    active: true,
+                    deactivatedByUser: false,
+                    compressedTokens: 10,
+                    summaryTokens: 5,
+                    durationMs: 0,
+                summary: "[Compressed conversation section]\nsummary",
+                    topic: String((toolCtx as any).callID ?? "call"),
+                    startId: "@1@",
+                    endId: "@2@",
+                    anchorMessageId: "m2",
+                    compressMessageId: "m2",
+                    compressCallId: (toolCtx as any).callID,
+                    includedBlockIds: [],
+                    consumedBlockIds: [],
+                    parentBlockIds: [],
+                    directMessageIds: [],
+                    directToolIds: [],
+                    effectiveMessageIds: [],
+                    effectiveToolIds: [],
+                    createdAt: 1,
+                } as any)
+                state.prune.messages.activeBlockIds.add(blockId)
+                persisted = [...state.prune.messages.activeBlockIds]
+                return "compressed"
+            },
+        }),
+    }
+    const initial = buildState()
+    const run: OobRun = {
+        targetSessionID: target,
+        childSessionID: child,
+        runId: "run-worker-section",
+        startedAt: 1,
+        expiresAt: Date.now() + 60_000,
+        now: () => performance.now(),
+        directory: "/tmp/project",
+        instruction: "compress",
+        toolCalls: 0,
+        writes: 0,
+        readTokens: 0,
+        maxToolCalls: 30,
+        maxWrites: 10,
+        maxReadTokens: 200_000,
+        lastProjectedTokens: 0,
+        reclaimedTokens: 0,
+        consecutiveNoProgress: 0,
+        status: "running",
+        initialBlockIds: [],
+        revision: targetRevision(initial, messages),
+        blockReads: new Map(),
+        rangeReads: new Map([["@1@:@2@", buildTranscript(messages, 0, 1)]]),
+        ownership: { runId: "run-worker-section", active: true, controller: new AbortController() },
+    }
+    host.runtime.register(run)
+    const compress = createOutOfBandTools(host).find((entry) => entry.name === "dcp_oob_compress")!
+        .definition
+    const toolCtx = {
+        sessionID: child,
+        agent: "build",
+        messageID: "m2",
+        id: "call",
+        progress: () => {},
+    } as any
+    const args = {
+        topic: "worker section",
+        startId: "@1@",
+        endId: "@2@",
+        summary: "[Compressed conversation section]\nsummary",
+    }
+
+    // A command section holds the queue. The worker call is prepared from a
+    // plain promise, i.e. a context that did NOT descend from the command. It
+    // must queue, not run inline, and must not touch the target while held.
+    let releaseCommand = () => {}
+    const commandHeld = new Promise<void>((resolve) => {
+        releaseCommand = resolve
+    })
+    const commandSection = serialize(target, async () => {
+        await commandHeld
+    })
+    const worker = Promise.resolve().then(() => compress.execute(args, toolCtx))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(loads, 0, "the worker must not load inline while the command section is held")
+    assert.deepEqual(persisted, [])
+    releaseCommand()
+    await commandSection
+    await worker
+    assert.deepEqual(persisted, [1])
+
+    // Two publications started from independent contexts must serialize: the
+    // second read sees the first committed block, so neither write is lost.
+    run.revision = targetRevision(buildState(), messages)
+    await Promise.all([
+        compress.execute({ ...args, topic: "first concurrent" }, toolCtx),
+        compress.execute({ ...args, topic: "second concurrent" }, toolCtx),
+    ])
+    assert.deepEqual(
+        [...persisted].sort((left, right) => left - right),
+        [1, 2, 3],
+        "both concurrent worker publications survive",
+    )
 })
 
 test("a manual mode toggle while a worker is paused survives the run", async () => {

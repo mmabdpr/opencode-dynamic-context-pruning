@@ -123,6 +123,17 @@ class MemoryLockFileSystem implements OobLockFileSystem {
         return { mtimeMs: this.inodes.get(ino)!.mtimeMs, dev: 1, ino }
     }
 
+    async readdir(path: string): Promise<string[]> {
+        const prefix = path.endsWith("/") ? path : `${path}/`
+        const names: string[] = []
+        for (const full of this.paths.keys()) {
+            if (full.startsWith(prefix) && !full.slice(prefix.length).includes("/")) {
+                names.push(full.slice(prefix.length))
+            }
+        }
+        return names
+    }
+
     async rename(from: string, to: string): Promise<void> {
         const ino = this.paths.get(from)
         if (ino === undefined) throw this.error("ENOENT")
@@ -6218,12 +6229,14 @@ test("an expired lease on a live owner returns already-running while a dead owne
 
     const attempt = async (alive: boolean) => {
         const fileSystem = new MemoryLockFileSystem()
-        // Seed the expired owner, then advance the filesystem and lock clocks
-        // together so a fresh successor is not already stale.
-        fileSystem.now = () => CLOCK - 8_000
+        // Seed the expired owner one millisecond past the full lease, then
+        // advance the filesystem and lock clocks together so a fresh successor
+        // is not already stale.
+        fileSystem.now = () => CLOCK - OOB_LOCK_LEASE_MS - 1
         const stored = await fileSystem.open(lockPath)
         await stored.write(JSON.stringify(live))
         await stored.close()
+        const seededAt = fileSystem.now()
         fileSystem.now = () => CLOCK
         let probes = 0
         const lock = createOobSessionLock({
@@ -6244,10 +6257,16 @@ test("an expired lease on a live owner returns already-running while a dead owne
             tryAcquire: async (sessionID) => lock.tryAcquire(sessionID, "run-c"),
         })
         const output = (await h.handler(input(), failWith)) as CompressResult
-        return { h, output, fileSystem, probes }
+        return { h, output, fileSystem, probes, seededAt }
     }
 
     const blocked = await attempt(true)
+    assert.equal(CLOCK - blocked.seededAt, OOB_LOCK_LEASE_MS + 1)
+    assert.equal(
+        CLOCK - blocked.seededAt > OOB_LOCK_LEASE_MS,
+        true,
+        "the seeded owner is strictly older than the lease",
+    )
     assert.equal(failureType(blocked.output), "alreadyRunning")
     assert.equal(blocked.h.calls.run, 0, "a live owner blocks even after its lease expires")
     assert.equal(blocked.probes > 0, true, "the liveness seam is consulted")

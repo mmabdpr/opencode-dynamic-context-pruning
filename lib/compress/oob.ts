@@ -56,6 +56,11 @@ export interface LoadTargetOptions {
     readOnly?: boolean
     /** Publication fence for a write-capable load (run or lock token). */
     assertOwnership?: () => void
+    /**
+     * The caller already holds the per-session critical section around this
+     * load. The loader must run inline instead of queueing behind the caller.
+     */
+    alreadySerialized?: boolean
 }
 
 export type LoadTarget = (
@@ -320,6 +325,13 @@ export interface OutOfBandToolHost {
     storage?: StorageOptions
     /** Cross-process per-session lock shared by every OOB entry point. */
     lock?: OobSessionLock
+    /**
+     * The plugin's per-session serial queue. The worker write tool wraps its
+     * complete read/validate/mutate/save in this seam; the command and RPC
+     * paths must release it before starting a runner so an independently
+     * dispatched tool callback can acquire it normally.
+     */
+    serialize?: OobSerialize
 }
 
 export interface OutOfBandAgentInput {
@@ -1175,6 +1187,7 @@ async function loadRunTarget(
     host: OutOfBandToolHost,
     run: OobRun,
     writeCapable = false,
+    alreadySerialized = false,
 ): Promise<{ state: SessionState; messages: WithParts[] }> {
     // Read-only projections must never initialize, migrate, or save state.
     // Write-capable loads carry the run's ownership token into the storage
@@ -1185,6 +1198,7 @@ async function loadRunTarget(
             ? {
                   signal: run.ownership.controller.signal,
                   assertOwnership: () => assertRunOwnership(run),
+                  alreadySerialized,
               }
             : { readOnly: true },
     )
@@ -1628,6 +1642,13 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
         },
         async execute(args, toolCtx) {
             const run = requireRun(host, toolCtx.sessionID)
+            // The complete worker write (fresh read, revision/permission/
+            // ownership validation, mutation, and save) runs inside ONE
+            // per-target critical section. An in-band tool cannot publish a
+            // newer block between the read and the save. The registry exposes
+            // the same queue the command host uses; when no seam is supplied
+            // (unit fixtures) the body runs inline.
+            const executeWrite = async () => {
             if (run.status !== "running") {
                 throw new Error(
                     run.status === "budget-exhausted"
@@ -1636,7 +1657,7 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 )
             }
 
-            const loaded = await loadRunTarget(host, run, true)
+            const loaded = await loadRunTarget(host, run, true, true)
             if (loaded.state.compressPermission !== "allow") {
                 throw new Error(
                     'DCP out-of-band compression requires compress permission "allow" for the target session.',
@@ -1748,7 +1769,7 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 summaryTokens = replaced.summaryTokens
                 reclaimedTokens = replaced.reclaimedTokens
                 recordCommit(reclaimedTokens)
-                afterLoad = await loadRunTarget(host, run, true)
+                afterLoad = await loadRunTarget(host, run, true, true)
             } else {
                 const startMessageId = loaded.state.messageIds.byRef.get(start.ref)
                 const endMessageId = loaded.state.messageIds.byRef.get(end.ref)
@@ -1860,7 +1881,7 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 reclaimedTokens =
                     created.compressedTokens + consumedSummaryTokens - created.summaryTokens
                 recordCommit(reclaimedTokens)
-                afterLoad = await loadRunTarget(host, run, true)
+                afterLoad = await loadRunTarget(host, run, true, true)
             }
 
             // The commit snapshot was recorded before the reload. Recompute a
@@ -1898,6 +1919,10 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                     budgetLine,
                 ].join("\n"),
             }
+            }
+            return host.serialize
+                ? host.serialize(run.targetSessionID, executeWrite)
+                : executeWrite()
         },
     })
 
@@ -1931,6 +1956,10 @@ function stopReasonFor(
 export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<OutOfBandResult> {
     const { session, host, sessionID } = input
     const { config, logger } = host
+    // The final read and save must join the plugin's per-session section even
+    // when the caller (the command path) no longer holds it across the runner
+    // wait. Without a seam (unit fixtures) the save runs inline.
+    const serialize = input.serialize ?? host.serialize
     const instruction =
         input.instruction && input.instruction.trim() ? input.instruction : OOB_DEFAULT_INSTRUCTION
     const wallMs = Math.max(1, input.timeoutMs ?? OOB_WALL_CLOCK_MS)
@@ -3009,10 +3038,10 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             // is bounded by the remaining work deadline: an in-band publisher
             // may be waiting on user permission, and a stalled predecessor must
             // not keep this run's lock past expiry.
-            if (input.serialize && !cleanupPublicationBlocked()) {
+            if (serialize && !cleanupPublicationBlocked()) {
                 let queueExpired = false
                 const admission = await bounded(
-                    input.serialize(sessionID, async () => {
+                    serialize(sessionID, async () => {
                         // An expired admission is a strict no-op: no read, no
                         // validation, no write.
                         if (queueExpired) return

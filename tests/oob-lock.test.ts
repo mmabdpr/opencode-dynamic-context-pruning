@@ -252,6 +252,17 @@ class FakeFileSystem implements OobLockFileSystem {
         return result
     }
 
+    async readdir(path: string): Promise<string[]> {
+        const prefix = path.endsWith("/") ? path : `${path}/`
+        const names: string[] = []
+        for (const full of this.paths.keys()) {
+            if (full.startsWith(prefix) && !full.slice(prefix.length).includes("/")) {
+                names.push(full.slice(prefix.length))
+            }
+        }
+        return names
+    }
+
     async rename(from: string, to: string): Promise<void> {
         if (this.renameErrorOnce) {
             const error = this.renameErrorOnce
@@ -760,10 +771,10 @@ test("abort during the mutex read leaves both files unmutated and releases once"
     const storedMtime = fileSystem.mtime(lockPath)
     const controller = new AbortController()
     let released = 0
-    const unlink = fileSystem.unlink.bind(fileSystem)
-    fileSystem.unlink = async (path: string) => {
-        if (path === mutexPath) released += 1
-        return unlink(path)
+    const rename = fileSystem.rename.bind(fileSystem)
+    fileSystem.rename = async (from: string, to: string) => {
+        if (from === mutexPath) released += 1
+        return rename(from, to)
     }
     fileSystem.onStat = (path) => {
         if (path === lockPath) controller.abort()
@@ -1004,14 +1015,16 @@ test("leaveMutex keeps a same-inode mutex whose mtime was advanced", async () =>
     assert.equal(fileSystem.paths.has(mutexPath), true)
 })
 
-test("leaveMutex swallows its own unlink failure", async () => {
+test("leaveMutex keeps the detached guard when its claim cannot be unlinked", async () => {
     const fileSystem = new FakeFileSystem()
     const { lock, mutexPath } = setup({ fileSystem })
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.unlinkErrorFor.set(mutexPath, errno("EACCES"))
+    const claimPath = `${mutexPath}.stale-run-a`
+    fileSystem.unlinkErrorFor.set(claimPath, errno("EACCES"))
 
     assert.equal(await handle.renew(1), true)
-    assert.equal(fileSystem.paths.has(mutexPath), true)
+    assert.equal(fileSystem.paths.has(mutexPath), false, "the guard was detached")
+    assert.equal(fileSystem.paths.has(claimPath), true, "the failed claim is never discarded")
 })
 
 test("retries acquisition when a failed create finds the lock gone", async () => {
@@ -1430,14 +1443,19 @@ test("keeps a successor's file when discarding a partial lock", async () => {
     assert.equal(fileSystem.data(lockPath), successor)
 })
 
-test("swallows an unlink failure while discarding a partial lock", async () => {
+test("a failed unlink while discarding a partial lock keeps the detached claim", async () => {
     const fileSystem = new FakeFileSystem()
     fileSystem.writeError = errno("EIO")
     fileSystem.unlinkError = errno("EACCES")
     const { lock, lockPath } = setup({ fileSystem })
 
     await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
-    assert.equal(fileSystem.paths.has(lockPath), true)
+    assert.equal(fileSystem.paths.has(lockPath), false, "the partial lock was detached")
+    assert.equal(
+        [...fileSystem.paths.keys()].some((path) => path.startsWith(`${lockPath}.stale-`)),
+        true,
+        "an unverified generation is never discarded",
+    )
 })
 
 test("closes the descriptor and preserves the create error when cleanup stat fails", async () => {
@@ -1842,6 +1860,99 @@ test("a contender that lost the stale-mutex race never removes the winner's lock
     )
     assert.equal((JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId, "run-b")
     assert.equal(fileSystem.paths.has(lockPath), true, "the winner's lock survives")
+})
+
+test("a paused guard reclaimer cannot delete the live successor's guard and admission stays closed", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(
+        mutexPath,
+        JSON.stringify(metadata({ runId: "crashed", pid: 42, hostname: "host-a" })),
+    )
+
+    let bHolding = false
+    let releaseB = () => {}
+    const bGate = new Promise<void>((resolve) => {
+        releaseB = resolve
+    })
+    let triggered = false
+    let bPromise: Promise<OobLockHandle> | undefined
+    fileSystem.beforeRename = async (from: string) => {
+        if (from === mutexPath && !triggered) {
+            // A has inspected the crashed mutex and is about to detach it.
+            // Start B now so it installs a live guard before A resumes.
+            triggered = true
+            bPromise = lock.tryAcquire("ses_a", "run-b")
+            for (let attempt = 0; attempt < 100 && !bHolding; attempt++) {
+                await new Promise((resolve) => setImmediate(resolve))
+            }
+            return
+        }
+        if (from === lockPath && bPromise && !bHolding) {
+            // B has entered the critical section and holds its guard. Pause it
+            // there so A resumes while the guard is still live.
+            bHolding = true
+            await bGate
+        }
+    }
+
+    const a = lock.tryAcquire("ses_a", "run-a")
+    await assert.rejects(
+        a,
+        (error: unknown) => error instanceof OobLockedError,
+    )
+    assert.equal(triggered, true)
+    assert.equal(bHolding, true, "B must be paused while holding its guard")
+    // A fresh contender cannot acquire through the vacant path while B's live
+    // guard is (or was) detached.
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-c"),
+        (error: unknown) => error instanceof OobLockedError,
+    )
+    releaseB()
+    const handle = await bPromise!
+    assert.equal(handle.isHeld(), true)
+    assert.equal((JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId, "run-b")
+    assert.equal(
+        [...fileSystem.paths.keys()].some((path) => path.includes(".stale-")),
+        false,
+        "the live guard was restored, not discarded",
+    )
+    await handle.release()
+})
+
+test("admission stays closed while a live guard claim is detached and never restored", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: (pid) => pid !== 42,
+    })
+    // The canonical lock is dead and would be reclaimable. A detacher moved a
+    // live successor's reclaim guard into a claim and died before restoring it;
+    // the surviving claim may still represent a live run.
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    const mutexClaim = `${mutexPath}.stale-crashed-reclaimer`
+    fileSystem.setFile(
+        mutexClaim,
+        JSON.stringify(metadata({ runId: "run-b", pid: 999, hostname: "host-a" })),
+    )
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-c"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /detached generation/.test(error.message),
+    )
+    assert.equal(fileSystem.paths.has(mutexClaim), true, "the claim is never discarded")
+    assert.equal(fileSystem.paths.has(mutexPath), false, "the live guard is never recreated")
+    assert.equal(
+        (JSON.parse(fileSystem.data(lockPath)!) as OobLockMetadata).runId,
+        "dead",
+        "the dead canonical lock is not stolen while the claim is unproven",
+    )
 })
 
 test("an ambiguous or throwing liveness probe leaves the lock intact", async () => {
