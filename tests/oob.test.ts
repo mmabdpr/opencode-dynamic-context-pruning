@@ -1233,6 +1233,213 @@ test("a cleanup persistence failure is reported and still releases the lock", as
     )
 })
 
+test("cleanup publishes the freshly validated state after an in-band save", async () => {
+    const sessionID = "ses_oob_fresh_cleanup_state"
+    const storage = memoryStorage()
+    const stateFile = join("/mem/oob", `${sessionID}.json`)
+    const makeState = (blockIds: number[]) => {
+        const base = buildActiveBlockState("summary ".repeat(20))
+        base.state.sessionId = sessionID
+        base.state.compressPermission = "allow"
+        base.state.prune.messages.blocksById.clear()
+        base.state.prune.messages.activeBlockIds.clear()
+        base.state.prune.messages.byMessageId.clear()
+        base.state.prune.messages.nextBlockId = blockIds.length + 1
+        for (const blockId of blockIds) {
+            base.state.prune.messages.blocksById.set(blockId, {
+                ...base.block,
+                blockId,
+                runId: blockId,
+                createdAt: blockId,
+                summary: `summary ${blockId}`,
+            } as any)
+            base.state.prune.messages.activeBlockIds.add(blockId)
+        }
+        return base
+    }
+    const initial = makeState([1])
+    const warnings: string[] = []
+    const testLogger = logger()
+    testLogger.warn = (message: string, data?: any) =>
+        warnings.push(`${message}:${data?.error ?? data?.outcome ?? ""}`)
+    let current = initial.state
+    let loads = 0
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: testLogger,
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async (_id, options) => {
+            loads += 1
+            if (options?.readOnly && loads === 3) {
+                // The post-round projection still sees the pre-save state.
+                // An in-band save commits block 2 immediately after this read
+                // returns and before the final validation.
+                const stale = makeState([1])
+                current = makeState([1, 2]).state
+                return { state: stale.state, messages: initial.messages }
+            }
+            return { state: current, messages: initial.messages }
+        },
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+    const session = {
+        async create() {
+            return { id: "child-fresh" }
+        },
+        async prompt() {},
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-fresh",
+                agent: "build",
+                outcome: "succeeded",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state: initial.state,
+        messages: initial.messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(
+        loads,
+        4,
+        `the post-round projection and the cleanup validation must both run (stopped=${result.stopped}; ${JSON.stringify(warnings)})`,
+    )
+    assert.equal(result.stopped, "completed")
+    // The save must use the final read (blocks 1 and 2), not the stale
+    // post-round snapshot (block 1 only) that the in-band save superseded.
+    const persisted = JSON.parse(storage.files.get(stateFile)!)
+    assert.deepEqual(persisted.prune.messages.activeBlockIds, [1, 2])
+    assert.deepEqual(Object.keys(persisted.prune.messages.blocksById), ["1", "2"])
+})
+
+test("the final cleanup read and save share the per-session serial section", async () => {
+    const sessionID = "ses_oob_serial_cleanup"
+    const storage = memoryStorage()
+    const base = buildActiveBlockState("summary ".repeat(20))
+    base.state.sessionId = sessionID
+    base.state.compressPermission = "allow"
+    const state = base.state
+    const messages = base.messages
+    let loads = 0
+    let inCritical = false
+    let readInsideCritical = false
+    let writeInsideCritical = false
+    let inBandStartedAtWrite = true
+    let inBandStarted = false
+    let tail: Promise<unknown> = Promise.resolve()
+    let scheduled: Promise<void> | undefined
+    const serialize = <T>(sid: string, operation: () => Promise<T>): Promise<T> => {
+        assert.equal(sid, sessionID)
+        const run = tail.then(async () => {
+            inCritical = true
+            try {
+                return await operation()
+            } finally {
+                inCritical = false
+            }
+        }) as Promise<T>
+        tail = run.then(
+            () => undefined,
+            () => undefined,
+        )
+        return run
+    }
+    const io = storage.storage.io!
+    const originalWrite = io.writeFile!
+    storage.storage.io = {
+        ...io,
+        writeFile: async (path, content, encoding, options) => {
+            writeInsideCritical = inCritical
+            inBandStartedAtWrite = inBandStarted
+            await originalWrite(path, content, encoding, options)
+        },
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async (_id, options) => {
+            loads += 1
+            if (options?.readOnly && loads === 4) {
+                readInsideCritical = inCritical
+                // Queue a same-session in-band save while the cleanup read is
+                // running. With one critical section it can only run after the
+                // cleanup save; with separate read/save sections it would run
+                // in between and be overwritten.
+                scheduled = serialize(sessionID, async () => {
+                    inBandStarted = true
+                })
+            }
+            return { state, messages }
+        },
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+    const session = {
+        async create() {
+            return { id: "child-serial" }
+        },
+        async prompt() {},
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-serial",
+                agent: "build",
+                outcome: "succeeded",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        serialize,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "completed")
+    assert.equal(loads, 4)
+    assert.equal(readInsideCritical, true, "the cleanup read must run inside the serial section")
+    assert.equal(writeInsideCritical, true, "the cleanup save must run inside the same section")
+    assert.equal(
+        inBandStartedAtWrite,
+        false,
+        "an in-band save must not run between the cleanup read and save",
+    )
+    assert.ok(scheduled, "the test must queue an in-band save")
+    await scheduled
+    assert.equal(inBandStarted, true, "the queued in-band save must still run afterwards")
+})
+
 test("a manual mode toggle while a worker is paused survives the run", async () => {
     const harness = agentLockTarget()
     harness.state.manualMode = "active"

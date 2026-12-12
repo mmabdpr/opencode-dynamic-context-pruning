@@ -1017,6 +1017,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             directory: ctx.location.directory,
             storage: oobWriteStorage,
             removeChild: removeOobChild,
+            // RPC runs are outside `serial`; the runner's final read and save
+            // join the session's existing critical section so an in-band save
+            // cannot land between them.
+            serialize: serial,
         }),
     })
     const registration = await ctx.rpc.register(rpc, {

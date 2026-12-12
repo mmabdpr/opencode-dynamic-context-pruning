@@ -15,6 +15,7 @@ import {
     type OutOfBandRuntime,
     type OutOfBandSessionApi,
     type OutOfBandToolHost,
+    type OobSerialize,
     type RemoveChild,
 } from "../compress/oob"
 import { isOobLockedError, type OobLockHandle, type OobSessionLock } from "../compress/oob-lock"
@@ -157,6 +158,11 @@ export interface OutOfBandRunAdapterDeps {
     storage?: StorageOptions
     /** Disposes child sessions through the supported SDK surface. */
     removeChild?: RemoveChild
+    /**
+     * The plugin's per-session serial seam. RPC runs are outside that queue,
+     * so the runner's final read and save must join it.
+     */
+    serialize?: OobSerialize
 }
 
 /**
@@ -187,6 +193,7 @@ export function createOutOfBandRunAdapter(
             onChildSessionRemoved: input.onChildSessionRemoved,
             removeChild: deps.removeChild,
             storage: deps.storage,
+            serialize: deps.serialize,
             // The RPC channel owns the outcome and error reporting. The legacy
             // synthetic notice carries raw error text and the worker report
             // into the public transcript, so RPC-driven runs suppress it.

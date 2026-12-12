@@ -2677,6 +2677,32 @@ test("cleanup rejects a record that now carries a parentID", async () => {
     }
 })
 
+test("cleanup rejects a record that revokes permission", async () => {
+    const sessionID = "ses_rpc_cleanup_permission_revoked"
+    // Attempt 9 is the cleanup validation. The exact record it would publish
+    // now denies compression, so nothing may be saved.
+    const h = lateTargetHarness({ sessionID, denyAt: 9 })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
+    try {
+        const writesBefore = h.memory.writes.length
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.ok(h.attempts.includes(9), "cleanup must fetch the exact record")
+        assert.equal(output.type, "permissionDenied")
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+        assert.equal(h.memory.writes.length, writesBefore, "a revoked record must not save")
+        assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
+    } finally {
+        await cleanup?.()
+    }
+})
+
 test("one monotonic deadline is computed once and handed to the runner", async () => {
     let clock = 1_000
     let captured: CompressRunInput | undefined

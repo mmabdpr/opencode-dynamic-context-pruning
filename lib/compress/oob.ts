@@ -63,6 +63,13 @@ export type LoadTarget = (
     options?: LoadTargetOptions,
 ) => Promise<{ state: SessionState; messages: WithParts[]; allMessages?: WithParts[] }>
 
+/**
+ * The plugin's existing per-session serial queue, exposed as a seam. The RPC
+ * path runs outside it, so its final read and publication must join the same
+ * critical section as in-band savers instead of inventing another lock.
+ */
+export type OobSerialize = <T>(sessionID: string, operation: () => Promise<T>) => Promise<T>
+
 export interface LegacyRangeExecutor {
     execute(args: CompressRangeToolArgs, toolCtx: any): Promise<string>
 }
@@ -377,6 +384,12 @@ export interface OutOfBandAgentInput {
      * setup storage so unit tests observe the save through an in-memory fake.
      */
     storage?: StorageOptions
+    /**
+     * Per-session serial seam used for the final cleanup read and save. The
+     * RPC path is not already serialized, so it must join the session's
+     * critical section; the command path already holds it and omits this.
+     */
+    serialize?: OobSerialize
 }
 
 export function isDcpNoticeMessage(message: any): boolean {
@@ -2705,47 +2718,45 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             // The runner is the only layer allowed to publish the final state.
             // A failed, timed-out, denied, revoked, or unfenced cleanup
             // validation must structurally prevent that save.
-            const expiredBeforeCleanup = now() >= deadline
-            let skipCleanupSave =
-                targetMoved ||
-                lockLost ||
-                loadTimedOut ||
-                stopped === "timeout" ||
-                persistenceFailure !== undefined ||
-                disposalFailure !== undefined ||
-                lateChildUnconfirmed ||
-                expiredBeforeCleanup
-            if (!skipCleanupSave) {
+            const cleanupPublicationBlocked = (): boolean => {
+                const expired = now() >= deadline
+                // Deadline expiry is observed here (including after a serial
+                // queue wait) and must still return the timeout partial with
+                // the last verified metrics, even when another guard skips the
+                // read.
+                if (expired && stopped !== "failed" && stopped !== "timeout") {
+                    stopped = "timeout"
+                    stopDetail = "wall-clock limit reached before publishing the compressed state"
+                    errorText = stopDetail
+                }
+                return (
+                    targetMoved ||
+                    lockLost ||
+                    loadTimedOut ||
+                    stopped === "timeout" ||
+                    persistenceFailure !== undefined ||
+                    disposalFailure !== undefined ||
+                    lateChildUnconfirmed ||
+                    expired
+                )
+            }
+
+            const publishCleanupState = async (): Promise<void> => {
+                if (cleanupPublicationBlocked()) {
+                    logger.debug("Skipping cleanup state save while the run owns no target", {
+                        sessionID,
+                    })
+                    return
+                }
                 const validation = await bounded(host.loadTarget(sessionID, { readOnly: true }))
-                if (validation.kind === "value") {
-                    const record = validation.value
-                    if (record.state.sessionId !== sessionID) {
-                        publicationBlocked = "validation-failed"
-                        skipCleanupSave = true
-                        logger.warn("Out-of-band cleanup validated a different session", {
-                            sessionID,
-                        })
-                    } else if (record.state.compressPermission !== "allow") {
-                        // Permission was revoked after the round. The exact
-                        // record that would be published no longer permits it.
-                        permissionRevoked = true
-                        permissionRevokedReason = "permission"
-                        skipCleanupSave = true
-                        logger.warn("Out-of-band target permission was revoked during cleanup", {
-                            sessionID,
-                        })
-                    } else if (record.state.isSubAgent && !config.experimental.allowSubAgents) {
-                        // The exact record now identifies a disallowed
-                        // subagent; the parentID is resolved by the loader.
-                        permissionRevoked = true
-                        permissionRevokedReason = "subagent"
-                        skipCleanupSave = true
-                        logger.warn("Out-of-band target became a subagent before cleanup", {
-                            sessionID,
-                        })
-                    }
-                } else if (validation.kind === "error") {
-                    skipCleanupSave = true
+                if (validation.kind === "timeout") {
+                    publicationBlocked = "validation-timeout"
+                    logger.warn("Timed out re-validating the out-of-band target before cleanup", {
+                        sessionID,
+                    })
+                    return
+                }
+                if (validation.kind === "error") {
                     if (validation.error instanceof OobTargetLocationError) {
                         targetMoved = true
                         logger.warn("Out-of-band target left this workspace during cleanup", {
@@ -2758,49 +2769,64 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                             error: String(validation.error),
                         })
                     }
-                } else {
-                    publicationBlocked = "validation-timeout"
-                    skipCleanupSave = true
-                    logger.warn("Timed out re-validating the out-of-band target before cleanup", {
+                    return
+                }
+                const record = validation.value
+                if (record.state.sessionId !== sessionID) {
+                    publicationBlocked = "validation-failed"
+                    logger.warn("Out-of-band cleanup validated a different session", {
                         sessionID,
                     })
+                    return
                 }
-            }
-            // A failed run must not publish a final state. Worker writes that
-            // already committed stay intact; the cleanup validation above still
-            // runs read-only so each observation keeps its typed classification,
-            // but the final save is structurally suppressed.
-            if (stopped === "failed") {
-                skipCleanupSave = true
-            }
-            // Publication is only allowed while the monotonic deadline has not
-            // passed. If expiry is observed here (including after validation),
-            // return the timeout partial with the last verified metrics.
-            if (now() >= deadline) {
-                if (stopped !== "failed" && stopped !== "timeout") {
-                    stopped = "timeout"
-                    stopDetail = "wall-clock limit reached before publishing the compressed state"
-                    errorText = stopDetail
+                if (record.state.compressPermission !== "allow") {
+                    // Permission was revoked after the round. The exact record
+                    // that would be published no longer permits it.
+                    permissionRevoked = true
+                    permissionRevokedReason = "permission"
+                    logger.warn("Out-of-band target permission was revoked during cleanup", {
+                        sessionID,
+                    })
+                    return
                 }
-                skipCleanupSave = true
-            }
-            if (permissionRevoked) {
-                skipCleanupSave = true
-            }
-            const restoreState = loaded?.state ?? input.state
-            if (restoreState !== input.state) {
-                // Read-only reloads rebuild a throwaway state with the default
-                // manual mode. The caller's locked state holds the user's real
-                // setting (or the internal pending marker), which must survive
-                // the cleanup save.
-                restoreState.manualMode = input.state.manualMode
-            }
-            if (skipCleanupSave) {
-                logger.debug("Skipping cleanup state save while the run owns no target", {
-                    sessionID,
-                })
-            } else {
-                const savePromise = saveSessionState(restoreState, logger, undefined, {
+                if (record.state.isSubAgent && !config.experimental.allowSubAgents) {
+                    // The exact record now identifies a disallowed subagent;
+                    // the parentID is resolved by the loader.
+                    permissionRevoked = true
+                    permissionRevokedReason = "subagent"
+                    logger.warn("Out-of-band target became a subagent before cleanup", {
+                        sessionID,
+                    })
+                    return
+                }
+                // A failed run must not publish a final state. Worker writes
+                // that already committed stay intact; the cleanup validation
+                // above still runs read-only so each observation keeps its
+                // typed classification, but the final save is suppressed.
+                if (stopped === "failed") {
+                    logger.debug("Skipping cleanup state save while the run owns no target", {
+                        sessionID,
+                    })
+                    return
+                }
+                if (cleanupPublicationBlocked()) {
+                    logger.debug("Skipping cleanup state save while the run owns no target", {
+                        sessionID,
+                    })
+                    return
+                }
+                // Publish the freshly validated record, never an earlier
+                // projection snapshot: an in-band save that landed after the
+                // post-round read is part of this state and must survive.
+                const fresh = record.state
+                if (fresh !== input.state) {
+                    // Read-only reloads rebuild a throwaway state with the
+                    // default manual mode. The caller's locked state holds the
+                    // user's real setting (or internal pending marker), which
+                    // must survive the cleanup save.
+                    fresh.manualMode = input.state.manualMode
+                }
+                const savePromise = saveSessionState(fresh, logger, undefined, {
                     ...input.storage,
                     throwOnError: true,
                     signal: cleanupAbort.signal,
@@ -2828,7 +2854,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     if (saveOutcome.error instanceof OobDeadlineExceededError) {
                         // Expiry at a pre-write fence is a timeout partial, not
                         // a persistence failure: nothing was written.
-                        if (stopped !== "failed" && stopped !== "timeout") {
+                        if (stopped !== "timeout") {
                             stopped = "timeout"
                             stopDetail = "wall-clock limit reached during the cleanup save"
                             errorText = stopDetail
@@ -2842,6 +2868,16 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 } else {
                     publication = { kind: "saved" }
                 }
+            }
+
+            // Only join the session queue when this run may still publish; a
+            // failed or timed-out run must not wait behind an in-band writer.
+            // The read and the save share this one critical section, so an
+            // in-band save can never land between them.
+            if (input.serialize && !cleanupPublicationBlocked()) {
+                await input.serialize(sessionID, publishCleanupState)
+            } else {
+                await publishCleanupState()
             }
         } finally {
             clearInterval(heartbeatTimer)
