@@ -1,6 +1,6 @@
 import type { PluginConfig } from "../config"
 import type { Logger } from "../logger"
-import type { CompressionBlock, SessionState, WithParts } from "../state"
+import type { CompressionBlock, SessionState, StorageOptions, WithParts } from "../state"
 import { saveSessionState } from "../state"
 import { assignMessageRefs, formatBlockRef, parseBoundaryId } from "../message-ids"
 import { isIgnoredUserMessage } from "../messages/query"
@@ -49,6 +49,18 @@ export interface LegacyRangeExecutor {
 export type LegacyFor = (state: SessionState) => LegacyRangeExecutor
 
 export type OutOfBandStopReason = "completed" | "timeout" | "budget" | "no-progress" | "failed"
+
+/**
+ * A validated target left this plugin's workspace (directory or workspace ID
+ * changed) between the initial load and the runner's first reload. Callers
+ * must treat the run as failed without touching the now-foreign session state.
+ */
+export class OobTargetLocationError extends Error {
+    constructor(message = "The target session moved out of this plugin's workspace.") {
+        super(message)
+        this.name = "OobTargetLocationError"
+    }
+}
 
 export interface OutOfBandResult {
     chunks: number
@@ -196,6 +208,11 @@ export interface OutOfBandAgentInput {
     lockOptions?: OobLockOptions
     /** Test-only override for the lock heartbeat cadence. */
     lockHeartbeatIntervalMs?: number
+    /**
+     * Persistence seam for the cleanup save. RPC-driven runs pass the plugin's
+     * setup storage so unit tests observe the save through an in-memory fake.
+     */
+    storage?: StorageOptions
 }
 
 export function isDcpNoticeMessage(message: any): boolean {
@@ -1577,6 +1594,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     let stopDetail = "the run failed"
     let errorText: string | undefined
     let roundTimer: ReturnType<typeof setTimeout> | undefined
+    /**
+     * The target failed its first reload because it left this workspace. Its
+     * state now belongs to another plugin process, so neither the cleanup save
+     * here nor the caller's persist may write it.
+     */
+    let targetMoved = false
 
     let activeChildID: string | undefined
     let activeRun: OobRun | undefined
@@ -1869,30 +1892,47 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 lastRunId = roundId
                 lastChildSessionID = childSessionID
 
-                await session.prompt({
-                    sessionID: childSessionID,
-                    text: buildOutOfBandAgentPrompt({
-                        targetSessionID: sessionID,
-                        projectedTokens: projected,
-                        modelLimit,
-                        instruction,
-                        round: roundNumber,
-                        roundWriteBudget: roundMaxWrites,
-                        roundReadBudget: roundMaxRead,
-                        globalWritesRemaining: remainingWrites,
-                        globalReadsRemaining: remainingRead,
-                    }),
-                })
-
-                const waitPromise = session.wait({ sessionID: childSessionID }).then(
-                    () => ({ kind: "done" as const }),
-                    (error: any) => ({ kind: "error" as const, error }),
-                )
                 const remainingMs = Math.max(1, deadline - Date.now())
                 const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
                     roundTimer = setTimeout(() => resolve({ kind: "timeout" }), remainingMs)
                 })
-                const outcome = await Promise.race([waitPromise, timeoutPromise, lockLostSignal])
+                // Prompt submission is unbounded too, so it must sit under the
+                // same deadline race; otherwise a stalled request strands the
+                // caller and the lock until the process dies.
+                const promptOutcome = await Promise.race([
+                    session
+                        .prompt({
+                            sessionID: childSessionID,
+                            text: buildOutOfBandAgentPrompt({
+                                targetSessionID: sessionID,
+                                projectedTokens: projected,
+                                modelLimit,
+                                instruction,
+                                round: roundNumber,
+                                roundWriteBudget: roundMaxWrites,
+                                roundReadBudget: roundMaxRead,
+                                globalWritesRemaining: remainingWrites,
+                                globalReadsRemaining: remainingRead,
+                            }),
+                        })
+                        .then(
+                            () => ({ kind: "prompted" as const }),
+                            (error: any) => ({ kind: "error" as const, error }),
+                        ),
+                    timeoutPromise,
+                    lockLostSignal,
+                ])
+                const outcome =
+                    promptOutcome.kind === "prompted"
+                        ? await Promise.race([
+                              session.wait({ sessionID: childSessionID }).then(
+                                  () => ({ kind: "done" as const }),
+                                  (error: any) => ({ kind: "error" as const, error }),
+                              ),
+                              timeoutPromise,
+                              lockLostSignal,
+                          ])
+                        : promptOutcome
                 if (roundTimer) {
                     clearTimeout(roundTimer)
                     roundTimer = undefined
@@ -2033,13 +2073,19 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
         }
     } catch (error: any) {
+        // A target that left this workspace belongs to another plugin process
+        // now, so neither this cleanup save nor the caller may write its state.
+        // The runner can observe the move on its initial load or on any reload.
+        targetMoved = error instanceof OobTargetLocationError
         errorText = error?.message ?? String(error)
         logger.warn("Out-of-band compression run failed", { sessionID, error: errorText })
         if (activeRun) {
             activeRun.status = "failed"
         }
         stopped = "failed"
-        stopDetail = "the run failed"
+        stopDetail = targetMoved
+            ? "the target session moved out of this workspace"
+            : "the run failed"
     } finally {
         try {
             if (roundTimer) {
@@ -2055,17 +2101,27 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 restoreState.manualMode =
                     userManualMode !== undefined ? userManualMode : previousManualMode
             }
-            try {
-                await saveSessionState(restoreState, logger)
-            } catch (error: any) {
-                logger.debug("Failed to persist restored manual mode", {
-                    error: error?.message ?? String(error),
+            if (targetMoved) {
+                logger.debug("Skipping state save for a target that left this workspace", {
+                    sessionID,
                 })
+            } else {
+                try {
+                    await saveSessionState(restoreState, logger, undefined, input.storage)
+                } catch (error: any) {
+                    logger.debug("Failed to persist restored manual mode", {
+                        error: String(error),
+                    })
+                }
             }
         } finally {
             clearInterval(heartbeatTimer)
             await lockHandle.release()
         }
+    }
+
+    if (targetMoved) {
+        throw new OobTargetLocationError()
     }
 
     try {

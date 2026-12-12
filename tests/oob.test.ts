@@ -33,7 +33,7 @@ import { runOobCommandWithLockNotice } from "../lib/v2/index"
 import { createCommandExecuteHandler } from "../lib/hooks"
 import { createV1CommandHost, registerV2CommandHost } from "../lib/v2/command-host"
 import { assignMessageRefs } from "../lib/message-ids"
-import { createSessionState } from "../lib/state"
+import { createSessionState, type StorageOptions } from "../lib/state"
 import { countTokens } from "../lib/token-utils"
 import { wrapCompressedSummary } from "../lib/compress/state"
 
@@ -1022,6 +1022,165 @@ test("two concurrent out-of-band runs for one session yield exactly one active r
     const result = await first
     assert.equal(result.stopped, "completed")
     assert.equal(fileSystem.files.size, 0)
+})
+
+test("a stalled prompt is bounded by the wall clock and releases the lock", async () => {
+    const sessionID = "ses_oob_stalled_prompt"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const calls = { prompts: 0, interrupts: 0, writes: 0, releases: 0 }
+    const storage = {
+        baseDir: "/mem/oob",
+        io: {
+            existsSync: () => false,
+            mkdir: async () => {},
+            readFile: async () => "",
+            writeFile: async () => {
+                calls.writes += 1
+            },
+            readdir: async () => [],
+        },
+    } satisfies StorageOptions
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+    const session = {
+        async create() {
+            return { id: "child-stalled" }
+        },
+        prompt() {
+            calls.prompts += 1
+            // Never settles: the runner must enforce its own deadline.
+            return new Promise(() => {})
+        },
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-stalled",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {
+            calls.interrupts += 1
+        },
+        async remove() {},
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 20,
+        lock: scriptedLock(
+            async () => true,
+            () => {
+                calls.releases += 1
+            },
+        ),
+        storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.rounds, 1)
+    assert.equal(calls.prompts, 1)
+    assert.equal(calls.interrupts, 1)
+    assert.equal(calls.writes, 1, "cleanup must save through the injected storage")
+    assert.equal(calls.releases, 1, "the runner must release its lock")
+})
+
+test("a cleanup persistence failure is swallowed and still releases the lock", async () => {
+    const sessionID = "ses_oob_cleanup_save_failure"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const calls = { releases: 0, writes: 0 }
+    const debugEvents: string[] = []
+    const testLogger = logger()
+    testLogger.debug = (message: string, data?: any) => {
+        debugEvents.push(`${message}:${data?.error}`)
+    }
+    const storage = {
+        baseDir: "/mem/oob",
+        throwOnError: true,
+        io: {
+            existsSync: () => false,
+            mkdir: async () => {},
+            readFile: async () => "",
+            writeFile: async () => {
+                calls.writes += 1
+                throw undefined
+            },
+            readdir: async () => [],
+        },
+    } satisfies StorageOptions
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: testLogger,
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+    const session = {
+        async create() {
+            return { id: "child-cleaned" }
+        },
+        async prompt() {},
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-cleaned",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+        async remove() {},
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(
+            async () => true,
+            () => {
+                calls.releases += 1
+            },
+        ),
+        storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "completed")
+    assert.equal(calls.writes, 1)
+    assert.equal(calls.releases, 1)
+    assert.ok(
+        debugEvents.includes("Failed to persist restored manual mode:undefined"),
+        "the cleanup save failure must be logged best-effort",
+    )
 })
 
 test("a manual mode toggle while a worker is paused survives the run", async () => {

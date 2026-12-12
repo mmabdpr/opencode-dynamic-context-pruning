@@ -1,7 +1,7 @@
 // Must stay first: points persistence at a throwaway XDG data directory.
 import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -14,6 +14,7 @@ import type {
     OutOfBandToolHost,
     OobRun,
 } from "../lib/compress/oob"
+import { createOutOfBandRuntime, runOutOfBandAgent } from "../lib/compress/oob"
 import { OobLockedError, type OobLockHandle, type OobSessionLock } from "../lib/compress/oob-lock"
 import {
     createSessionState,
@@ -223,6 +224,24 @@ test("the RPC definition keeps existing methods and adds compress streaming", ()
     ])
 })
 
+test("RPC request schemas tolerate unknown keys like the legacy Zod inputs", () => {
+    // The legacy tool schemas stripped unknown properties; the portable JSON
+    // Schema migration must not turn that tolerance into a hard rejection for
+    // status, snapshot, manual, or the new compress request.
+    for (const method of ["status", "snapshot", "manual", "compress"] as const) {
+        const schema = rpc.methods[method].input as {
+            type?: string
+            additionalProperties?: boolean
+        }
+        assert.equal(schema.type, "object")
+        assert.equal(
+            schema.additionalProperties,
+            true,
+            `${method} input must accept unknown keys for client compatibility`,
+        )
+    }
+})
+
 test("normalizes timeout minutes to a Node-safe positive deadline", () => {
     assert.equal(normalizeTimeoutMinutes(undefined), 30)
     assert.equal(normalizeTimeoutMinutes(Number.NaN), 30)
@@ -315,6 +334,7 @@ test("run adapter binds the plugin runner, shared runtime, and held lock", async
         legacyFor: () => ({ execute: async () => "" }),
     } as OutOfBandToolHost
     let captured: OutOfBandAgentInput | undefined
+    const storage = { baseDir: "/mem/adapter" }
     const adapter = createOutOfBandRunAdapter({
         run: async (agentInput) => {
             captured = agentInput
@@ -324,6 +344,7 @@ test("run adapter binds the plugin runner, shared runtime, and held lock", async
         host,
         runtime,
         directory: "/project",
+        storage,
     })
     const rounds: Array<{ runId: string; childSessionID: string }> = []
     const lockCalls: LockCalls = { acquire: 0, release: 0, heartbeat: 0, held: true }
@@ -350,6 +371,7 @@ test("run adapter binds the plugin runner, shared runtime, and held lock", async
     assert.equal(captured?.instruction, "go")
     assert.equal(captured?.timeoutMs, 1234)
     assert.equal(captured?.lock, runInput.lock)
+    assert.equal(captured?.storage, storage)
     assert.equal(captured?.host.runtime.runs, runtime.runs)
 
     captured?.host.runtime.register({
@@ -588,18 +610,85 @@ test("an unexpected lock acquisition error fails the request", async () => {
 })
 
 test("timeout and budget return partial results instead of errors", async () => {
-    for (const stopped of ["timeout", "budget"] as const) {
-        const h = harness({
-            run: async () => result({ stopped, after: 90 }),
-        })
-        const output = (await h.handler(input(), failWith)) as CompressResult
+    const budget = harness({ run: async () => result({ stopped: "budget", after: 90 }) })
+    const budgetOutput = (await budget.handler(input(), failWith)) as CompressResult
+    assert.equal(budgetOutput.stopped, "budget")
+    assert.equal(budgetOutput.after, 90)
+    assert.equal(budget.calls.persist, 1)
+    assert.equal(budget.lockCalls.release, 1)
 
-        assert.equal(output.stopped, stopped)
-        assert.equal(output.after, 90)
-        assert.equal(h.calls.persist, 1)
-        assert.equal(h.lockCalls.release, 1)
-        assert.equal(h.events.at(-1)?.name, "compressResult")
+    // A stalled prompt must be bounded by the runner's wall clock. The old
+    // runner created its timeout race only after session.prompt resolved, so a
+    // never-settling submission stranded the RPC request and the lock.
+    const runtime = createOutOfBandRuntime()
+    const storage = memoryStorage()
+    const sessionCalls = { prompts: 0, interrupts: 0, removals: 0 }
+    const stalledSession = {
+        async create() {
+            return { id: "child-stalled" }
+        },
+        prompt() {
+            sessionCalls.prompts += 1
+            return new Promise(() => {})
+        },
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-stalled",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {
+            sessionCalls.interrupts += 1
+        },
+        async remove() {
+            sessionCalls.removals += 1
+        },
     }
+    let h: ReturnType<typeof harness>
+    const host: OutOfBandToolHost = {
+        config: {
+            compress: { outOfBandMaxChunks: 1 },
+            experimental: { allowSubAgents: false },
+        } as unknown as PluginConfig,
+        logger: {
+            info() {},
+            debug() {},
+            warn() {},
+            error() {},
+            saveContext: async () => {},
+        } as any,
+        runtime,
+        loadTarget: async () => ({ state: h.state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    h = harness({
+        run: createOutOfBandRunAdapter({
+            run: runOutOfBandAgent,
+            session: stalledSession as unknown as OutOfBandSessionApi,
+            host,
+            runtime,
+            directory: "/project",
+            storage: storage.storage,
+        }),
+    })
+
+    const output = (await h.handler(input({ timeoutMinutes: 0.001 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.rounds, 1)
+    assert.equal(sessionCalls.prompts, 1)
+    assert.equal(sessionCalls.interrupts, 1)
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal(h.calls.persist, 1)
+    assert.ok(storage.files.size > 0, "the runner cleanup must use the injected storage")
+    assert.equal(h.events.at(-1)?.name, "compressResult")
 })
 
 test("run failures emit an error and release the lock", async () => {
@@ -1049,6 +1138,18 @@ test("the registered compress handler runs end to end and keeps raw text off the
         const stateFile = join("/mem/dcp", `${sessionID}.json`)
         const persistedBefore = h.memory.files.get(stateFile)
         assert.ok(persistedBefore)
+        assert.equal(JSON.parse(persistedBefore).manualMode, false)
+        // The real runner's cleanup save must go through the injected storage,
+        // not the filesystem adapter resolved from XDG_DATA_HOME.
+        const realStateFile = join(
+            process.env.XDG_DATA_HOME ?? "",
+            "opencode",
+            "storage",
+            "plugin",
+            "dcp",
+            `${sessionID}.json`,
+        )
+        assert.equal(existsSync(realStateFile), false)
 
         // A real user turn plus a completed compaction would make the
         // write-capable loader reset and save. The dry-run planner must not.
@@ -1113,6 +1214,107 @@ test("the registered compress handler runs end to end and keeps raw text off the
         assert.equal(h.created.length, createdBefore)
         assert.equal(h.agentGets(), agentGetsBefore)
         assert.equal(h.memory.writes.length, writesBefore)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a target that moves before the runner reload fails without saving either state", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_runner_reload_move"
+    const record: FakeSessionInfo = {
+        id: sessionID,
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+        location: { directory, workspaceID: "ws-1" },
+        permissions: [],
+    }
+    const attempts: number[] = []
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([[sessionID, record]]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        // verifyTarget (0), the RPC loader (1), the subagent state lookup (2),
+        // the handler's session refresh (3), and the runner's initial load (4)
+        // see the original record; the runner's first reload (5) sees the
+        // session after it moved to another directory.
+        getSession: (id, attempt) => {
+            if (id !== sessionID) return undefined
+            attempts.push(attempt)
+            return attempt >= 5
+                ? {
+                      ...record,
+                      location: { directory: join(directory, "moved"), workspaceID: "ws-1" },
+                  }
+                : record
+        },
+    })
+    const cleanup = await setup(h.ctx as any, { storage: h.storage, lock: h.lock })
+    try {
+        const writesBefore = h.memory.writes.length
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.ok(attempts.includes(5), "the runner reload must be the lookup that moved")
+        assert.ok(!attempts.includes(6), "the move must be observed on the first reload")
+        assert.ok(h.agentGets() > 0, "the handler's write-capable load must have succeeded")
+        assert.equal(output.type, "runFailed")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.equal(h.created.length, 0)
+        assert.deepEqual(h.prompts, [])
+        assert.ok(!h.events.some((event) => event.name === "compressRound"))
+        assert.equal(h.events.at(-1)?.data.code, "run-failed")
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+        assert.equal(h.memory.writes.length, writesBefore)
+        assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a real run falls back to the assistant agent when the session has none", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_real_agent_fallback"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      {
+                          id: "asst-fallback",
+                          type: "assistant",
+                          agent: "fallback",
+                          time: { created: 1 },
+                          content: [],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    })
+    const cleanup = await setup(h.ctx as any, { storage: h.storage, lock: h.lock })
+    try {
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.equal(output.stopped, "completed")
+        assert.equal(h.created.length, 1)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
     } finally {
         await cleanup?.()
     }
@@ -1332,7 +1534,7 @@ test("a failed production save reports the typed persistence failure", async () 
             },
         },
     }
-    const cleanup = await setup(h.ctx as any, { storage })
+    const cleanup = await setup(h.ctx as any, { storage, lock: h.lock })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
 
@@ -1345,6 +1547,8 @@ test("a failed production save reports the typed persistence failure", async () 
         assert.ok(!JSON.stringify(h.events).includes("super-secret"))
         assert.equal(h.created.length, 1)
         assert.deepEqual(h.removed, h.created)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
     } finally {
         await cleanup?.()
     }

@@ -13,11 +13,25 @@ const object = (properties: Record<string, unknown>, required?: string[]) =>
         additionalProperties: false,
     }) as const satisfies Rpc.PortableValueSchema
 
+/**
+ * Request schemas accept unknown keys. The legacy Zod objects stripped extra
+ * properties instead of rejecting the request, and older/newer clients may
+ * send fields this plugin does not know yet.
+ */
+const inputObject = (properties: Record<string, unknown>, required?: string[]) =>
+    ({
+        type: "object",
+        properties,
+        ...(required ? { required } : {}),
+        additionalProperties: true,
+    }) as const satisfies Rpc.PortableValueSchema
+
 const string = { type: "string" } as const satisfies Rpc.PortableValueSchema
 const number = { type: "number" } as const satisfies Rpc.PortableValueSchema
 const boolean = { type: "boolean" } as const satisfies Rpc.PortableValueSchema
 
 const sessionID = object({ sessionID: string }, ["sessionID"])
+const sessionIDInput = inputObject({ sessionID: string }, ["sessionID"])
 
 const stats = object(
     {
@@ -84,7 +98,7 @@ const context = object(
 )
 
 /** Request to run an out-of-band compression inside the plugin process. */
-export const compressInput = object(
+export const compressInput = inputObject(
     {
         sessionID: string,
         instruction: string,
@@ -233,7 +247,7 @@ export const rpc = {
     id: "dcp",
     methods: {
         status: {
-            input: object({}),
+            input: inputObject({}),
             output: object(
                 {
                     enabled: boolean,
@@ -244,7 +258,7 @@ export const rpc = {
             ),
         },
         snapshot: {
-            input: sessionID,
+            input: sessionIDInput,
             output: object(
                 {
                     manualMode: boolean,
@@ -257,7 +271,7 @@ export const rpc = {
             ),
         },
         manual: {
-            input: object({ sessionID: string, enabled: boolean }, ["sessionID", "enabled"]),
+            input: inputObject({ sessionID: string, enabled: boolean }, ["sessionID", "enabled"]),
             output: object({}),
         },
         compress: {

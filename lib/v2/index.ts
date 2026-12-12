@@ -43,6 +43,7 @@ import {
     DCP_NOTICE_PREFIX,
     isolateOutOfBandTools,
     notifyOverLimit as notifyOutOfBandOverLimit,
+    OobTargetLocationError,
     removeDcpNotices,
     runOutOfBandAgent,
     type OutOfBandResult,
@@ -308,15 +309,19 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     }): void {
         const target = session.location
         if (!target || target.directory !== ctx.location.directory) {
-            throw new Error("The target session is outside this plugin's workspace directory.")
+            throw new OobTargetLocationError(
+                "The target session is outside this plugin's workspace directory.",
+            )
         }
         const targetWorkspace = target.workspaceID
         const pluginWorkspace = ctx.location.workspaceID
         if (!targetWorkspace || !pluginWorkspace) {
-            throw new Error("The target session workspace is unknown; refusing to compress it.")
+            throw new OobTargetLocationError(
+                "The target session workspace is unknown; refusing to compress it.",
+            )
         }
         if (targetWorkspace !== pluginWorkspace) {
-            throw new Error("The target session belongs to a different workspace.")
+            throw new OobTargetLocationError("The target session belongs to a different workspace.")
         }
     }
 
@@ -822,6 +827,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             host: oobHost,
             runtime: oobRuntime,
             directory: ctx.location.directory,
+            storage: options.storage,
         }),
     })
     const registration = await ctx.rpc.register(rpc, {

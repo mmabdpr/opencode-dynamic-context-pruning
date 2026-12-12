@@ -3,6 +3,7 @@ import { compressPermission } from "../compress-permission"
 import {
     OOB_DEFAULT_INSTRUCTION,
     OOB_WALL_CLOCK_MS,
+    OobTargetLocationError,
     projectContextTokens,
     type OutOfBandAgentInput,
     type OutOfBandResult,
@@ -11,7 +12,7 @@ import {
     type OutOfBandToolHost,
 } from "../compress/oob"
 import { isOobLockedError, type OobLockHandle, type OobSessionLock } from "../compress/oob-lock"
-import type { SessionState, WithParts } from "../state"
+import type { SessionState, StorageOptions, WithParts } from "../state"
 import type {
     CompressErrorEvent,
     CompressInput,
@@ -94,6 +95,8 @@ export interface OutOfBandRunAdapterDeps {
     host: OutOfBandToolHost
     runtime: OutOfBandRuntime
     directory: string
+    /** Persistence seam for the runner's cleanup save. */
+    storage?: StorageOptions
 }
 
 /**
@@ -120,6 +123,7 @@ export function createOutOfBandRunAdapter(
             lock: input.lock,
             onChildSessionCreated: input.onChildSessionCreated,
             onChildSessionRemoved: input.onChildSessionRemoved,
+            storage: deps.storage,
             // The RPC channel owns the outcome and error reporting. The legacy
             // synthetic notice carries raw error text and the worker report
             // into the public transcript, so RPC-driven runs suppress it.
@@ -402,6 +406,19 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                         "already-running",
                         message,
                         "alreadyRunning",
+                    )
+                }
+                if (error instanceof OobTargetLocationError) {
+                    // The target left this workspace before the run started. Its
+                    // state belongs to another plugin process, so the caller
+                    // must not persist this process's state either.
+                    return reportFailure(
+                        deps.emit,
+                        fail,
+                        sessionID,
+                        "run-failed",
+                        COMPRESS_PUBLIC_ERRORS.loadFailed,
+                        "runFailed",
                     )
                 }
                 return reportFailure(
