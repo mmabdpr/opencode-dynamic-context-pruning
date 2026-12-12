@@ -39,7 +39,7 @@ import {
     type OobLockFileSystem,
     type OobSessionLock,
 } from "../lib/compress/oob-lock"
-import { runOobCommandWithLockNotice } from "../lib/v2/index"
+import { runOobCommandWithLockNotice, setup } from "../lib/v2/index"
 import { createCommandExecuteHandler } from "../lib/hooks"
 import { createV1CommandHost, registerV2CommandHost } from "../lib/v2/command-host"
 import { assignMessageRefs } from "../lib/message-ids"
@@ -4918,4 +4918,119 @@ test("persisting the bypass marker preserves a configured manual default", async
     assert.equal(preserved.manualMode, true, "an existing user setting must win over the marker")
     const loaded = await loadSessionState(sessionID, logger(), storage.storage)
     assert.equal(loaded?.manualMode, true)
+})
+
+function setupFallbackContext(directory: string) {
+    const handlers: Record<string, (input: unknown, context: unknown) => Promise<unknown>> = {}
+    const tools = new Map<string, unknown>()
+    const commands = new Map<string, unknown>()
+    const ctx = {
+        location: { directory },
+        model: {
+            transform: async (callback: (editor: { list(): unknown[] }) => void) => {
+                callback({ list: () => [] })
+                return { dispose: async () => {} }
+            },
+        },
+        session: {
+            hook: async () => ({ dispose: async () => {} }),
+            get: async () => ({ id: "ses_default_lock" }),
+            context: async () => [],
+            create: async () => ({ id: "ses_default_lock_child" }),
+            prompt: async () => {},
+            wait: async () => {},
+            synthetic: async () => {},
+            interrupt: async () => {},
+        },
+        agent: { get: async () => ({ data: {} }) },
+        tool: {
+            transform: async (
+                callback: (editor: { add(entry: { name: string }): void }) => void,
+            ) => {
+                callback({ add: (entry) => tools.set(entry.name, entry) })
+                return { dispose: async () => {} }
+            },
+        },
+        command: {
+            transform: async (
+                callback: (editor: { add(entry: { name: string }): void }) => void,
+            ) => {
+                callback({ add: (entry) => commands.set(entry.name, entry) })
+                return { dispose: async () => {} }
+            },
+        },
+        rpc: {
+            register: async (_definition: unknown, registered: typeof handlers) => {
+                Object.assign(handlers, registered)
+                return { events: { emit: async () => {} }, dispose: async () => {} }
+            },
+        },
+    }
+    return { ctx, handlers, tools, commands }
+}
+
+function setupFallbackConfig() {
+    const files = new Map<string, string>()
+    const dirs = new Set<string>()
+    return {
+        env: {},
+        homeDir: "/mem/setup-home",
+        exists: (path: string) => files.has(path) || dirs.has(path),
+        stat: () => ({ isDirectory: () => true }),
+        mkdir: (path: string) => {
+            dirs.add(path)
+        },
+        readFile: (path: string) => {
+            const content = files.get(path)
+            if (content === undefined) throw new Error(`ENOENT: ${path}`)
+            return content
+        },
+        writeFile: (path: string, content: string) => {
+            files.set(path, content)
+        },
+        schedule: () => {},
+        parseJson: (text: string) => JSON.parse(text),
+    }
+}
+
+function setupFallbackPrompts() {
+    const files = new Map<string, string>()
+    const dirs = new Set<string>()
+    return {
+        fileSystem: {
+            existsSync: (path: string) => files.has(path) || dirs.has(path),
+            statSync: () => ({ isDirectory: () => true }),
+            readFileSync: (path: string) => {
+                const content = files.get(path)
+                if (content === undefined) throw new Error(`ENOENT: ${path}`)
+                return content
+            },
+            writeFileSync: (path: string, content: string) => {
+                files.set(path, content)
+            },
+            mkdirSync: (path: string) => {
+                dirs.add(path)
+            },
+        },
+        environment: { get: () => undefined, homedir: () => "/mem/setup-home" },
+    }
+}
+
+test("setup constructs its default shared lock when the host injects none", async () => {
+    // The host calls setup without a lock. Constructing the default lock must
+    // stay lazy: registration may not acquire it or touch the filesystem.
+    const harness = setupFallbackContext("/mem/setup-lock")
+    const storage = memoryStorage()
+    const cleanup = await setup(harness.ctx as any, {
+        storage: storage.storage,
+        config: setupFallbackConfig(),
+        prompts: setupFallbackPrompts(),
+    })
+    try {
+        assert.ok(harness.handlers.compress, "the compress RPC handler is registered")
+        assert.ok(harness.tools.has("compress"), "the compress tool is registered")
+        assert.deepEqual(storage.writes, [], "registration must not persist state")
+    } finally {
+        await cleanup?.()
+    }
 })
