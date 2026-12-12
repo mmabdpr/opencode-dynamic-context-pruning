@@ -102,3 +102,10 @@ test("matchesGlob rejects an empty pattern and handles regex metacharacters", ()
     assert.equal(matchesGlob("src/a+b(1).ts", "src/a+b(1).ts"), true)
     assert.equal(matchesGlob("src/axb1.ts", "src/a+b(1).ts"), false)
 })
+
+test("matchesGlob supports single-character wildcards that stop at separators", () => {
+    assert.equal(matchesGlob("a.ts", "?.ts"), true)
+    assert.equal(matchesGlob("ab.ts", "?.ts"), false)
+    assert.equal(matchesGlob("dir/a.ts", "dir/?.ts"), true)
+    assert.equal(matchesGlob("dir/sub/a.ts", "dir/?.ts"), false)
+})

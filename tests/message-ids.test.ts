@@ -1,7 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { Logger } from "../lib/logger"
-import { assignMessageRefs } from "../lib/message-ids"
+import {
+    assignMessageRefs,
+    formatBlockRef,
+    formatMessageIdTag,
+    formatMessageRef,
+    parseBlockRef,
+    parseBoundaryId,
+    parseMessageRef,
+} from "../lib/message-ids"
 import { checkSession, createSessionState, type WithParts } from "../lib/state"
 
 function textPart(messageID: string, sessionID: string, id: string, text: string) {
@@ -111,4 +119,201 @@ test("checkSession ignores failed native compaction summaries", async () => {
         assert.equal(state.messageIds.byRef.get("m0001"), "old-message")
         assert.equal(state.messageIds.nextRef, 2)
     }
+})
+
+test("message and block refs validate bounds and formats", () => {
+    assert.equal(formatMessageRef(1), "m0001")
+    assert.equal(formatMessageRef(9999), "m9999")
+    assert.equal(formatMessageRef(1, "compact"), "@1@")
+    assert.throws(() => formatMessageRef(0), /out of bounds/)
+    assert.throws(() => formatMessageRef(1.5), /out of bounds/)
+    assert.throws(() => formatMessageRef(10000), /out of bounds/)
+
+    assert.equal(formatBlockRef(1), "b1")
+    assert.equal(formatBlockRef(2, "compact"), "@b2@")
+    assert.throws(() => formatBlockRef(0), /Invalid block ID/)
+    assert.throws(() => formatBlockRef(1.5), /Invalid block ID/)
+})
+
+test("parseMessageRef accepts both formats and rejects out-of-range refs", () => {
+    assert.equal(parseMessageRef("m0001"), 1)
+    assert.equal(parseMessageRef(" M9999 "), 9999)
+    assert.equal(parseMessageRef("m0000"), null)
+    assert.equal(parseMessageRef("nope"), null)
+
+    assert.equal(parseMessageRef("@4@", "compact"), 4)
+    assert.equal(parseMessageRef("@0@", "compact"), null)
+    assert.equal(parseMessageRef("@99999999999999999999@", "compact"), null)
+    assert.equal(parseMessageRef("m0001", "compact"), null)
+})
+
+test("parseBlockRef accepts both formats", () => {
+    assert.equal(parseBlockRef("b1"), 1)
+    assert.equal(parseBlockRef(" B12 "), 12)
+    assert.equal(parseBlockRef("b0"), null)
+    assert.equal(parseBlockRef("nope"), null)
+    assert.equal(parseBlockRef("@b3@", "compact"), 3)
+    assert.equal(parseBlockRef("@b0@", "compact"), null)
+    assert.equal(parseBlockRef("@b99999999999999999999@", "compact"), null)
+})
+
+test("parseBoundaryId distinguishes message and block refs", () => {
+    assert.deepEqual(parseBoundaryId("m0002"), {
+        kind: "message",
+        ref: "m0002",
+        index: 2,
+    })
+    assert.deepEqual(parseBoundaryId("b7"), {
+        kind: "compressed-block",
+        ref: "b7",
+        blockId: 7,
+    })
+    assert.deepEqual(parseBoundaryId("@3@", "compact"), {
+        kind: "message",
+        ref: "@3@",
+        index: 3,
+    })
+    assert.deepEqual(parseBoundaryId("@b8@", "compact"), {
+        kind: "compressed-block",
+        ref: "@b8@",
+        blockId: 8,
+    })
+    assert.equal(parseBoundaryId("nope"), null)
+})
+
+test("formatMessageIdTag renders XML and compact tags", () => {
+    assert.equal(formatMessageIdTag("m0001"), "\n<dcp-message-id>m0001</dcp-message-id>")
+    assert.equal(
+        formatMessageIdTag("m0001", { b: "2", a: `x&"<>`, empty: "", bad: 1 as any, "  ": "y" }),
+        '\n<dcp-message-id a="x&amp;&quot;&lt;&gt;" b="2">m0001</dcp-message-id>',
+    )
+    assert.equal(formatMessageIdTag("@1@", undefined, "compact"), "\n@1@")
+    assert.equal(formatMessageIdTag("@1@", { priority: "high" }, "compact"), "\n@1@ [high]")
+    assert.equal(formatMessageIdTag("BLOCKED", undefined, "compact"), "\n@blocked@")
+})
+
+test("assignMessageRefs skips ignored messages and subagent prompts", () => {
+    const sessionID = "ses_message_ids_skip"
+    const state = createSessionState()
+    state.sessionId = sessionID
+    state.isSubAgent = true
+
+    const messages: WithParts[] = [
+        {
+            info: {
+                id: "ignored-user",
+                role: "user",
+                sessionID,
+                time: { created: 1 },
+            } as WithParts["info"],
+            parts: [],
+        },
+        {
+            info: {
+                id: "subagent-prompt",
+                role: "user",
+                sessionID,
+                time: { created: 2 },
+            } as WithParts["info"],
+            parts: [textPart("subagent-prompt", sessionID, "part-1", "prompt")],
+        },
+        {
+            info: {
+                id: "subagent-second",
+                role: "user",
+                sessionID,
+                time: { created: 3 },
+            } as WithParts["info"],
+            parts: [textPart("subagent-second", sessionID, "part-2", "second")],
+        },
+    ]
+
+    assert.equal(assignMessageRefs(state, messages), 1)
+    assert.equal(state.messageIds.byRawId.has("ignored-user"), false)
+    assert.equal(state.messageIds.byRawId.has("subagent-prompt"), false)
+    assert.equal(state.messageIds.byRawId.get("subagent-second"), "m0001")
+})
+
+test("assignMessageRefs skips empty ids and repairs mismatched refs", () => {
+    const sessionID = "ses_message_ids_repair"
+    const state = createSessionState()
+    state.sessionId = sessionID
+    state.messageIds.byRawId.set("existing", "m0001")
+    state.messageIds.byRef.set("m0001", "someone-else")
+
+    const messages: WithParts[] = [
+        {
+            info: { id: "", role: "user", sessionID } as WithParts["info"],
+            parts: [textPart("", sessionID, "part-empty", "empty id")],
+        },
+        {
+            info: { id: "existing", role: "user", sessionID } as WithParts["info"],
+            parts: [textPart("existing", sessionID, "part-existing", "existing")],
+        },
+    ]
+
+    assert.equal(assignMessageRefs(state, messages), 0)
+    assert.equal(state.messageIds.byRef.get("m0001"), "existing")
+})
+
+test("assignMessageRefs restarts from a non-integer nextRef", () => {
+    const sessionID = "ses_message_ids_next_ref"
+    const state = createSessionState()
+    state.sessionId = sessionID
+    state.messageIds.nextRef = Number.NaN
+
+    const messages: WithParts[] = [
+        {
+            info: {
+                id: "new-message",
+                role: "user",
+                sessionID,
+                time: { created: 1 },
+            } as WithParts["info"],
+            parts: [textPart("new-message", sessionID, "part-new", "new")],
+        },
+    ]
+
+    assert.equal(assignMessageRefs(state, messages), 1)
+    assert.equal(state.messageIds.byRawId.get("new-message"), "m0001")
+})
+
+test("assignMessageRefs allocates compact refs when configured", () => {
+    const sessionID = "ses_message_ids_compact"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+
+    const messages: WithParts[] = [
+        {
+            info: {
+                id: "compact-message",
+                role: "user",
+                sessionID,
+                time: { created: 1 },
+            } as WithParts["info"],
+            parts: [textPart("compact-message", sessionID, "part-compact", "compact")],
+        },
+    ]
+
+    assert.equal(assignMessageRefs(state, messages), 1)
+    assert.equal(state.messageIds.byRawId.get("compact-message"), "@1@")
+    assert.equal(state.messageIds.nextRef, 2)
+})
+
+test("assignMessageRefs throws when the XML alias space is exhausted", () => {
+    const sessionID = "ses_message_ids_capacity"
+    const state = createSessionState()
+    state.sessionId = sessionID
+    state.messageIds.nextRef = 9999
+    state.messageIds.byRef.set("m9999", "taken")
+
+    const messages: WithParts[] = [
+        {
+            info: { id: "overflow", role: "user", sessionID } as WithParts["info"],
+            parts: [textPart("overflow", sessionID, "part-overflow", "overflow")],
+        },
+    ]
+
+    assert.throws(() => assignMessageRefs(state, messages), /alias capacity exceeded/)
+    assert.equal(state.messageIds.byRawId.has("overflow"), false)
 })

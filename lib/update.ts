@@ -1,4 +1,4 @@
-import { readFile, rm } from "node:fs/promises"
+import { readFile as fsReadFile, rm as fsRm } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -13,28 +13,47 @@ export interface AutoUpdateContext {
     }
 }
 
+export interface UpdateDependencies {
+    readFile?: (path: string, encoding: "utf-8") => Promise<string>
+    rm?: (path: string, options: { recursive: true; force: true }) => Promise<void>
+    fetch?: typeof fetch
+    moduleUrl?: string
+    packageName?: string
+    setTimeout?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>
+    clearTimeout?: (handle: ReturnType<typeof setTimeout>) => void
+    check?: (signal: AbortSignal) => Promise<UpdateResult>
+}
+
 type PackageJson = {
     name?: string
     version?: string
     dependencies?: Record<string, string>
 }
 
-type UpdateResult =
+export type UpdateResult =
     | { updated: true; name: string; current: string; latest: string }
     | { updated: false; error: "remove_failed"; name: string; current: string; latest: string }
     | { updated: false }
 
 const PACKAGE_NAME = "@tarquinen/opencode-dcp"
 
-export function startAutoUpdate(ctx: AutoUpdateContext, enabled: boolean): void {
+export function startAutoUpdate(
+    ctx: AutoUpdateContext,
+    enabled: boolean,
+    dependencies: UpdateDependencies = {},
+): void {
     if (!enabled) return
 
+    const setTimeoutFn = dependencies.setTimeout ?? setTimeout
+    const clearTimeoutFn = dependencies.clearTimeout ?? clearTimeout
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 10_000)
-    void checkAutoUpdate(controller.signal)
+    const timeout = setTimeoutFn(() => controller.abort(), 10_000)
+    const check =
+        dependencies.check ?? ((signal: AbortSignal) => checkAutoUpdate(signal, dependencies))
+    void check(controller.signal)
         .then((result) => {
             if (!result.updated) return
-            setTimeout(() => {
+            setTimeoutFn(() => {
                 ctx.client.tui.showToast({
                     body: {
                         title: "DCP update ready",
@@ -46,24 +65,28 @@ export function startAutoUpdate(ctx: AutoUpdateContext, enabled: boolean): void 
             }, 5000)
         })
         .catch(() => {})
-        .finally(() => clearTimeout(timeout))
+        .finally(() => clearTimeoutFn(timeout))
 }
 
-export async function checkAutoUpdate(signal: AbortSignal): Promise<UpdateResult> {
-    const packageDir = await findPackageDir(PACKAGE_NAME)
+export async function checkAutoUpdate(
+    signal: AbortSignal,
+    dependencies: UpdateDependencies = {},
+): Promise<UpdateResult> {
+    const packageDir = await findPackageDir(dependencies)
     if (!packageDir) return { updated: false }
 
-    const pkg = await readPackageJson(join(packageDir, "package.json"))
+    const pkg = await readPackageJson(join(packageDir, "package.json"), dependencies)
     if (!pkg?.name || !pkg.version) return { updated: false }
 
-    const latest = await fetchLatestVersion(pkg.name, signal)
+    const latest = await fetchLatestVersion(pkg.name, signal, dependencies)
     if (!latest || !isVersionNewer(latest, pkg.version)) return { updated: false }
 
-    const removeDir = await updateRemoveDir(packageDir, pkg.name)
+    const removeDir = await updateRemoveDir(packageDir, pkg.name, dependencies)
     if (!removeDir) return { updated: false }
 
     try {
-        await rm(removeDir, { recursive: true, force: true })
+        const remove = dependencies.rm ?? fsRm
+        await remove(removeDir, { recursive: true, force: true })
     } catch {
         return {
             updated: false,
@@ -77,11 +100,12 @@ export async function checkAutoUpdate(signal: AbortSignal): Promise<UpdateResult
     return { updated: true, name: pkg.name, current: pkg.version, latest }
 }
 
-async function findPackageDir(name: string) {
-    let dir = dirname(fileURLToPath(import.meta.url))
+async function findPackageDir(dependencies: UpdateDependencies) {
+    const packageName = dependencies.packageName ?? PACKAGE_NAME
+    let dir = dirname(fileURLToPath(dependencies.moduleUrl ?? import.meta.url))
     for (;;) {
-        const pkg = await readPackageJson(join(dir, "package.json"))
-        if (pkg?.name === name) return dir
+        const pkg = await readPackageJson(join(dir, "package.json"), dependencies)
+        if (pkg?.name === packageName) return dir
 
         const parent = dirname(dir)
         if (parent === dir) return undefined
@@ -89,7 +113,11 @@ async function findPackageDir(name: string) {
     }
 }
 
-export async function updateRemoveDir(packageDir: string, name: string) {
+export async function updateRemoveDir(
+    packageDir: string,
+    name: string,
+    dependencies: UpdateDependencies = {},
+) {
     const packageParent = dirname(packageDir)
     const nodeModulesDir = basename(packageParent).startsWith("@")
         ? dirname(packageParent)
@@ -97,7 +125,7 @@ export async function updateRemoveDir(packageDir: string, name: string) {
     if (basename(nodeModulesDir) !== "node_modules") return undefined
 
     const wrapperDir = dirname(nodeModulesDir)
-    const wrapperPkg = await readPackageJson(join(wrapperDir, "package.json"))
+    const wrapperPkg = await readPackageJson(join(wrapperDir, "package.json"), dependencies)
     const spec = wrapperSpec(wrapperDir, name) ?? wrapperPkg?.dependencies?.[name]
     if (!spec || !isAutoUpdatableSpec(spec)) return undefined
 
@@ -128,18 +156,31 @@ export function isAutoUpdatableSpec(spec: string) {
     return false
 }
 
-async function readPackageJson(path: string): Promise<PackageJson | undefined> {
+async function readPackageJson(
+    path: string,
+    dependencies: UpdateDependencies,
+): Promise<PackageJson | undefined> {
     try {
-        const data = JSON.parse(await readFile(path, "utf-8"))
+        const read = dependencies.readFile ?? fsReadFile
+        const data = JSON.parse(await read(path, "utf-8"))
         return data && typeof data === "object" ? (data as PackageJson) : undefined
     } catch {
         return undefined
     }
 }
 
-async function fetchLatestVersion(name: string, signal: AbortSignal) {
+export function resolveFetch(dependencies: UpdateDependencies = {}): typeof fetch {
+    return dependencies.fetch ?? fetch
+}
+
+async function fetchLatestVersion(
+    name: string,
+    signal: AbortSignal,
+    dependencies: UpdateDependencies,
+) {
     try {
-        const response = await fetch(
+        const fetchFn = resolveFetch(dependencies)
+        const response = await fetchFn(
             `https://registry.npmjs.org/${encodeURIComponent(name)}/latest`,
             {
                 signal,

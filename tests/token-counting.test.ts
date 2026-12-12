@@ -4,11 +4,13 @@ import type { WithParts } from "../lib/state"
 import {
     COMPACTED_TOOL_OUTPUT_PLACEHOLDER,
     countAllMessageTokens,
+    countMessageTextTokens,
     countTokens,
     countToolTokens,
     estimateTokensBatch,
     extractCompletedToolOutput,
     extractToolContent,
+    resolveGetTokenizer,
 } from "../lib/token-utils"
 import * as anthropicTokenizer from "@anthropic-ai/tokenizer"
 
@@ -192,4 +194,107 @@ test("countTokens matches the tokenizer package and stays fast across many calls
         countTokens(`tool output ${i} `.repeat(50))
     }
     assert.ok(performance.now() - start < 2000, "countTokens should reuse one tokenizer")
+})
+
+test("resolveGetTokenizer accepts direct and default-wrapped modules", () => {
+    const direct = () => ({ encode: () => [1] })
+    const wrapped = () => ({ encode: () => [2] })
+
+    assert.equal(resolveGetTokenizer({ getTokenizer: direct }), direct)
+    assert.equal(resolveGetTokenizer({ default: { getTokenizer: wrapped } }), wrapped)
+    assert.equal(resolveGetTokenizer({}), undefined)
+    assert.equal(resolveGetTokenizer({ default: {} }), undefined)
+})
+
+test("countTokens handles empty text and injected tokenizers", () => {
+    assert.equal(countTokens(""), 0)
+
+    const calls: Array<{ text: string; mode: string }> = []
+    const tokenizer = {
+        encode(text: string, mode: string) {
+            calls.push({ text, mode })
+            return new Array(text.length).fill(0)
+        },
+    }
+
+    assert.equal(countTokens("abc", tokenizer), 3)
+    assert.deepEqual(calls, [{ text: "abc", mode: "all" }])
+})
+
+test("countTokens normalizes text and falls back to a character estimate", () => {
+    const encoded: string[] = []
+    const tokenizer = {
+        encode(text: string) {
+            encoded.push(text)
+            return [1, 2]
+        },
+    }
+
+    assert.equal(countTokens("e\u0301", tokenizer), 2)
+    assert.equal(encoded[0], "\u00e9")
+
+    const throwing = {
+        encode() {
+            throw new Error("tokenizer unavailable")
+        },
+    }
+    assert.equal(countTokens("12345678", throwing), 2)
+})
+
+test("estimateTokensBatch returns zero for no texts and joins inputs", () => {
+    assert.equal(estimateTokensBatch([]), 0)
+    assert.equal(estimateTokensBatch(["hello"]), countTokens("hello"))
+    assert.equal(estimateTokensBatch(["hello", "world"]), countTokens("hello world"))
+})
+
+test("extractToolContent ignores non-tool parts", () => {
+    assert.deepEqual(extractToolContent({ type: "text", text: "hi" }), [])
+    assert.deepEqual(extractToolContent(undefined), [])
+})
+
+test("countMessageTextTokens counts only text parts", () => {
+    const message: WithParts = {
+        info: {
+            id: "msg-mixed",
+            role: "assistant",
+            sessionID: "ses_token_counting",
+            agent: "assistant",
+            time: { created: 1 },
+        } as WithParts["info"],
+        parts: [
+            { type: "text", text: "hello" } as any,
+            { type: "tool", tool: "read", state: { status: "completed", output: "out" } } as any,
+            { type: "text", text: "world" } as any,
+        ],
+    }
+
+    assert.equal(countMessageTextTokens(message), estimateTokensBatch(["hello", "world"]))
+    assert.equal(
+        countMessageTextTokens({
+            ...message,
+            parts: [{ type: "tool" } as any],
+        }),
+        0,
+    )
+    assert.equal(countMessageTextTokens({ ...message, parts: undefined as any }), 0)
+})
+
+test("countAllMessageTokens handles missing and mixed parts", () => {
+    const message: WithParts = {
+        info: {
+            id: "msg-mixed-all",
+            role: "assistant",
+            sessionID: "ses_token_counting",
+            agent: "assistant",
+            time: { created: 1 },
+        } as WithParts["info"],
+        parts: [
+            { type: "text", text: "hello" } as any,
+            { type: "tool", tool: "read", state: { status: "completed", output: "out" } } as any,
+        ],
+    }
+
+    assert.equal(countAllMessageTokens(message), estimateTokensBatch(["hello", "out"]))
+    assert.equal(countAllMessageTokens({ ...message, parts: undefined as any }), 0)
+    assert.equal(countAllMessageTokens({ ...message, parts: [{ type: "step-start" } as any] }), 0)
 })

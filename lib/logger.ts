@@ -1,21 +1,58 @@
-import { writeFile, mkdir } from "fs/promises"
-import { join } from "path"
-import { existsSync } from "fs"
-import { homedir } from "os"
+import { writeFile as fsWriteFile, mkdir as fsMkdir } from "fs/promises"
+import { join as pathJoin } from "path"
+import { existsSync as fsExistsSync } from "fs"
+import { homedir as osHomedir } from "os"
+
+type StackFrame = {
+    getFileName(): string | null | undefined
+}
+
+export interface LoggerDependencies {
+    env?: NodeJS.ProcessEnv
+    homedir?: () => string
+    existsSync?: (path: string) => boolean
+    mkdir?: (path: string, options: { recursive: true }) => Promise<unknown>
+    writeFile?: (path: string, data: string, options?: { flag: string }) => Promise<unknown>
+    now?: () => Date
+    captureStack?: () => StackFrame[]
+}
+
+function defaultCaptureStack(): StackFrame[] {
+    const originalPrepareStackTrace = Error.prepareStackTrace
+    const err = new Error()
+    Error.prepareStackTrace = (_, stack) => stack
+    const stack = err.stack as unknown as NodeJS.CallSite[]
+    Error.prepareStackTrace = originalPrepareStackTrace
+    return stack
+}
 
 export class Logger {
     private logDir: string
+    private env: NodeJS.ProcessEnv
+    private homedir: () => string
+    private existsSync: (path: string) => boolean
+    private mkdir: (path: string, options: { recursive: true }) => Promise<unknown>
+    private writeFile: (path: string, data: string, options?: { flag: string }) => Promise<unknown>
+    private now: () => Date
+    private captureStack: () => StackFrame[]
     public enabled: boolean
 
-    constructor(enabled: boolean) {
+    constructor(enabled: boolean, dependencies: LoggerDependencies = {}) {
         this.enabled = enabled
-        const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
-        this.logDir = join(configHome, "opencode", "logs", "dcp")
+        this.env = dependencies.env ?? process.env
+        this.homedir = dependencies.homedir ?? osHomedir
+        this.existsSync = dependencies.existsSync ?? fsExistsSync
+        this.mkdir = dependencies.mkdir ?? fsMkdir
+        this.writeFile = dependencies.writeFile ?? fsWriteFile
+        this.now = dependencies.now ?? (() => new Date())
+        this.captureStack = dependencies.captureStack ?? defaultCaptureStack
+        const configHome = this.env.XDG_CONFIG_HOME || pathJoin(this.homedir(), ".config")
+        this.logDir = pathJoin(configHome, "opencode", "logs", "dcp")
     }
 
     private async ensureLogDir() {
-        if (!existsSync(this.logDir)) {
-            await mkdir(this.logDir, { recursive: true })
+        if (!this.existsSync(this.logDir)) {
+            await this.mkdir(this.logDir, { recursive: true })
         }
     }
 
@@ -45,21 +82,16 @@ export class Logger {
     }
 
     private getCallerFile(skipFrames: number = 3): string {
-        const originalPrepareStackTrace = Error.prepareStackTrace
         try {
-            const err = new Error()
-            Error.prepareStackTrace = (_, stack) => stack
-            const stack = err.stack as unknown as NodeJS.CallSite[]
-            Error.prepareStackTrace = originalPrepareStackTrace
+            const stack = this.captureStack()
 
             // Skip specified number of frames to get to actual caller
             for (let i = skipFrames; i < stack.length; i++) {
                 const filename = stack[i]?.getFileName()
-                if (filename && !filename.includes("/logger.")) {
-                    // Extract just the filename without path and extension
-                    const match = filename.match(/([^/\\]+)\.[tj]s$/)
-                    return match ? match[1] : filename
-                }
+                if (!filename || filename.includes("/logger.")) continue
+                // Extract just the filename without path and extension
+                const match = filename.match(/([^/\\]+)\.[tj]s$/)
+                return match ? match[1]! : filename
             }
             return "unknown"
         } catch {
@@ -73,18 +105,18 @@ export class Logger {
         try {
             await this.ensureLogDir()
 
-            const timestamp = new Date().toISOString()
+            const timestamp = this.now().toISOString()
             const dataStr = this.formatData(data)
 
             const logLine = `${timestamp} ${level.padEnd(5)} ${component}: ${message}${dataStr ? " | " + dataStr : ""}\n`
 
-            const dailyLogDir = join(this.logDir, "daily")
-            if (!existsSync(dailyLogDir)) {
-                await mkdir(dailyLogDir, { recursive: true })
+            const dailyLogDir = pathJoin(this.logDir, "daily")
+            if (!this.existsSync(dailyLogDir)) {
+                await this.mkdir(dailyLogDir, { recursive: true })
             }
 
-            const logFile = join(dailyLogDir, `${new Date().toISOString().split("T")[0]}.log`)
-            await writeFile(logFile, logLine, { flag: "a" })
+            const logFile = pathJoin(dailyLogDir, `${this.now().toISOString().split("T")[0]}.log`)
+            await this.writeFile(logFile, logLine, { flag: "a" })
         } catch (error) {}
     }
 
@@ -210,17 +242,17 @@ export class Logger {
         if (!this.enabled) return
 
         try {
-            const contextDir = join(this.logDir, "context", sessionId)
-            if (!existsSync(contextDir)) {
-                await mkdir(contextDir, { recursive: true })
+            const contextDir = pathJoin(this.logDir, "context", sessionId)
+            if (!this.existsSync(contextDir)) {
+                await this.mkdir(contextDir, { recursive: true })
             }
 
             const minimized = this.minimizeForDebug(messages).filter(
                 (msg) => msg.parts && msg.parts.length > 0,
             )
-            const timestamp = new Date().toISOString().replace(/[:.]/g, "-")
-            const contextFile = join(contextDir, `${timestamp}.json`)
-            await writeFile(contextFile, JSON.stringify(minimized, null, 2))
+            const timestamp = this.now().toISOString().replace(/[:.]/g, "-")
+            const contextFile = pathJoin(contextDir, `${timestamp}.json`)
+            await this.writeFile(contextFile, JSON.stringify(minimized, null, 2))
         } catch (error) {}
     }
 }
