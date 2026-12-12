@@ -3,6 +3,7 @@ import test from "node:test"
 import {
     compressDisabledByOpencode,
     hasExplicitToolPermission,
+    permissionPatternMatches,
     resolveEffectiveCompressPermission,
 } from "../lib/host-permissions"
 
@@ -101,4 +102,60 @@ test("explicit permission detection works without Object.hasOwn", () => {
     } finally {
         Object.hasOwn = originalHasOwn
     }
+})
+
+test("missing permission config never disables compress", () => {
+    assert.equal(compressDisabledByOpencode(undefined), false)
+    assert.equal(compressDisabledByOpencode(undefined, { question: "allow" }), false)
+})
+
+test("non-action pattern entries are ignored when building rules", () => {
+    assert.equal(
+        compressDisabledByOpencode({
+            compress: {
+                "/tmp/*": "maybe" as unknown as "deny",
+            },
+        }),
+        false,
+    )
+})
+
+test("a permission key ending in a wildcard matches the bare tool name", () => {
+    assert.equal(compressDisabledByOpencode({ "compress *": "deny" }), true)
+    assert.equal(compressDisabledByOpencode({ "bash *": "deny" }), false)
+})
+
+test("base deny always wins without consulting host permissions", () => {
+    assert.equal(
+        resolveEffectiveCompressPermission("deny", {
+            global: { "*": "allow" },
+            agents: {},
+        }),
+        "deny",
+    )
+})
+
+test("permission resolution without an agent ignores agent config", () => {
+    assert.equal(
+        resolveEffectiveCompressPermission("ask", {
+            global: { "*": "allow" },
+            agents: { build: { "*": "deny" } },
+        }),
+        "ask",
+    )
+})
+
+test("hasExplicitToolPermission treats an undefined config as no permission", () => {
+    assert.equal(hasExplicitToolPermission(undefined, "compress"), false)
+})
+
+test("permission patterns are case-sensitive on posix platforms", () => {
+    assert.equal(permissionPatternMatches("compress", "COMPRESS", "linux"), false)
+    assert.equal(permissionPatternMatches("compress", "compress", "linux"), true)
+})
+
+test("permission patterns are case-insensitive on win32 and normalize separators", () => {
+    assert.equal(permissionPatternMatches("compress", "COMPRESS", "win32"), true)
+    assert.equal(permissionPatternMatches("dir/file", "dir\\file", "linux"), true)
+    assert.equal(permissionPatternMatches("dir/file", "dir?file", "linux"), true)
 })

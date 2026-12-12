@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "fs"
 import { join, dirname } from "path"
 import { homedir } from "os"
-import { parse } from "jsonc-parser/lib/esm/main.js"
+import { parse } from "jsonc-parser"
 
 export interface ConfigToastInput {
     body: { title: string; message: string; variant: "warning"; duration: number }
@@ -13,6 +13,43 @@ export interface ConfigContext {
         tui: {
             showToast(input: ConfigToastInput): unknown
         }
+    }
+}
+
+/**
+ * Overrides for the side effects config loading performs. Every field defaults
+ * to the real Node.js implementation so production callers keep the existing
+ * `getConfig(ctx)` signature, while unit tests inject fakes.
+ */
+export interface ConfigOptions {
+    env?: Record<string, string | undefined>
+    homeDir?: string
+    readFile?: (path: string) => string | Buffer
+    writeFile?: (path: string, content: string) => void
+    exists?: (path: string) => boolean
+    stat?: (path: string) => { isDirectory(): boolean }
+    mkdir?: (path: string, options?: { recursive?: boolean }) => void
+    schedule?: (callback: () => void, delay: number) => void
+    parseJson?: (
+        text: string,
+        errors: undefined,
+        options: { allowTrailingComma: boolean },
+    ) => unknown
+}
+
+type ConfigDependencies = Required<ConfigOptions>
+
+function resolveConfigOptions(options: ConfigOptions): ConfigDependencies {
+    return {
+        env: options.env ?? process.env,
+        homeDir: options.homeDir ?? homedir(),
+        readFile: options.readFile ?? readFileSync,
+        writeFile: options.writeFile ?? writeFileSync,
+        exists: options.exists ?? existsSync,
+        stat: options.stat ?? statSync,
+        mkdir: options.mkdir ?? mkdirSync,
+        schedule: options.schedule ?? setTimeout,
+        parseJson: options.parseJson ?? parse,
     }
 }
 
@@ -667,6 +704,7 @@ function showConfigWarnings(
     configPath: string,
     configData: Record<string, any>,
     isProject: boolean,
+    schedule: ConfigDependencies["schedule"],
 ): void {
     const invalidKeys = getInvalidConfigKeys(configData)
     const typeErrors = validateConfigTypes(configData)
@@ -693,7 +731,7 @@ function showConfigWarnings(
         }
     }
 
-    setTimeout(() => {
+    schedule(() => {
         try {
             ctx.client.tui.showToast({
                 body: {
@@ -760,17 +798,17 @@ const defaultConfig: PluginConfig = {
     },
 }
 
-const GLOBAL_CONFIG_DIR = process.env.XDG_CONFIG_HOME
-    ? join(process.env.XDG_CONFIG_HOME, "opencode")
-    : join(homedir(), ".config", "opencode")
-const GLOBAL_CONFIG_PATH_JSONC = join(GLOBAL_CONFIG_DIR, "dcp.jsonc")
-const GLOBAL_CONFIG_PATH_JSON = join(GLOBAL_CONFIG_DIR, "dcp.json")
+function getGlobalConfigDir(env: ConfigDependencies["env"], homeDir: string): string {
+    return env.XDG_CONFIG_HOME
+        ? join(env.XDG_CONFIG_HOME, "opencode")
+        : join(homeDir, ".config", "opencode")
+}
 
-function findOpencodeDir(startDir: string): string | null {
+function findOpencodeDir(startDir: string, deps: ConfigDependencies): string | null {
     let current = startDir
     while (current !== "/") {
         const candidate = join(current, ".opencode")
-        if (existsSync(candidate) && statSync(candidate).isDirectory()) {
+        if (deps.exists(candidate) && deps.stat(candidate).isDirectory()) {
             return candidate
         }
         const parent = dirname(current)
@@ -782,38 +820,44 @@ function findOpencodeDir(startDir: string): string | null {
     return null
 }
 
-function getConfigPaths(ctx?: ConfigContext): {
+function getConfigPaths(
+    ctx: ConfigContext | undefined,
+    deps: ConfigDependencies,
+): {
     global: string | null
     configDir: string | null
     project: string | null
 } {
-    const global = existsSync(GLOBAL_CONFIG_PATH_JSONC)
-        ? GLOBAL_CONFIG_PATH_JSONC
-        : existsSync(GLOBAL_CONFIG_PATH_JSON)
-          ? GLOBAL_CONFIG_PATH_JSON
+    const globalDir = getGlobalConfigDir(deps.env, deps.homeDir)
+    const globalJsonc = join(globalDir, "dcp.jsonc")
+    const globalJson = join(globalDir, "dcp.json")
+    const global = deps.exists(globalJsonc)
+        ? globalJsonc
+        : deps.exists(globalJson)
+          ? globalJson
           : null
 
     let configDir: string | null = null
-    const opencodeConfigDir = process.env.OPENCODE_CONFIG_DIR
+    const opencodeConfigDir = deps.env.OPENCODE_CONFIG_DIR
     if (opencodeConfigDir) {
         const configJsonc = join(opencodeConfigDir, "dcp.jsonc")
         const configJson = join(opencodeConfigDir, "dcp.json")
-        configDir = existsSync(configJsonc)
+        configDir = deps.exists(configJsonc)
             ? configJsonc
-            : existsSync(configJson)
+            : deps.exists(configJson)
               ? configJson
               : null
     }
 
     let project: string | null = null
     if (ctx?.directory) {
-        const opencodeDir = findOpencodeDir(ctx.directory)
+        const opencodeDir = findOpencodeDir(ctx.directory, deps)
         if (opencodeDir) {
             const projectJsonc = join(opencodeDir, "dcp.jsonc")
             const projectJson = join(opencodeDir, "dcp.json")
-            project = existsSync(projectJsonc)
+            project = deps.exists(projectJsonc)
                 ? projectJsonc
-                : existsSync(projectJson)
+                : deps.exists(projectJson)
                   ? projectJson
                   : null
         }
@@ -822,16 +866,17 @@ function getConfigPaths(ctx?: ConfigContext): {
     return { global, configDir, project }
 }
 
-function createDefaultConfig(): void {
-    if (!existsSync(GLOBAL_CONFIG_DIR)) {
-        mkdirSync(GLOBAL_CONFIG_DIR, { recursive: true })
+function createDefaultConfig(deps: ConfigDependencies): void {
+    const globalConfigDir = getGlobalConfigDir(deps.env, deps.homeDir)
+    if (!deps.exists(globalConfigDir)) {
+        deps.mkdir(globalConfigDir, { recursive: true })
     }
 
     const configContent = `{
   "$schema": "https://raw.githubusercontent.com/Opencode-DCP/opencode-dynamic-context-pruning/master/dcp.schema.json"
 }
 `
-    writeFileSync(GLOBAL_CONFIG_PATH_JSONC, configContent, "utf-8")
+    deps.writeFile(join(globalConfigDir, "dcp.jsonc"), configContent)
 }
 
 interface ConfigLoadResult {
@@ -839,20 +884,20 @@ interface ConfigLoadResult {
     parseError?: string
 }
 
-function loadConfigFile(configPath: string): ConfigLoadResult {
+function loadConfigFile(configPath: string, deps: ConfigDependencies): ConfigLoadResult {
     let fileContent = ""
     try {
-        fileContent = readFileSync(configPath, "utf-8")
+        fileContent = deps.readFile(configPath).toString()
     } catch {
         return { data: null }
     }
 
     try {
-        const parsed = parse(fileContent, undefined, { allowTrailingComma: true })
+        const parsed = deps.parseJson(fileContent, undefined, { allowTrailingComma: true })
         if (parsed === undefined || parsed === null) {
             return { data: null, parseError: "Config file is empty or invalid" }
         }
-        return { data: parsed }
+        return { data: parsed as Record<string, any> }
     } catch (error: any) {
         return { data: null, parseError: error.message || "Failed to parse config" }
     }
@@ -1012,8 +1057,13 @@ function mergeLayer(config: PluginConfig, data: Record<string, any>): PluginConf
     }
 }
 
-function scheduleParseWarning(ctx: ConfigContext, title: string, message: string): void {
-    setTimeout(() => {
+function scheduleParseWarning(
+    ctx: ConfigContext,
+    title: string,
+    message: string,
+    schedule: ConfigDependencies["schedule"],
+): void {
+    schedule(() => {
         try {
             ctx.client.tui.showToast({
                 body: {
@@ -1027,12 +1077,13 @@ function scheduleParseWarning(ctx: ConfigContext, title: string, message: string
     }, 7000)
 }
 
-export function getConfig(ctx: ConfigContext): PluginConfig {
+export function getConfig(ctx: ConfigContext, options: ConfigOptions = {}): PluginConfig {
+    const deps = resolveConfigOptions(options)
     let config = deepCloneConfig(defaultConfig)
-    const configPaths = getConfigPaths(ctx)
+    const configPaths = getConfigPaths(ctx, deps)
 
     if (!configPaths.global) {
-        createDefaultConfig()
+        createDefaultConfig(deps)
     }
 
     const layers: Array<{ path: string | null; name: string; isProject: boolean }> = [
@@ -1046,12 +1097,13 @@ export function getConfig(ctx: ConfigContext): PluginConfig {
             continue
         }
 
-        const result = loadConfigFile(layer.path)
+        const result = loadConfigFile(layer.path, deps)
         if (result.parseError) {
             scheduleParseWarning(
                 ctx,
                 `DCP: Invalid ${layer.name}`,
                 `${layer.path}\n${result.parseError}\nUsing previous/default values`,
+                deps.schedule,
             )
             continue
         }
@@ -1060,7 +1112,7 @@ export function getConfig(ctx: ConfigContext): PluginConfig {
             continue
         }
 
-        showConfigWarnings(ctx, layer.path, result.data, layer.isProject)
+        showConfigWarnings(ctx, layer.path, result.data, layer.isProject, deps.schedule)
         config = mergeLayer(config, result.data)
     }
 

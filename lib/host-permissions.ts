@@ -21,7 +21,7 @@ const findLastMatchingRule = (
 ): PermissionRule | undefined => {
     for (let index = rules.length - 1; index >= 0; index -= 1) {
         const rule = rules[index]
-        if (rule && predicate(rule)) {
+        if (predicate(rule)) {
             return rule
         }
     }
@@ -29,7 +29,7 @@ const findLastMatchingRule = (
     return undefined
 }
 
-const wildcardMatch = (value: string, pattern: string): boolean => {
+const wildcardMatch = (value: string, pattern: string, platform: string): boolean => {
     const normalizedValue = value.replaceAll("\\", "/")
     let escaped = pattern
         .replaceAll("\\", "/")
@@ -41,8 +41,20 @@ const wildcardMatch = (value: string, pattern: string): boolean => {
         escaped = escaped.slice(0, -3) + "( .*)?"
     }
 
-    const flags = process.platform === "win32" ? "si" : "s"
+    const flags = platform === "win32" ? "si" : "s"
     return new RegExp(`^${escaped}$`, flags).test(normalizedValue)
+}
+
+/**
+ * Match an opencode permission value against a permission pattern using the
+ * same wildcard semantics (and Windows case-insensitivity) as the host.
+ */
+export const permissionPatternMatches = (
+    value: string,
+    pattern: string,
+    platform: string = process.platform,
+): boolean => {
+    return wildcardMatch(value, pattern, platform)
 }
 
 const getPermissionRules = (permissionConfigs: PermissionConfig[]): PermissionRule[] => {
@@ -70,7 +82,7 @@ const getPermissionRules = (permissionConfigs: PermissionConfig[]): PermissionRu
 
 export const compressDisabledByOpencode = (...permissionConfigs: PermissionConfig[]): boolean => {
     const match = findLastMatchingRule(getPermissionRules(permissionConfigs), (rule) =>
-        wildcardMatch("compress", rule.permission),
+        permissionPatternMatches("compress", rule.permission),
     )
 
     return match?.pattern === "*" && match.action === "deny"
