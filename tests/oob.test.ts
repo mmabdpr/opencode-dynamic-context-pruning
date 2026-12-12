@@ -939,6 +939,21 @@ class MemoryLockFileSystem implements OobLockFileSystem {
         if (ino === undefined) throw this.error("ENOENT")
         return { mtimeMs: this.inodes.get(ino)!.mtimeMs, dev: 1, ino }
     }
+
+    async rename(from: string, to: string): Promise<void> {
+        const ino = this.paths.get(from)
+        if (ino === undefined) throw this.error("ENOENT")
+        this.paths.delete(to)
+        this.paths.delete(from)
+        this.paths.set(to, ino)
+    }
+
+    async link(from: string, to: string): Promise<void> {
+        const ino = this.paths.get(from)
+        if (ino === undefined) throw this.error("ENOENT")
+        if (this.paths.has(to)) throw this.error("EEXIST")
+        this.paths.set(to, ino)
+    }
 }
 
 let agentLockCounter = 0

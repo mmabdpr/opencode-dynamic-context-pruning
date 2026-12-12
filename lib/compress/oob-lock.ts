@@ -18,19 +18,24 @@ import { randomUUID } from "node:crypto"
  * Every mutation of an existing lock (takeover, release) is serialized by a
  * second exclusive file, `${lockPath}.reclaim`. A contender that cannot
  * create it fails closed; it never queues. Inside the mutex the lock is
- * re-read and re-stat'ed, so a decision taken from an earlier read can never
- * remove a lock another process acquired in the meantime.
+ * re-read and re-stat'ed. The removal itself is a `rename` to a claim name
+ * unique to this acquisition, followed by a re-read of the moved inode and a
+ * compare of dev/ino, owner runId token, and liveness. A successor that
+ * replaced the path between the read and the rename is therefore moved into
+ * the claim, detected, and restored with a no-clobber hard link instead of
+ * being unlinked. The same primitive removes an abandoned mutex and releases a
+ * live lock, so a paused contender can never delete the winner's generation.
  *
  * A lease is a freshness hint only; it never authorizes a takeover. Removing
  * an existing lock or mutex requires positive evidence that the recorded
- * same-host owner process is dead, and the evidence is re-read immediately
- * before the unlink: the file must still be the same inode, must still carry
- * the same owner runId token, and its pid must still probe dead. If any of
- * those changes between the read and the unlink, the mutation is aborted and
- * the acquisition fails closed. A hung but live owner therefore blocks the
- * session until it exits; that is the fail-closed reading of
- * one-run-per-session, and the lease never overrides a live owner. Pid reuse
- * is mitigated by requiring the runId token to match as well.
+ * same-host owner process is dead: its pid is a valid integer, the hostname
+ * matches, and the probe reports only `ESRCH` (an EPERM or ambiguous probe
+ * error fails closed). If any evidence changes between the read and the
+ * rename, the mutation is aborted and the acquisition fails closed. A hung but
+ * live owner therefore blocks the session until it exits; that is the
+ * fail-closed reading of one-run-per-session, and the lease never overrides a
+ * live owner. Pid reuse is mitigated by requiring the runId token to match as
+ * well.
  *
  * The mutex is crash-recoverable under the same rule: it carries the owner's
  * runId, pid, hostname and creation time, and is removed only when its
@@ -105,6 +110,14 @@ export interface OobLockFileSystem {
     open(path: string, flags: "wx"): Promise<OobLockFileHandle>
     unlink(path: string): Promise<void>
     stat(path: string): Promise<OobLockFileStat>
+    /**
+     * Atomic move. POSIX rename replaces the destination, so callers only use
+     * a claim name that is unique to their acquisition; nobody else can have
+     * moved the same source into that name.
+     */
+    rename(oldPath: string, newPath: string): Promise<void>
+    /** Atomic hard link; fails with EEXIST instead of replacing a successor. */
+    link(existingPath: string, newPath: string): Promise<void>
 }
 
 export interface OobLockOptions {
@@ -120,7 +133,8 @@ export interface OobLockOptions {
     /**
      * Process liveness probe. Returning false is the only positive evidence
      * that authorizes a takeover, and only for a same-host owner. Defaults to
-     * signal 0 (ESRCH means dead, EPERM means alive).
+     * signal 0: only `ESRCH` means dead; EPERM and every other probe error mean
+     * alive (fail closed).
      */
     isProcessAlive?: (pid: number) => boolean
     /** Environment lookup used for the default directory. */
@@ -263,6 +277,8 @@ const defaultFileSystem: OobLockFileSystem = {
     },
     unlink: (path) => fsPromises.unlink(path),
     stat: async (path) => nodeStat(await fsPromises.stat(path)),
+    rename: (oldPath, newPath) => fsPromises.rename(oldPath, newPath),
+    link: (existingPath, newPath) => fsPromises.link(existingPath, newPath),
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -285,15 +301,26 @@ function lockPathFor(directory: string, sessionID: string): string {
     return join(directory, `${encodeURIComponent(sessionID)}.lock`)
 }
 
+const MAX_PID = 2_147_483_647
+
+/**
+ * A pid is usable as dead-owner evidence only when it is a positive integer
+ * that fits the platform's int32 pid type. Anything else is invalid metadata:
+ * it is never stolen, because an unparseable probe result is not positive
+ * evidence of death.
+ */
+function isValidPid(pid: number): boolean {
+    return Number.isInteger(pid) && pid > 0 && pid <= MAX_PID
+}
+
 function defaultIsProcessAlive(pid: number): boolean {
-    if (pid <= 0) {
-        return false
-    }
     try {
         process.kill(pid, 0)
         return true
     } catch (error) {
-        return errorCode(error) === "EPERM"
+        // Only ESRCH is positive evidence of death. EPERM, an invalid pid, and
+        // every other probe failure leave the file intact and fail closed.
+        return errorCode(error) !== "ESRCH"
     }
 }
 
@@ -314,6 +341,7 @@ function toMetadata(value: unknown): OobLockMetadata | undefined {
         typeof record.sessionID !== "string" ||
         typeof record.runId !== "string" ||
         typeof record.pid !== "number" ||
+        !isValidPid(record.pid) ||
         typeof record.hostname !== "string" ||
         typeof record.startedAt !== "number" ||
         typeof record.heartbeatAt !== "number"
@@ -490,10 +518,19 @@ type LockVerdict =
 /**
  * The only positive proof that authorizes a takeover: the recorded owner is on
  * this host and its pid no longer exists. A lease expiry proves nothing and is
- * never consulted here.
+ * never consulted here. Invalid pids and probe failures are treated as live so
+ * the file is left intact.
  */
 function ownerIsDead(context: LockContext, metadata: OobLockMetadata): boolean {
-    return metadata.hostname === context.hostname && !context.isProcessAlive(metadata.pid)
+    if (metadata.hostname !== context.hostname || !isValidPid(metadata.pid)) {
+        return false
+    }
+    try {
+        return !context.isProcessAlive(metadata.pid)
+    } catch {
+        // An ambiguous probe failure is not positive evidence of death.
+        return false
+    }
 }
 
 /**
@@ -518,53 +555,33 @@ function judgeLock(context: LockContext, existing: ExistingFile): LockVerdict {
 }
 
 /**
- * Re-read the generation that authorized a takeover and require every piece of
- * evidence to be unchanged immediately before the unlink: same inode, same
- * owner runId token, and a pid that still probes dead on this host. The abort
- * signal is rechecked last, with no awaited work before the caller's unlink.
+ * Unique landing name for one moved generation. It is scoped to the acquiring
+ * run so two contenders that observed the same dead file can never read,
+ * verify, or restore each other's claim.
  */
-async function takeoverStillAuthorized(
-    context: LockContext,
-    path: string,
-    expectedMetadata: OobLockMetadata,
-    expectedStat: OobLockFileStat,
-    signal: AbortSignal,
-): Promise<boolean> {
-    const current = await inspectFile(context.fileSystem, path)
-    if (!current) {
-        return false
-    }
-    if (!sameInode(current.stat, expectedStat)) {
-        return false
-    }
-    if (!current.metadata) {
-        return false
-    }
-    if (current.metadata.runId !== expectedMetadata.runId) {
-        return false
-    }
-    if (!ownerIsDead(context, current.metadata)) {
-        return false
-    }
-    return !signal.aborted
+function claimPathFor(path: string, ownerRunId: string): string {
+    return `${path}.stale-${ownerRunId}`
 }
 
+type RemovalOutcome = "removed" | "changed" | "missing" | "aborted"
+
 /**
- * Remove a dead owner's mutex only while the path still names the exact inode,
- * token, and dead pid that were judged recoverable. A successor that replaced
- * it wins and is left in place.
+ * Re-link a moved generation without ever clobbering the path. `link` is the
+ * only atomic no-clobber publish POSIX offers: if a successor already occupies
+ * the path, EEXIST leaves it untouched and the moved inode is simply dropped
+ * from this claim (its owner observes the path loss on its next read).
  */
-async function removeStaleMutex(
-    context: LockContext,
-    metadata: OobLockMetadata,
-    stat: OobLockFileStat,
-    signal: AbortSignal,
-): Promise<void> {
-    if (!(await takeoverStillAuthorized(context, context.mutexPath, metadata, stat, signal))) {
-        return
+async function restoreClaim(context: LockContext, claimPath: string, path: string): Promise<void> {
+    try {
+        await context.fileSystem.link(claimPath, path)
+    } catch (error) {
+        const code = errorCode(error)
+        if (code !== "EEXIST" && code !== "ENOENT") {
+            throw error
+        }
     }
     try {
-        await context.fileSystem.unlink(context.mutexPath)
+        await context.fileSystem.unlink(claimPath)
     } catch (error) {
         if (errorCode(error) !== "ENOENT") {
             throw error
@@ -573,11 +590,75 @@ async function removeStaleMutex(
 }
 
 /**
+ * Remove exactly the generation that was inspected, atomically with respect to
+ * a successor. `rename` is the only POSIX operation that detaches a name
+ * without re-reading it, and the claim name is unique to this acquisition, so
+ * no other contender can move the same generation into it. The moved inode is
+ * then re-read and compared with the inspected inode, token, and owner state;
+ * a mismatch is a successor that replaced the path and is restored with a
+ * no-clobber link. The abort signal is rechecked synchronously in the caller's
+ * turn, with no awaited work before the rename.
+ */
+async function removeGeneration(
+    context: LockContext,
+    path: string,
+    expectedMetadata: OobLockMetadata | undefined,
+    expectedStat: OobLockFileStat,
+    ownerRunId: string,
+    signal: AbortSignal,
+    accept: (moved: ExistingFile) => boolean,
+): Promise<RemovalOutcome> {
+    const claimPath = claimPathFor(path, ownerRunId)
+    try {
+        await context.fileSystem.rename(path, claimPath)
+    } catch (error) {
+        if (errorCode(error) === "ENOENT") {
+            return "missing"
+        }
+        throw error
+    }
+
+    let moved: ExistingFile | undefined
+    try {
+        moved = await inspectFile(context.fileSystem, claimPath)
+    } catch (error) {
+        // The generation is detached; put it back before surfacing the read
+        // failure so a transient filesystem error cannot strand a live file.
+        await restoreClaim(context, claimPath, path)
+        throw error
+    }
+    if (
+        !moved ||
+        !sameInode(moved.stat, expectedStat) ||
+        (expectedMetadata !== undefined &&
+            (!moved.metadata || moved.metadata.runId !== expectedMetadata.runId)) ||
+        !accept(moved)
+    ) {
+        await restoreClaim(context, claimPath, path)
+        return "changed"
+    }
+    // The signal may have fired while the generation was being detached and
+    // verified; a caller that already gave up must not destroy the file.
+    if (signal.aborted) {
+        await restoreClaim(context, claimPath, path)
+        return "aborted"
+    }
+    try {
+        await context.fileSystem.unlink(claimPath)
+    } catch (error) {
+        if (errorCode(error) !== "ENOENT") {
+            throw error
+        }
+    }
+    return "removed"
+}
+
+/**
  * Create the reclaim mutex and return its inode generation. `wx` makes this an
  * atomic test-and-set: exactly one contender wins the right to inspect and
- * mutate the lock. If a crashed owner left a mutex behind, it is removed only
- * after the dead-owner evidence is re-verified and the create is retried once;
- * the caller's bounded retry loop handles further contention.
+ * mutate the lock. If a crashed owner left a mutex behind, it is detached into
+ * this acquisition's claim name and re-verified there; a live successor is
+ * restored and the caller fails closed instead of removing it.
  */
 async function enterMutex(
     context: LockContext,
@@ -604,7 +685,21 @@ async function enterMutex(
     if (signal.aborted) {
         return undefined
     }
-    await removeStaleMutex(context, metadata, existing.stat, signal)
+    const outcome = await removeGeneration(
+        context,
+        context.mutexPath,
+        metadata,
+        existing.stat,
+        owner.runId,
+        signal,
+        (moved) => !!moved.metadata && ownerIsDead(context, moved.metadata),
+    )
+    if (outcome !== "removed") {
+        return undefined
+    }
+    // Recheck after the awaited claim/restore: an abort delivered while the
+    // stale mutex was detached must not create a fresh guard for a caller that
+    // already gave up.
     if (signal.aborted) {
         return undefined
     }
@@ -634,9 +729,11 @@ async function mutexStillOwnedBy(
 
 /**
  * Remove the mutex only while the path still names the generation this
- * critical section acquired. The unlink is a release, so it runs even when a
- * caller's abort signal fired: leaving the mutex behind would block every
- * other contender until the mutex lease expired.
+ * critical section acquired. This is the explicit cleanup exception to the
+ * abort rule: disposal of an already-owned mutex runs even when a caller's
+ * abort signal fired, because leaving it behind would block every other
+ * contender until the mutex lease expired. It never removes a successor: both
+ * the inode and the captured mtime must still match.
  */
 async function leaveMutex(context: LockContext, generation: OobLockFileStat): Promise<void> {
     try {
@@ -692,28 +789,23 @@ async function reclaimStale(context: LockContext, owner: OobLockMetadata): Promi
                 verdict.holder,
             )
         }
-        if (
-            !(await takeoverStillAuthorized(
-                context,
-                context.lockPath,
-                verdict.metadata,
-                verdict.stat,
-                NEVER_ABORTED,
-            ))
-        ) {
-            throw new OobLockedError(
-                `An out-of-band compression lock changed while it was being reclaimed for session ${context.sessionID}.`,
-                context.sessionID,
-                context.lockPath,
-            )
+        const outcome = await removeGeneration(
+            context,
+            context.lockPath,
+            verdict.metadata,
+            verdict.stat,
+            owner.runId,
+            NEVER_ABORTED,
+            (moved) => !!moved.metadata && ownerIsDead(context, moved.metadata),
+        )
+        if (outcome === "removed" || outcome === "missing") {
+            return
         }
-        try {
-            await context.fileSystem.unlink(context.lockPath)
-        } catch (error) {
-            if (errorCode(error) !== "ENOENT") {
-                throw error
-            }
-        }
+        throw new OobLockedError(
+            `An out-of-band compression lock changed while it was being reclaimed for session ${context.sessionID}.`,
+            context.sessionID,
+            context.lockPath,
+        )
     } finally {
         await leaveMutex(context, generation)
     }
@@ -928,25 +1020,20 @@ function createHandle(
                         } catch {
                             return true
                         }
-                        const current = await statFile(fileSystem, lockPath)
-                        if (!current || !sameInode(current, ownedNow)) {
-                            // The path names a successor's inode or is gone:
-                            // fail closed and never unlink it.
-                            return true
-                        }
-                        // Re-verify immediately before the unlink: a successor
-                        // installed after the inode match above must survive.
-                        const confirmed = await statFile(fileSystem, lockPath)
-                        if (!confirmed || !sameInode(confirmed, ownedNow)) {
-                            return true
-                        }
-                        try {
-                            await fileSystem.unlink(lockPath)
-                        } catch (error) {
-                            if (errorCode(error) !== "ENOENT") {
-                                throw error
-                            }
-                        }
+                        // Detach the pathname atomically and verify the moved
+                        // inode before discarding it. A successor installed at
+                        // any point before the rename is restored with a
+                        // no-clobber link and survives; only this process's own
+                        // inode is ever unlinked.
+                        await removeGeneration(
+                            context,
+                            lockPath,
+                            undefined,
+                            ownedNow,
+                            metadata.runId,
+                            NEVER_ABORTED,
+                            () => true,
+                        )
                         return true
                     },
                     RELEASE_MUTEX_ATTEMPTS,
