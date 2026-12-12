@@ -47,6 +47,7 @@ import {
     type OutOfBandToolHost,
 } from "../compress/oob"
 import { createOobGate, isCompressionCommand } from "../compress/oob-guard"
+import { createOobSessionLock, isOobLockedError } from "../compress/oob-lock"
 import { rpc } from "./rpc"
 import { getPluginIdentity } from "../plugin-identity"
 import { registerV2CommandHost } from "./command-host"
@@ -99,6 +100,7 @@ export async function setup(ctx: Plugin.Context) {
         const historyIds = new Set(historyMessages.map((message) => message.info.id))
         return [...cached.filter((message) => !historyIds.has(message.info.id)), ...historyMessages]
     }
+    const oobLock = createOobSessionLock()
     const oobRuntime = createOutOfBandRuntime()
 
     async function isOutOfBandSession(sessionID: string): Promise<boolean> {
@@ -368,6 +370,7 @@ export async function setup(ctx: Plugin.Context) {
         config,
         logger,
         runtime: oobRuntime,
+        lock: oobLock,
         loadTarget: async (sessionID) => {
             const loaded = await load(sessionID)
             const params = getCurrentParams(loaded.state, loaded.messages, logger)
@@ -436,6 +439,17 @@ export async function setup(ctx: Plugin.Context) {
             })
             completed = !(result.stopped === "failed" && result.chunks === 0)
             return result
+        } catch (error) {
+            if (isOobLockedError(error)) {
+                await ctx.session.synthetic({
+                    sessionID: input.sessionID,
+                    text: `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`,
+                    description: "DCP command output",
+                    resume: false,
+                })
+                return
+            }
+            throw error
         } finally {
             entry.release(completed)
         }

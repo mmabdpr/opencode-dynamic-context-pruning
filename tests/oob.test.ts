@@ -4,6 +4,7 @@ import {
     applyRecompressedBlock,
     buildOutOfBandAgentPrompt,
     buildTranscript,
+    createOutOfBandRuntime,
     extractAssistantText,
     extractProtectedTail,
     isolateOutOfBandTools,
@@ -15,9 +16,16 @@ import {
     PROTECTED_CONTENT_HEADINGS,
     removeDcpNotices,
     resolveOutOfBandDecision,
+    runOutOfBandAgent,
     selectOutOfBandBlock,
     selectOutOfBandRange,
+    type OutOfBandToolHost,
 } from "../lib/compress/oob"
+import {
+    createOobSessionLock,
+    OobLockedError,
+    type OobLockFileSystem,
+} from "../lib/compress/oob-lock"
 import { createCommandExecuteHandler } from "../lib/hooks"
 import { createV1CommandHost, registerV2CommandHost } from "../lib/v2/command-host"
 import { assignMessageRefs } from "../lib/message-ids"
@@ -815,6 +823,219 @@ test("v1 command host routes out-of-band through the registered V2 host", async 
     } finally {
         registerV2CommandHost(directory, undefined)
     }
+})
+
+class MemoryLockFileSystem implements OobLockFileSystem {
+    files = new Map<string, string>()
+
+    async mkdir(): Promise<unknown> {
+        return undefined
+    }
+
+    async readFile(path: string): Promise<string> {
+        const value = this.files.get(path)
+        if (value === undefined) {
+            const error = new Error("ENOENT") as NodeJS.ErrnoException
+            error.code = "ENOENT"
+            throw error
+        }
+        return value
+    }
+
+    async writeFile(path: string, data: string, options?: { flag?: string }): Promise<unknown> {
+        if (options?.flag === "wx" && this.files.has(path)) {
+            const error = new Error("EEXIST") as NodeJS.ErrnoException
+            error.code = "EEXIST"
+            throw error
+        }
+        this.files.set(path, data)
+        return undefined
+    }
+
+    async unlink(path: string): Promise<void> {
+        if (!this.files.delete(path)) {
+            const error = new Error("ENOENT") as NodeJS.ErrnoException
+            error.code = "ENOENT"
+            throw error
+        }
+    }
+
+    async rename(from: string, to: string): Promise<void> {
+        const value = this.files.get(from)
+        if (value === undefined) {
+            const error = new Error("ENOENT") as NodeJS.ErrnoException
+            error.code = "ENOENT"
+            throw error
+        }
+        this.files.delete(from)
+        this.files.set(to, value)
+    }
+}
+
+let agentLockCounter = 0
+
+function agentLockTarget(options: { permission?: string } = {}) {
+    const sessionID = `ses_oob_lock_${Date.now()}_${agentLockCounter++}`
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = options.permission ?? "allow"
+    state.modelContextLimit = 100_000
+    const messages = [message("m1", "user", 1, "hello"), message("m2", "assistant", 2, "done")]
+    assignMessageRefs(state, messages)
+
+    let prompted = 0
+    let created = 0
+    let notifyPrompt: () => void = () => {}
+    const firstPrompt = new Promise<void>((resolve) => {
+        notifyPrompt = resolve
+    })
+    let releaseWait: () => void = () => {}
+    const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve
+    })
+
+    const session = {
+        async create() {
+            created++
+            return { id: `child-lock-${created}` }
+        },
+        async prompt() {
+            prompted++
+            notifyPrompt()
+        },
+        async wait() {
+            await waitGate
+        },
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-lock-1",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+        async remove() {},
+    }
+
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async (id) => {
+            if (id !== sessionID) {
+                throw new Error("unexpected target")
+            }
+            assignMessageRefs(state, messages)
+            return { state, messages }
+        },
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+
+    return {
+        sessionID,
+        state,
+        messages,
+        host,
+        session,
+        firstPrompt,
+        resolveWait: () => releaseWait(),
+        counts: () => ({ prompted, created }),
+    }
+}
+
+test("two concurrent out-of-band runs for one session yield exactly one active run", async () => {
+    const fileSystem = new MemoryLockFileSystem()
+    const lock = createOobSessionLock({
+        directory: "/locks",
+        fileSystem,
+        pid: () => 1,
+        hostname: () => "host",
+        isProcessAlive: () => true,
+    })
+    const harness = agentLockTarget()
+    const input = {
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+    }
+
+    const first = runOutOfBandAgent(input)
+    await harness.firstPrompt
+
+    await assert.rejects(
+        runOutOfBandAgent({ ...input }),
+        (error: unknown) => error instanceof OobLockedError,
+    )
+    assert.equal(harness.counts().created, 1)
+
+    harness.resolveWait()
+    const result = await first
+    assert.equal(result.stopped, "completed")
+    assert.equal(fileSystem.files.size, 0)
+})
+
+test("a failed target still releases a host-provided lock", async () => {
+    const fileSystem = new MemoryLockFileSystem()
+    const lock = createOobSessionLock({
+        directory: "/locks",
+        fileSystem,
+        pid: () => 1,
+        hostname: () => "host",
+        isProcessAlive: () => true,
+    })
+    const harness = agentLockTarget({ permission: "deny" })
+    harness.host.lock = lock
+
+    const result = await runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(harness.counts().created, 0)
+    assert.equal(fileSystem.files.size, 0)
+})
+
+test("runOutOfBandAgent creates its default lock from injected options", async () => {
+    const fileSystem = new MemoryLockFileSystem()
+    const harness = agentLockTarget()
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lockOptions: {
+            directory: "/locks",
+            fileSystem,
+            pid: () => 1,
+            hostname: () => "host",
+            isProcessAlive: () => true,
+        },
+    })
+
+    await harness.firstPrompt
+    assert.equal(fileSystem.files.size, 1)
+    harness.resolveWait()
+    const result = await run
+    assert.equal(result.stopped, "completed")
+    assert.equal(fileSystem.files.size, 0)
 })
 
 test("v1 command host reports a clear error when no V2 host is registered", async () => {

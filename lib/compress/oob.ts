@@ -17,6 +17,7 @@ import {
     applyCompressionState,
     wrapCompressedSummary,
 } from "./state"
+import { createOobSessionLock, type OobLockOptions, type OobSessionLock } from "./oob-lock"
 
 export type OutOfBandMode = PluginConfig["compress"]["outOfBand"]
 export type OutOfBandDecision = "run" | "notify" | "normal"
@@ -153,6 +154,8 @@ export interface OutOfBandToolHost {
     runtime: OutOfBandRuntime
     loadTarget: LoadTarget
     legacyFor: LegacyFor
+    /** Cross-process per-session lock shared by every OOB entry point. */
+    lock?: OobSessionLock
 }
 
 export interface OutOfBandAgentInput {
@@ -177,6 +180,10 @@ export interface OutOfBandAgentInput {
     readTokenBudget?: number
     /** Test-only override for the per-round tool-call budget. */
     roundToolCallBudget?: number
+    /** Cross-process per-session lock; defaults to host.lock. */
+    lock?: OobSessionLock
+    /** Test-only options for the default lock when neither lock is injected. */
+    lockOptions?: OobLockOptions
 }
 
 export function isDcpNoticeMessage(message: any): boolean {
@@ -1545,6 +1552,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     let activeChildID: string | undefined
     let activeRun: OobRun | undefined
 
+    const lock = input.lock ?? host.lock ?? createOobSessionLock(input.lockOptions)
+
     async function disposeActiveWorker(status?: OobRunStatus): Promise<void> {
         const childID = activeChildID
         if (!childID) {
@@ -1582,6 +1591,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         }
         return current
     }
+
+    // Fail closed before any target work or child creation when another
+    // process already holds this session's lock. The lock is released in the
+    // finally below so it covers every success and failure path.
+    const lockHandle = await lock.tryAcquire(sessionID)
 
     try {
         loaded = await host.loadTarget(sessionID)
@@ -1897,18 +1911,22 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         stopped = "failed"
         stopDetail = "the run failed"
     } finally {
-        if (roundTimer) {
-            clearTimeout(roundTimer)
-        }
-        await disposeActiveWorker(activeRun?.status)
-        const restoreState = loaded?.state ?? input.state
-        restoreState.manualMode = previousManualMode
         try {
-            await saveSessionState(restoreState, logger)
-        } catch (error: any) {
-            logger.debug("Failed to persist restored manual mode", {
-                error: error?.message ?? String(error),
-            })
+            if (roundTimer) {
+                clearTimeout(roundTimer)
+            }
+            await disposeActiveWorker(activeRun?.status)
+            const restoreState = loaded?.state ?? input.state
+            restoreState.manualMode = previousManualMode
+            try {
+                await saveSessionState(restoreState, logger)
+            } catch (error: any) {
+                logger.debug("Failed to persist restored manual mode", {
+                    error: error?.message ?? String(error),
+                })
+            }
+        } finally {
+            await lockHandle.release()
         }
     }
 
