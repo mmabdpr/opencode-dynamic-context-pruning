@@ -6188,6 +6188,53 @@ test("a lease that expires during the renewal write starts no runner", async () 
     assert.equal(releases, 1, "the handle is released exactly once")
 })
 
+test("an expired lease on a live owner returns already-running and starts no runner", async () => {
+    const fileSystem = new MemoryLockFileSystem()
+    const lockPath = "/mem/locks/ses_rpc_compress.lock"
+    const live = {
+        sessionID: SESSION_ID,
+        runId: "run-live",
+        pid: 42,
+        hostname: "host",
+        startedAt: 1,
+        heartbeatAt: 1,
+    }
+    fileSystem.now = () => 0
+    const stored = await fileSystem.open(lockPath)
+    await stored.write(JSON.stringify(live))
+    await stored.close()
+    let probes = 0
+    const lock = createOobSessionLock({
+        directory: "/mem/locks",
+        fileSystem,
+        now: () => 10_000,
+        pid: () => 1,
+        hostname: () => "host",
+        leaseMs: 1_000,
+        mutexLeaseMs: 1_000,
+        isProcessAlive: () => {
+            probes += 1
+            return true
+        },
+        sleep: async () => {},
+    })
+    const h = harness({ tryAcquire: async (sessionID) => lock.tryAcquire(sessionID, "run-c") })
+    const output = (await h.handler(input(), failWith)) as CompressResult
+
+    assert.equal(failureType(output), "alreadyRunning")
+    assert.equal(h.calls.run, 0, "a live owner blocks even after its lease expires")
+    assert.equal(probes > 0, true, "the liveness seam is consulted")
+    assert.equal(fileSystem.paths.has(lockPath), true)
+    assert.equal(
+        (
+            JSON.parse(fileSystem.inodes.get(fileSystem.paths.get(lockPath)!)!.data) as {
+                runId: string
+            }
+        ).runId,
+        "run-live",
+    )
+})
+
 test("a stalled renewal returns the verified timeout partial within the bound", async () => {
     let releases = 0
     let renewals = 0
