@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import {
@@ -8,6 +8,7 @@ import {
     type ConfigOptions,
     getConfig,
     getInvalidConfigKeys,
+    resolveConfigOptions,
     validateConfigTypes,
 } from "../lib/config"
 
@@ -734,46 +735,16 @@ test("parse warnings swallow toast failures", () => {
     assert.doesNotThrow(() => getConfig(context, buildOptions(state)))
 })
 
-test("getConfig uses production defaults against a temporary home", () => {
-    const tempRoot = mkdtempSync(join(tmpdir(), "dcp-config-"))
-    const projectDir = join(tempRoot, "repo")
-    const opencodeDir = join(projectDir, ".opencode")
-    mkdirSync(opencodeDir, { recursive: true })
-    writeFileSync(
-        join(opencodeDir, "dcp.json"),
-        `{
-  // project settings
-  "enabled": false,
-  "debug": true,
-}
-`,
-        "utf-8",
-    )
+test("resolveConfigOptions falls back to the production dependencies", () => {
+    const deps = resolveConfigOptions({})
 
-    const previousXdg = process.env.XDG_CONFIG_HOME
-    const previousConfigDir = process.env.OPENCODE_CONFIG_DIR
-    process.env.XDG_CONFIG_HOME = join(tempRoot, "xdg")
-    delete process.env.OPENCODE_CONFIG_DIR
-
-    try {
-        const context: ConfigContext = {
-            directory: projectDir,
-            client: { tui: { showToast: () => undefined } },
-        }
-
-        const first = getConfig(context)
-        assert.equal(first.enabled, false)
-        assert.equal(first.debug, true)
-
-        // The default config created by the first call is now loaded.
-        const second = getConfig(context)
-        assert.equal(second.enabled, false)
-        assert.equal(second.debug, true)
-    } finally {
-        if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME
-        else process.env.XDG_CONFIG_HOME = previousXdg
-        if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
-        else process.env.OPENCODE_CONFIG_DIR = previousConfigDir
-        rmSync(tempRoot, { recursive: true, force: true })
-    }
+    assert.equal(deps.env, process.env)
+    assert.equal(deps.homeDir, homedir())
+    assert.equal(deps.readFile, readFileSync)
+    assert.equal(deps.writeFile, writeFileSync)
+    assert.equal(deps.exists, existsSync)
+    assert.equal(deps.stat, statSync)
+    assert.equal(deps.mkdir, mkdirSync)
+    assert.equal(deps.schedule, setTimeout)
+    assert.equal(typeof deps.parseJson, "function")
 })

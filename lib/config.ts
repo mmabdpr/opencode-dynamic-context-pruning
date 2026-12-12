@@ -39,7 +39,7 @@ export interface ConfigOptions {
 
 type ConfigDependencies = Required<ConfigOptions>
 
-function resolveConfigOptions(options: ConfigOptions): ConfigDependencies {
+export function resolveConfigOptions(options: ConfigOptions): ConfigDependencies {
     return {
         env: options.env ?? process.env,
         homeDir: options.homeDir ?? homedir(),
