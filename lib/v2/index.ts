@@ -202,6 +202,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
      * verified, or when the renewed lease cannot cover the runner's first
      * scheduled refresh. The cached-flag `heartbeat` path is deliberately not
      * used here: another process may already have reclaimed the lock.
+     *
+     * Admission invariant: the boolean returned here is measured from the
+     * heartbeat the refresh actually wrote, after the reclaim mutex was
+     * released. A runner may start only from that measurement, and no awaited
+     * work may run between this call and the runner invocation.
      */
     async function renewAdmissionLease(handle: OobLockHandle): Promise<boolean> {
         try {
@@ -925,6 +930,16 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 throw error
             }
             try {
+                // Probe the same strict renewal the final admission uses before
+                // any write-capable preparation. A busy reclaim mutex or a lease
+                // that cannot be renewed must reject here, before the target
+                // load can migrate/reset state and before the deferred save can
+                // write. The post-preparation renewal below stays as the final
+                // check against a takeover that starts during that work.
+                if (admissionLeaseExpired(lockHandle) || !(await renewAdmissionLease(lockHandle))) {
+                    await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
+                    return
+                }
                 const runCommand = withAutomaticSaves(async (saves) => {
                     if (admissionLeaseExpired(lockHandle)) {
                         await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
@@ -1160,6 +1175,24 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 return pending.prompt
                             })
                             try {
+                                // Probe strict admission before the
+                                // write-capable preparation inside the serial
+                                // section: a busy reclaim mutex or an
+                                // unprovable lease must reject before the
+                                // target load or its deferred reset can write.
+                                // The post-preparation renewal remains the
+                                // final check for a takeover during that work.
+                                if (
+                                    admitted &&
+                                    (admissionLeaseExpired(admitted.lockHandle) ||
+                                        !(await renewAdmissionLease(admitted.lockHandle)))
+                                ) {
+                                    await announceOobGateRejection(invocation.sessionID, {
+                                        ok: false,
+                                        reason: "active",
+                                    })
+                                    return
+                                }
                                 const promptTask = serial(invocation.sessionID, runCommand)
                                 const prompt = await promptTask
                                 if (prompt)

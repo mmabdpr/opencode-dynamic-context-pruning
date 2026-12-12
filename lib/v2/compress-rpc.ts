@@ -308,7 +308,7 @@ export function createHeldLock(directory: string, handle: OobLockHandle): OobSes
         freshFor: (minRemainingMs) => handle.freshFor(minRemainingMs),
         leaseRemainingMs: () => handle.leaseRemainingMs(),
         heartbeat: () => handle.heartbeat(),
-        renew: (minRemainingMs) => handle.renew(minRemainingMs),
+        renew: (minRemainingMs, signal) => handle.renew(minRemainingMs, signal),
         release: async () => {},
     }
     return {
@@ -705,13 +705,27 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             // The write-capable load and its deferred reset settlement are both
             // asynchronous. Prove the acquired lease is still ours, and that
             // the renewed lease covers the runner's first scheduled refresh,
-            // immediately before the runner starts. A busy reclaim mutex, a
-            // takeover, or a lease too short to extend all fail closed.
-            let renewed = false
-            try {
-                renewed = await held.renew(OOB_LOCK_HEARTBEAT_MS)
-            } catch {
-                renewed = false
+            // immediately before the runner starts. The renewal itself must
+            // stay inside the RPC deadline: a stalled reclaim mutex would
+            // otherwise block the response and the release that follows it.
+            // Aborting the signal prevents a renewal that loses the race from
+            // refreshing the lock after the caller was told it timed out.
+            const renewAbort = new AbortController()
+            const renewOutcome = await withinDeadline(
+                Promise.resolve().then(() => held.renew(OOB_LOCK_HEARTBEAT_MS, renewAbort.signal)),
+                remainingMs(deadline, now),
+            )
+            if (renewOutcome.kind === "timeout") {
+                renewAbort.abort()
+                return timeoutPartial()
+            }
+            const renewed = renewOutcome.kind === "value" && renewOutcome.value
+            // A renewal that settled only after the deadline (whether it
+            // reported success or failure) is an expiry: return the caller's
+            // verified baseline, never a generic already-running failure.
+            if (now() >= deadline) {
+                renewAbort.abort()
+                return timeoutPartial()
             }
             if (!renewed) {
                 const message = `An out-of-band compression is already running for session ${sessionID}.`
@@ -724,9 +738,8 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                     "alreadyRunning",
                 )
             }
-            if (now() >= deadline) {
-                return timeoutPartial()
-            }
+            // No awaited work sits between the measured renewal above and the
+            // runner call below: admission is decided from that measurement.
             let round = 0
             let result: OutOfBandResult
             try {

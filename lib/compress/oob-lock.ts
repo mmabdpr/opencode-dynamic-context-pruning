@@ -131,8 +131,15 @@ export interface OobLockHandle {
      * Strict admission renewal: unlike `heartbeat`, a busy reclaim mutex, an
      * unverifiable owner, or a lease that cannot cover `minRemainingMs` all
      * fail. On success the lock file and `metadata.heartbeatAt` are advanced.
+     *
+     * The answer is measured, not configured: after the heartbeat write and
+     * the reclaim-mutex release have both settled, the remaining lease is
+     * computed from the heartbeat this refresh actually wrote. A caller paused
+     * across those awaits therefore fails admission once the written lease no
+     * longer covers the requested window. The caller must decide from this
+     * result without awaiting anything else before starting work.
      */
-    renew(minRemainingMs: number): Promise<boolean>
+    renew(minRemainingMs: number, signal?: AbortSignal): Promise<boolean>
     /** Idempotent release; never throws so it is safe in finally blocks. */
     release(): Promise<void>
 }
@@ -407,6 +414,25 @@ async function mutexIsStale(context: LockContext, existing: ExistingLock): Promi
 }
 
 /**
+ * Re-prove that this process still owns the reclaim mutex. The mutex is the
+ * only authority for mutating the lock file, so a mutex that expired or was
+ * taken over while a staged heartbeat was being written must never publish
+ * that heartbeat over the new owner's lock. Both the owner identity and the
+ * mutex lease are checked; the caller reads the lock again as well.
+ */
+async function mutexStillOwnedBy(context: LockContext, owner: OobLockMetadata): Promise<boolean> {
+    const current = await readExisting(context.fileSystem, context.mutexPath)
+    if (!current?.metadata || current.metadata.runId !== owner.runId) {
+        return false
+    }
+    const mtimeMs = await statMtime(context.fileSystem, context.mutexPath)
+    if (mtimeMs === undefined) {
+        return false
+    }
+    return context.now() - mtimeMs <= context.mutexLeaseMs
+}
+
+/**
  * Remove a mutex judged stale, verifying the bytes we inspected are the bytes
  * we moved. The path is absent between the rename and the retried create, so
  * another contender may win the create; that is safe because only one of the
@@ -552,8 +578,15 @@ async function withMutex<T>(
     owner: OobLockMetadata,
     action: () => Promise<T>,
     attempts = MAX_MUTEX_ATTEMPTS,
+    signal?: AbortSignal,
 ): Promise<T | undefined> {
     for (let attempt = 0; attempt < attempts; attempt++) {
+        // A caller that already abandoned the operation (for example the RPC
+        // deadline expired) must not keep contending for the mutex and then
+        // mutate the lock after it reported a timeout.
+        if (signal?.aborted) {
+            return undefined
+        }
         if (await enterMutex(context, owner)) {
             try {
                 return await action()
@@ -584,30 +617,58 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
      * Re-read the lock under the reclaim mutex and refresh heartbeatAt. Returns
      * undefined when another process kept the mutex for the whole retry window,
      * false when the lock is no longer ours, and true on a proven refresh.
+     *
+     * Publishing the staged heartbeat is itself an admission: the mutex that
+     * authorized the read can expire or be taken over while the staged file is
+     * written. Both ownership facts are therefore re-proven immediately before
+     * the rename, and a displaced owner discards its staged file instead of
+     * overwriting a newer owner's lock.
      */
-    function refresh(): Promise<boolean | undefined> {
-        return withMutex(context, metadata, async () => {
-            const current = await readExisting(fileSystem, lockPath)
-            if (!owns(current)) {
-                held = false
-                return false
-            }
-            const next = { ...metadata, heartbeatAt: now() }
-            const temp = `${lockPath}.heartbeat.${metadata.runId}`
-            await fileSystem.writeFile(temp, JSON.stringify(next))
-            try {
-                await fileSystem.rename(temp, lockPath)
-            } catch (error) {
-                try {
-                    await fileSystem.unlink(temp)
-                } catch {
-                    // Best-effort cleanup; the lock itself is untouched.
+    function refresh(signal?: AbortSignal): Promise<boolean | undefined> {
+        return withMutex(
+            context,
+            metadata,
+            async () => {
+                const current = await readExisting(fileSystem, lockPath)
+                if (!owns(current)) {
+                    held = false
+                    return false
                 }
-                throw error
-            }
-            metadata.heartbeatAt = next.heartbeatAt
-            return true
-        })
+                const next = { ...metadata, heartbeatAt: now() }
+                const temp = `${lockPath}.heartbeat.${metadata.runId}`
+                const discardStaged = async () => {
+                    try {
+                        await fileSystem.unlink(temp)
+                    } catch {
+                        // Best-effort cleanup; the lock itself is untouched.
+                    }
+                }
+                await fileSystem.writeFile(temp, JSON.stringify(next))
+                // The mutex is the authority for this rename. A caller that
+                // abandoned the refresh, a mutex that expired or was taken
+                // over, and a lock that now names another run all mean this
+                // process must discard its staged bytes instead of publishing
+                // them over the newer owner's lock.
+                if (
+                    signal?.aborted ||
+                    !(await mutexStillOwnedBy(context, metadata)) ||
+                    !owns(await readExisting(fileSystem, lockPath))
+                ) {
+                    await discardStaged()
+                    return false
+                }
+                try {
+                    await fileSystem.rename(temp, lockPath)
+                } catch (error) {
+                    await discardStaged()
+                    throw error
+                }
+                metadata.heartbeatAt = next.heartbeatAt
+                return true
+            },
+            MAX_MUTEX_ATTEMPTS,
+            signal,
+        )
     }
 
     return {
@@ -639,7 +700,7 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
             // rather than claiming a lock we may still hold was lost.
             return result ?? held
         },
-        async renew(minRemainingMs: number) {
+        async renew(minRemainingMs: number, signal?: AbortSignal) {
             if (!held) {
                 return false
             }
@@ -648,14 +709,25 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
             if (context.leaseMs < minRemainingMs) {
                 return false
             }
-            const result = await refresh()
+            const result = await refresh(signal)
             if (result !== true) {
                 return false
             }
-            // refresh wrote heartbeatAt from the lock's own clock, so the
-            // renewed lease covers exactly leaseMs. The pre-check above proves
-            // that is enough for the caller's required window.
-            return true
+            if (signal?.aborted) {
+                return false
+            }
+            // The refresh wrote heartbeatAt from the lock's own clock and has
+            // already released the reclaim mutex. Measure the lease that is
+            // actually left at this instant instead of trusting the configured
+            // length: a process paused between the write and this point can
+            // resume after a contender reclaimed the lock. Admission succeeds
+            // only when the measured remainder still covers the caller's
+            // window; no awaited work may run before the caller uses it.
+            const remaining = metadata.heartbeatAt + context.leaseMs - now()
+            if (remaining < 0) {
+                return false
+            }
+            return remaining >= minRemainingMs
         },
         async release() {
             if (!held) {

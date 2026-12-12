@@ -537,6 +537,201 @@ test("renew fails when another run has taken over the lock", async () => {
     assert.equal(handle.isHeld(), false)
 })
 
+test("renew measures the lease remaining after the staged heartbeat is written", async () => {
+    const time = clock(1_000)
+    const { fileSystem, lock } = setup({ time, leaseMs: 1_000 })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${handle.lockPath}.heartbeat.run-a`
+    // The process is paused after the write: 900ms pass before the refresh
+    // settles, leaving only 100ms of the written lease.
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            time.advance(900)
+        }
+    }
+
+    assert.equal(await handle.renew(500), false)
+    assert.equal(handle.metadata.heartbeatAt, 1_000)
+    assert.equal(handle.isHeld(), true)
+})
+
+test("renew rejects a lease that expired to a negative remainder during the write", async () => {
+    const time = clock(1_000)
+    const { fileSystem, lock } = setup({ time, leaseMs: 1_000 })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${handle.lockPath}.heartbeat.run-a`
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            time.advance(1_100)
+        }
+    }
+
+    assert.equal(await handle.renew(0), false)
+    assert.equal(handle.isHeld(), true)
+})
+
+test("renew accepts an unaborted signal", async () => {
+    const { lock } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+
+    assert.equal(await handle.renew(1, new AbortController().signal), true)
+})
+
+test("renew refuses an already-aborted signal without touching the lock", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const stored = fileSystem.files.get(lockPath)
+    const controller = new AbortController()
+    controller.abort()
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(fileSystem.files.get(lockPath), stored)
+    assert.equal(fileSystem.files.has(`${lockPath}.heartbeat.run-a`), false)
+})
+
+test("renew discards a staged heartbeat when the caller aborts mid-refresh", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    const controller = new AbortController()
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            controller.abort()
+        }
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(fileSystem.files.has(temp), false)
+    assert.equal(
+        (JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).heartbeatAt,
+        1_000,
+    )
+})
+
+test("renew reports false when its refresh settles after the caller aborted", async () => {
+    const { fileSystem, time, lock, lockPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const controller = new AbortController()
+    time.advance(500)
+    fileSystem.afterRename = (from, to) => {
+        if (from.endsWith(".heartbeat.run-a") && to === lockPath) {
+            controller.abort()
+        }
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(handle.metadata.heartbeatAt, 1_500)
+})
+
+test("renew never publishes a staged heartbeat over a lock another run installed", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    let renames = 0
+    fileSystem.afterRename = () => {
+        renames += 1
+    }
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            fileSystem.setFile(
+                lockPath,
+                JSON.stringify(metadata({ runId: "run-b", heartbeatAt: 2_000 })),
+            )
+        }
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(renames, 0)
+    assert.equal(fileSystem.files.has(temp), false)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
+})
+
+test("renew never publishes after the reclaim mutex is taken over", async () => {
+    const time = clock(1_000)
+    const { fileSystem, lock, lockPath, mutexPath } = setup({
+        time,
+        leaseMs: 5_000,
+        mutexLeaseMs: 1_000,
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    let renames = 0
+    fileSystem.afterRename = () => {
+        renames += 1
+    }
+    fileSystem.afterWrite = (path) => {
+        if (path !== temp) {
+            return
+        }
+        // A contender's mutex expired and it took over while this process was
+        // paused after the ownership read; it installed its own lock.
+        fileSystem.setFile(mutexPath, JSON.stringify(metadata({ runId: "run-b", pid: 2 })))
+        fileSystem.setFile(
+            lockPath,
+            JSON.stringify(metadata({ runId: "run-b", pid: 2, heartbeatAt: 2_000 })),
+        )
+        time.advance(1_100)
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(renames, 0, "a displaced owner must not rename over the new lock")
+    assert.equal(fileSystem.files.has(temp), false)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
+})
+
+test("renew discards a staged heartbeat when its mutex lease expired", async () => {
+    const time = clock(1_000)
+    const { fileSystem, lock, lockPath } = setup({
+        time,
+        leaseMs: 60_000,
+        mutexLeaseMs: 1_000,
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            // The mutex still names this run but has aged past its lease; a
+            // contender could already have displaced it.
+            time.advance(1_100)
+        }
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(fileSystem.files.has(temp), false)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
+})
+
+test("renew discards a staged heartbeat when the mutex vanishes before verification", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            fileSystem.files.delete(mutexPath)
+            fileSystem.mtimes.delete(mutexPath)
+        }
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(fileSystem.files.has(temp), false)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
+})
+
+test("renew discards a staged heartbeat when the mutex stat disappears", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            fileSystem.statErrorOnce = errno("ENOENT")
+        }
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(fileSystem.files.has(temp), false)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
+})
+
 test("default retry delay is used when the mutex stays busy", async () => {
     const fileSystem = new FakeFileSystem()
     const warnings: string[] = []

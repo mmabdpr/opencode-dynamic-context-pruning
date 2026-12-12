@@ -20,8 +20,11 @@ import {
     runOutOfBandAgent,
 } from "../lib/compress/oob"
 import {
+    OOB_LOCK_HEARTBEAT_MS,
     OOB_LOCK_LEASE_MS,
     OobLockedError,
+    createOobSessionLock,
+    type OobLockFileSystem,
     type OobLockHandle,
     type OobSessionLock,
 } from "../lib/compress/oob-lock"
@@ -54,6 +57,74 @@ import { setup } from "../lib/v2/index"
 const SESSION_ID = "ses_rpc_compress"
 /** Fixed fixture path: every registration dependency is injected. */
 const FIXED_RPC_PROJECT = "/mem/project"
+
+/**
+ * Tiny in-memory lock filesystem for regressions that must exercise the real
+ * lease measurement in `createOobSessionLock` rather than a stubbed handle.
+ */
+class MemoryLockFileSystem implements OobLockFileSystem {
+    files = new Map<string, string>()
+    mtimes = new Map<string, number>()
+    directories = new Set<string>()
+    now = () => 0
+    afterWrite?: (path: string) => void
+
+    private error(code: string): NodeJS.ErrnoException {
+        const error = new Error(code) as NodeJS.ErrnoException
+        error.code = code
+        return error
+    }
+
+    async mkdir(path: string): Promise<unknown> {
+        this.directories.add(path)
+        return path
+    }
+
+    async readFile(path: string): Promise<string> {
+        const value = this.files.get(path)
+        if (value === undefined) {
+            throw this.error("ENOENT")
+        }
+        return value
+    }
+
+    async writeFile(path: string, data: string, options?: { flag?: string }): Promise<unknown> {
+        if (options?.flag === "wx" && this.files.has(path)) {
+            throw this.error("EEXIST")
+        }
+        this.files.set(path, data)
+        this.mtimes.set(path, this.now())
+        this.afterWrite?.(path)
+        return undefined
+    }
+
+    async unlink(path: string): Promise<void> {
+        if (!this.files.delete(path)) {
+            throw this.error("ENOENT")
+        }
+        this.mtimes.delete(path)
+    }
+
+    async rename(from: string, to: string): Promise<void> {
+        const value = this.files.get(from)
+        if (value === undefined) {
+            throw this.error("ENOENT")
+        }
+        const mtime = this.mtimes.get(from) ?? this.now()
+        this.files.delete(from)
+        this.mtimes.delete(from)
+        this.files.set(to, value)
+        this.mtimes.set(to, mtime)
+    }
+
+    async stat(path: string): Promise<{ mtimeMs: number }> {
+        const mtime = this.mtimes.get(path)
+        if (mtime === undefined && !this.files.has(path)) {
+            throw this.error("ENOENT")
+        }
+        return { mtimeMs: mtime ?? this.now() }
+    }
+}
 
 function runOwnership(runId: string): OobRunOwnership {
     return { runId, active: true, controller: new AbortController() }
@@ -4567,7 +4638,11 @@ test("a native command fails closed when admission renewal cannot prove the leas
 
         assert.equal(h.created.length, 0, "a lease that cannot be renewed must not start a run")
         assert.equal(h.memory.writes.length, 0, "no state may be written after the failed renewal")
-        assert.equal(renewals, 1, "admission performs exactly one strict renewal")
+        assert.equal(
+            renewals,
+            2,
+            "admission probes the lease before preparing and re-proves it after the load",
+        )
         assert.equal(releases, 1, "the handle is released exactly once")
         assert.ok(
             h.synthetics.some((notice) => notice.includes("already running")),
@@ -4583,7 +4658,7 @@ test("a native command fails closed when admission renewal cannot prove the leas
             delivery: "prompt",
         })
         assert.equal(h.created.length, 0, "a throwing renewal must not start a run")
-        assert.equal(renewals, 2, "the second admission also attempted a strict renewal")
+        assert.equal(renewals, 3, "the second admission rejects at its pre-preparation lease probe")
         assert.equal(releases, 2, "the second handle is released exactly once")
     } finally {
         await cleanup?.()
@@ -4682,12 +4757,197 @@ test("a native command admits a lease exactly at the boundary", async () => {
         })
 
         assert.equal(h.created.length, 1, "exactly-at-lease admission must still start a run")
-        // Preparation and the final pre-runner check both prove the lease.
-        assert.equal(renewals, 2, "admission proves the refreshed lease")
+        // The pre-preparation probe, the post-preparation check, and the final
+        // pre-runner check each prove the refreshed lease.
+        assert.equal(renewals, 3, "admission proves the refreshed lease")
         assert.equal(releases, 1, "the handle is released exactly once")
         assert.ok(
             !h.synthetics.some((notice) => notice.includes("already running")),
             "the boundary admission must not be treated as stale",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a native command rejects a busy reclaim mutex before any load or write", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_busy_before_prepare"
+    let renewals = 0
+    let releases = 0
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-busy",
+                pid: 1,
+                hostname: "host",
+                startedAt: 1_000,
+                heartbeatAt: 1_000,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata,
+                isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
+                heartbeat: async () => true,
+                renew: async () => {
+                    renewals += 1
+                    return false
+                },
+                release: async () => {
+                    releases += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        config: memoryConfig(),
+        now: () => 1_000,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => 1_000,
+    })
+    try {
+        const loadsBefore = h.sessionGets()
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+
+        assert.equal(
+            h.sessionGets(),
+            loadsBefore,
+            "a busy reclaim mutex must reject before the write-capable load",
+        )
+        assert.equal(h.memory.writes.length, 0, "no reset or state write may run")
+        assert.equal(h.created.length, 0, "no runner may start")
+        assert.equal(renewals, 1, "the pre-preparation probe is the only renewal")
+        assert.equal(releases, 1, "the handle is released exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the pre-preparation rejection must announce the already-running outcome",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a delegated command rejects a busy reclaim mutex before any load or write", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_host_busy_before_prepare"
+    let renewals = 0
+    let releases = 0
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-host-busy",
+                pid: 1,
+                hostname: "host",
+                startedAt: 1_000,
+                heartbeatAt: 1_000,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata,
+                isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
+                heartbeat: async () => true,
+                renew: async () => {
+                    renewals += 1
+                    return false
+                },
+                release: async () => {
+                    releases += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        config: memoryConfig(),
+        now: () => 1_000,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => 1_000,
+    })
+    try {
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
+        const loadsBefore = h.sessionGets()
+        await host.runOutOfBand({ sessionID, instruction: "focus", messages: [] })
+
+        assert.equal(
+            h.sessionGets(),
+            loadsBefore,
+            "a busy reclaim mutex must reject before the write-capable load",
+        )
+        assert.equal(h.memory.writes.length, 0, "no reset or state write may run")
+        assert.equal(h.created.length, 0, "no runner may start")
+        assert.equal(renewals, 1, "the pre-preparation probe is the only renewal")
+        assert.equal(releases, 1, "the handle is released exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the pre-preparation rejection must announce the already-running outcome",
         )
     } finally {
         await cleanup?.()
@@ -5523,6 +5783,90 @@ test("a renewal that consumes the deadline returns a timeout partial without a r
     assert.equal(output.stopped, "timeout")
     assert.equal(h.calls.run, 0, "a consumed deadline must not start the runner")
     assert.equal(releases, 1)
+})
+
+test("a lease that expires during the renewal write starts no runner", async () => {
+    let clock = 1_000
+    const fileSystem = new MemoryLockFileSystem()
+    fileSystem.now = () => clock
+    const lock = createOobSessionLock({
+        directory: "/mem/locks",
+        fileSystem,
+        now: () => clock,
+        pid: () => 1,
+        hostname: () => "host",
+        leaseMs: OOB_LOCK_HEARTBEAT_MS,
+        mutexLeaseMs: OOB_LOCK_HEARTBEAT_MS * 2,
+        isProcessAlive: () => true,
+        sleep: async () => {},
+    })
+    const acquired = await lock.tryAcquire(SESSION_ID, "run-renew-window")
+    let releases = 0
+    const realRelease = acquired.release.bind(acquired)
+    acquired.release = async () => {
+        releases += 1
+        await realRelease()
+    }
+    fileSystem.afterWrite = (path) => {
+        if (path === `${acquired.lockPath}.heartbeat.run-renew-window`) {
+            // The process resumes one millisecond after the write, leaving the
+            // written lease one millisecond short of the runner's window.
+            clock += 1
+        }
+    }
+    const h = harness({ tryAcquire: async () => acquired })
+    const output = (await h.handler(input(), failWith)) as CompressResult
+
+    assert.equal(failureType(output), "alreadyRunning")
+    assert.equal(h.calls.run, 0, "the measured lease expiry must not start a runner")
+    assert.equal(releases, 1, "the handle is released exactly once")
+})
+
+test("a stalled renewal returns the verified timeout partial within the bound", async () => {
+    let releases = 0
+    let renewals = 0
+    let captured: AbortSignal | undefined
+    const stallingHandle = (sessionID: string): OobLockHandle => {
+        const metadata: OobLockHandle["metadata"] = {
+            sessionID,
+            runId: "run-stalled-renewal",
+            pid: 1,
+            hostname: "host",
+            startedAt: 1,
+            heartbeatAt: 1,
+        }
+        return {
+            sessionID,
+            lockPath: `/locks/${sessionID}.lock`,
+            metadata,
+            isHeld: () => true,
+            freshFor: () => true,
+            leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
+            heartbeat: async () => true,
+            renew: (_minRemainingMs, signal) => {
+                renewals += 1
+                captured = signal
+                return new Promise<boolean>((resolve) => {
+                    signal?.addEventListener("abort", () => resolve(false), { once: true })
+                })
+            },
+            release: async () => {
+                releases += 1
+            },
+        }
+    }
+    const h = harness({ tryAcquire: async (sessionID) => stallingHandle(sessionID) })
+    const started = Date.now()
+    const output = (await h.handler(input({ timeoutMinutes: 0.005 }), failWith)) as CompressResult
+    const elapsed = Date.now() - started
+
+    assert.equal(failureType(output), undefined)
+    assert.equal(output.stopped, "timeout", "expiry is the verified timeout partial")
+    assert.equal(h.calls.run, 0, "a stalled renewal must not start a runner")
+    assert.equal(releases, 1, "the lock is released exactly once")
+    assert.equal(renewals, 1, "the renewal runs exactly once")
+    assert.ok(captured?.aborted, "the expired renewal is aborted so it cannot refresh later")
+    assert.ok(elapsed < 5_000, `the response must not await a stalled renewal (${elapsed}ms)`)
 })
 
 test("a runner timeout partial is returned without a handler-side save", async () => {
