@@ -18,7 +18,12 @@ import {
     type OobSerialize,
     type RemoveChild,
 } from "../compress/oob"
-import { isOobLockedError, type OobLockHandle, type OobSessionLock } from "../compress/oob-lock"
+import {
+    isOobLockedError,
+    OOB_LOCK_HEARTBEAT_MS,
+    type OobLockHandle,
+    type OobSessionLock,
+} from "../compress/oob-lock"
 import type { SessionState, StorageOptions, WithParts } from "../state"
 import type {
     CompressErrorEvent,
@@ -300,7 +305,10 @@ export function createHeldLock(directory: string, handle: OobLockHandle): OobSes
         lockPath: handle.lockPath,
         metadata: handle.metadata,
         isHeld: () => handle.isHeld(),
+        freshFor: (minRemainingMs) => handle.freshFor(minRemainingMs),
+        leaseRemainingMs: () => handle.leaseRemainingMs(),
         heartbeat: () => handle.heartbeat(),
+        renew: (minRemainingMs) => handle.renew(minRemainingMs),
         release: async () => {},
     }
     return {
@@ -352,7 +360,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         // runner verbatim, so work loads never get a second, wall-clock-derived
         // budget and cleanup gets its own separate bound.
         const now = deps.now ?? monotonicNow
-        const deadline = now() + timeoutMinutes * 60_000
+        let deadline = now() + timeoutMinutes * 60_000
 
         let target: { parentID?: string }
         const targetOutcome = await withinDeadline(
@@ -536,6 +544,25 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         }
 
         try {
+            // A handle acquired before the run must still be inside its lease
+            // at the moment it is used. An already-stale handle may belong to a
+            // lock another process can reclaim, so fail closed before any
+            // write-capable stage and let the finally release it once.
+            if (!held.freshFor(0)) {
+                const message = `An out-of-band compression is already running for session ${sessionID}.`
+                return reportFailure(
+                    deps.emit,
+                    fail,
+                    sessionID,
+                    "already-running",
+                    message,
+                    "alreadyRunning",
+                )
+            }
+            // The caller may request any timeout, but the lease can only prove
+            // ownership up to its remaining lifetime. Cap the work deadline so
+            // pre-run work cannot outlive the lease and let a reclaimer start.
+            deadline = Math.min(deadline, now() + held.leaseRemainingMs())
             emitBestEffort(deps.emit, "compressProgress", {
                 sessionID,
                 phase: "locked",
@@ -672,6 +699,31 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             }
             // The load may have completed after the deadline without touching
             // the fence. Do not start the runner in that case.
+            if (now() >= deadline) {
+                return timeoutPartial()
+            }
+            // The write-capable load and its deferred reset settlement are both
+            // asynchronous. Prove the acquired lease is still ours, and that
+            // the renewed lease covers the runner's first scheduled refresh,
+            // immediately before the runner starts. A busy reclaim mutex, a
+            // takeover, or a lease too short to extend all fail closed.
+            let renewed = false
+            try {
+                renewed = await held.renew(OOB_LOCK_HEARTBEAT_MS)
+            } catch {
+                renewed = false
+            }
+            if (!renewed) {
+                const message = `An out-of-band compression is already running for session ${sessionID}.`
+                return reportFailure(
+                    deps.emit,
+                    fail,
+                    sessionID,
+                    "already-running",
+                    message,
+                    "alreadyRunning",
+                )
+            }
             if (now() >= deadline) {
                 return timeoutPartial()
             }

@@ -111,8 +111,28 @@ export interface OobLockHandle {
     readonly lockPath: string
     readonly metadata: OobLockMetadata
     isHeld(): boolean
-    /** Refresh heartbeatAt. Returns false once the lock is no longer ours. */
+    /**
+     * Read-only lease proof against the lock's own clock. `minRemainingMs` is
+     * the time the caller needs the lease to remain reclaim-proof. A handle
+     * that is already stale (age strictly greater than the lease) is fresh for
+     * nothing, including `minRemainingMs` of zero.
+     */
+    freshFor(minRemainingMs: number): boolean
+    /** Milliseconds before the lease can be reclaimed, clamped at zero. */
+    leaseRemainingMs(): number
+    /**
+     * Refresh heartbeatAt. Returns false once the lock is no longer ours.
+     * Keeps the cached ownership flag when the reclaim mutex stays busy so a
+     * transient contention never claims a live lock was lost. Admission must
+     * use `renew` instead.
+     */
     heartbeat(): Promise<boolean>
+    /**
+     * Strict admission renewal: unlike `heartbeat`, a busy reclaim mutex, an
+     * unverifiable owner, or a lease that cannot cover `minRemainingMs` all
+     * fail. On success the lock file and `metadata.heartbeatAt` are advanced.
+     */
+    renew(minRemainingMs: number): Promise<boolean>
     /** Idempotent release; never throws so it is safe in finally blocks. */
     release(): Promise<void>
 }
@@ -554,40 +574,88 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
         return !!current?.metadata && current.metadata.runId === metadata.runId
     }
 
+    function remainingMs(): number {
+        // A stale handle (age strictly beyond the lease) is fresh for nothing,
+        // including a zero requirement, so do not clamp the stale case up.
+        return metadata.heartbeatAt + context.leaseMs - now()
+    }
+
+    /**
+     * Re-read the lock under the reclaim mutex and refresh heartbeatAt. Returns
+     * undefined when another process kept the mutex for the whole retry window,
+     * false when the lock is no longer ours, and true on a proven refresh.
+     */
+    function refresh(): Promise<boolean | undefined> {
+        return withMutex(context, metadata, async () => {
+            const current = await readExisting(fileSystem, lockPath)
+            if (!owns(current)) {
+                held = false
+                return false
+            }
+            const next = { ...metadata, heartbeatAt: now() }
+            const temp = `${lockPath}.heartbeat.${metadata.runId}`
+            await fileSystem.writeFile(temp, JSON.stringify(next))
+            try {
+                await fileSystem.rename(temp, lockPath)
+            } catch (error) {
+                try {
+                    await fileSystem.unlink(temp)
+                } catch {
+                    // Best-effort cleanup; the lock itself is untouched.
+                }
+                throw error
+            }
+            metadata.heartbeatAt = next.heartbeatAt
+            return true
+        })
+    }
+
     return {
         sessionID: metadata.sessionID,
         lockPath,
         metadata,
         isHeld: () => held,
+        freshFor(minRemainingMs: number) {
+            if (!held) {
+                return false
+            }
+            const remaining = remainingMs()
+            // A stale handle (strictly beyond the lease) is fresh for nothing,
+            // even a caller that asks for zero remaining milliseconds.
+            if (remaining < 0) {
+                return false
+            }
+            return remaining >= minRemainingMs
+        },
+        leaseRemainingMs() {
+            return Math.max(0, remainingMs())
+        },
         async heartbeat() {
             if (!held) {
                 return false
             }
-            const result = await withMutex(context, metadata, async () => {
-                const current = await readExisting(fileSystem, lockPath)
-                if (!owns(current)) {
-                    held = false
-                    return false
-                }
-                const next = { ...metadata, heartbeatAt: now() }
-                const temp = `${lockPath}.heartbeat.${metadata.runId}`
-                await fileSystem.writeFile(temp, JSON.stringify(next))
-                try {
-                    await fileSystem.rename(temp, lockPath)
-                } catch (error) {
-                    try {
-                        await fileSystem.unlink(temp)
-                    } catch {
-                        // Best-effort cleanup; the lock itself is untouched.
-                    }
-                    throw error
-                }
-                metadata.heartbeatAt = next.heartbeatAt
-                return true
-            })
+            const result = await refresh()
             // If the mutex stayed busy we keep the current ownership state
             // rather than claiming a lock we may still hold was lost.
             return result ?? held
+        },
+        async renew(minRemainingMs: number) {
+            if (!held) {
+                return false
+            }
+            // A lease shorter than the window the caller needs can never be
+            // extended to cover it, so fail closed without writing.
+            if (context.leaseMs < minRemainingMs) {
+                return false
+            }
+            const result = await refresh()
+            if (result !== true) {
+                return false
+            }
+            // refresh wrote heartbeatAt from the lock's own clock, so the
+            // renewed lease covers exactly leaseMs. The pre-check above proves
+            // that is enough for the caller's required window.
+            return true
         },
         async release() {
             if (!held) {

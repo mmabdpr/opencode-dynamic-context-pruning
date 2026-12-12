@@ -258,9 +258,12 @@ function createHarness(
                     heartbeatAt: 1,
                 },
                 isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
                 async heartbeat() {
                     return true
                 },
+                renew: async () => true,
                 async release() {},
             }
         },

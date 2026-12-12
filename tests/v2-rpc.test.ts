@@ -94,10 +94,13 @@ function lockHandle(calls: LockCalls): OobLockHandle {
             heartbeatAt: 1,
         },
         isHeld: () => calls.held,
+        freshFor: () => calls.held,
+        leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
         heartbeat: async () => {
             calls.heartbeat += 1
             return true
         },
+        renew: async (minRemainingMs) => calls.held && OOB_LOCK_LEASE_MS >= minRemainingMs,
         release: async () => {
             calls.release += 1
         },
@@ -1036,7 +1039,10 @@ test("a late-acquired handle whose release throws is ignored", async () => {
             heartbeatAt: 1,
         },
         isHeld: () => true,
+        freshFor: () => true,
+        leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
         heartbeat: async () => true,
+        renew: async () => true,
         release: async () => {
             releaseAttempts += 1
             throw new Error("handle already gone")
@@ -1516,10 +1522,19 @@ function pluginHarness(options: {
                 lockPath: `/mem/locks/${sessionID}.lock`,
                 metadata,
                 isHeld: () => true,
+                freshFor: (minRemainingMs) =>
+                    OOB_LOCK_LEASE_MS - (lockNow() - metadata.heartbeatAt) >= minRemainingMs,
+                leaseRemainingMs: () =>
+                    Math.max(0, OOB_LOCK_LEASE_MS - (lockNow() - metadata.heartbeatAt)),
                 heartbeat: async () => {
                     lockCalls.heartbeat += 1
                     metadata.heartbeatAt = lockNow()
                     return true
+                },
+                renew: async (minRemainingMs) => {
+                    lockCalls.heartbeat += 1
+                    metadata.heartbeatAt = lockNow()
+                    return OOB_LOCK_LEASE_MS >= minRemainingMs
                 },
                 release: async () => {
                     lockCalls.release += 1
@@ -2155,7 +2170,10 @@ test("the compression loader reloads persisted state under the acquired lock", a
                     heartbeatAt: 1,
                 },
                 isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
                 heartbeat: async () => true,
+                renew: async () => true,
                 release: async () => {
                     lockHeld = false
                 },
@@ -3725,7 +3743,10 @@ test("a native command request fails closed while the shared lock is held", asyn
                     heartbeatAt: acquiredAt,
                 },
                 isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
                 heartbeat: async () => true,
+                renew: async () => true,
                 release: async () => {
                     calls.release += 1
                     held = false
@@ -4438,6 +4459,241 @@ test("a delegated command drops its admission when the queue outlives the lock l
     }
 })
 
+test("a native command fails closed when admission renewal cannot prove the lease", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_renew_mutex_busy"
+    let clock = 1_000
+    let mutexBusy = false
+    let renewThrows = false
+    let releases = 0
+    let renewals = 0
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-mutex-busy",
+                pid: 1,
+                hostname: "host",
+                startedAt: clock,
+                heartbeatAt: clock,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata,
+                isHeld: () => true,
+                freshFor: (minRemainingMs) =>
+                    OOB_LOCK_LEASE_MS - (clock - metadata.heartbeatAt) >= minRemainingMs,
+                leaseRemainingMs: () =>
+                    Math.max(0, OOB_LOCK_LEASE_MS - (clock - metadata.heartbeatAt)),
+                // The cached-flag path keeps reporting success while the
+                // reclaim mutex is busy, which is exactly the admission bug.
+                heartbeat: async () => true,
+                renew: async () => {
+                    renewals += 1
+                    if (renewThrows) {
+                        throw new Error("lease unreadable")
+                    }
+                    return !mutexBusy
+                },
+                release: async () => {
+                    releases += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        config: memoryConfig(),
+        now: () => clock,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => clock,
+    })
+    try {
+        const originalGet = h.ctx.session.get.bind(h.ctx.session)
+        let releaseLoad!: () => void
+        const loadGate = new Promise<void>((resolve) => {
+            releaseLoad = resolve
+        })
+        let loadStarted = false
+        h.ctx.session.get = async (input: { sessionID: string }) => {
+            if (input.sessionID === sessionID && !loadStarted) {
+                loadStarted = true
+                await loadGate
+            }
+            return originalGet(input)
+        }
+
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        const pending = command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        while (!loadStarted) await nextTick()
+        mutexBusy = true
+        // Advance to just inside the lease while the load is blocked: the
+        // cached flag would still admit, but a strict renewal cannot.
+        clock += OOB_LOCK_LEASE_MS - 1
+        releaseLoad()
+        await pending
+
+        assert.equal(h.created.length, 0, "a lease that cannot be renewed must not start a run")
+        assert.equal(h.memory.writes.length, 0, "no state may be written after the failed renewal")
+        assert.equal(renewals, 1, "admission performs exactly one strict renewal")
+        assert.equal(releases, 1, "the handle is released exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the failed renewal must announce the already-running outcome",
+        )
+
+        // A renewal that throws is not an admission either: the command must
+        // fail closed instead of trusting the acquisition snapshot.
+        renewThrows = true
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        assert.equal(h.created.length, 0, "a throwing renewal must not start a run")
+        assert.equal(renewals, 2, "the second admission also attempted a strict renewal")
+        assert.equal(releases, 2, "the second handle is released exactly once")
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a native command admits a lease exactly at the boundary", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_lease_exact_boundary"
+    let clock = 1_000
+    let releases = 0
+    let renewals = 0
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            const metadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-exact-boundary",
+                pid: 1,
+                hostname: "host",
+                startedAt: clock,
+                heartbeatAt: clock,
+            }
+            // The queue waits exactly one full lease after acquisition. The
+            // stale test is strict (`>`), so this handle still owns the lock.
+            clock += OOB_LOCK_LEASE_MS
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata,
+                isHeld: () => true,
+                freshFor: (minRemainingMs) =>
+                    OOB_LOCK_LEASE_MS - (clock - metadata.heartbeatAt) >= minRemainingMs,
+                leaseRemainingMs: () =>
+                    Math.max(0, OOB_LOCK_LEASE_MS - (clock - metadata.heartbeatAt)),
+                heartbeat: async () => true,
+                renew: async () => {
+                    renewals += 1
+                    metadata.heartbeatAt = clock
+                    return true
+                },
+                release: async () => {
+                    releases += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock,
+        config: memoryConfig(),
+        now: () => clock,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => clock,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+
+        assert.equal(h.created.length, 1, "exactly-at-lease admission must still start a run")
+        // Preparation and the final pre-runner check both prove the lease.
+        assert.equal(renewals, 2, "admission proves the refreshed lease")
+        assert.equal(releases, 1, "the handle is released exactly once")
+        assert.ok(
+            !h.synthetics.some((notice) => notice.includes("already running")),
+            "the boundary admission must not be treated as stale",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
 test("a takeover during a blocked target load starts no runner and releases the lease once", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_takeover_load"
@@ -4461,6 +4717,8 @@ test("a takeover during a blocked target load starts no runner and releases the 
                 lockPath: `/mem/locks/${id}.lock`,
                 metadata,
                 isHeld: () => !takenOver,
+                freshFor: () => !takenOver,
+                leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
                 heartbeat: async () => {
                     lockCalls.heartbeat += 1
                     if (takenOver) {
@@ -4468,6 +4726,14 @@ test("a takeover during a blocked target load starts no runner and releases the 
                     }
                     metadata.heartbeatAt = Date.now()
                     return true
+                },
+                renew: async (minRemainingMs) => {
+                    lockCalls.heartbeat += 1
+                    if (takenOver) {
+                        return false
+                    }
+                    metadata.heartbeatAt = Date.now()
+                    return OOB_LOCK_LEASE_MS >= minRemainingMs
                 },
                 release: async () => {
                     lockCalls.release += 1
@@ -4584,6 +4850,8 @@ test("a takeover during a blocked deferred reset starts no runner and releases t
                 lockPath: `/mem/locks/${id}.lock`,
                 metadata,
                 isHeld: () => !takenOver,
+                freshFor: () => !takenOver,
+                leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
                 heartbeat: async () => {
                     lockCalls.heartbeat += 1
                     if (takenOver) {
@@ -4591,6 +4859,14 @@ test("a takeover during a blocked deferred reset starts no runner and releases t
                     }
                     metadata.heartbeatAt = Date.now()
                     return true
+                },
+                renew: async (minRemainingMs) => {
+                    lockCalls.heartbeat += 1
+                    if (takenOver) {
+                        return false
+                    }
+                    metadata.heartbeatAt = Date.now()
+                    return OOB_LOCK_LEASE_MS >= minRemainingMs
                 },
                 release: async () => {
                     lockCalls.release += 1
@@ -4711,9 +4987,17 @@ test("an entry check measures the lease from the handle acquisition, not a post-
                 lockPath: `/mem/locks/${id}.lock`,
                 metadata,
                 isHeld: () => true,
+                freshFor: (minRemainingMs) =>
+                    metadata.heartbeatAt + OOB_LOCK_LEASE_MS - current >= minRemainingMs,
+                leaseRemainingMs: () =>
+                    Math.max(0, metadata.heartbeatAt + OOB_LOCK_LEASE_MS - current),
                 heartbeat: async () => {
                     metadata.heartbeatAt = current
                     return true
+                },
+                renew: async (minRemainingMs) => {
+                    metadata.heartbeatAt = current
+                    return OOB_LOCK_LEASE_MS >= minRemainingMs
                 },
                 release: async () => {
                     lockCalls.release += 1
@@ -4798,11 +5082,14 @@ test("a throwing admission clock cannot strand the newly acquired lock", async (
                 lockPath: `/mem/locks/${id}.lock`,
                 metadata,
                 isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
                 heartbeat: async () => {
                     lockCalls.heartbeat += 1
                     metadata.heartbeatAt = Date.now()
                     return true
                 },
+                renew: async () => true,
                 release: async () => {
                     lockCalls.release += 1
                 },
@@ -4888,6 +5175,8 @@ test("a takeover during the native executor read blocks the runner at the final 
                 lockPath: `/mem/locks/${id}.lock`,
                 metadata,
                 isHeld: () => !takenOver,
+                freshFor: () => !takenOver,
+                leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
                 heartbeat: async () => {
                     lockCalls.heartbeat += 1
                     if (takenOver) {
@@ -4895,6 +5184,14 @@ test("a takeover during the native executor read blocks the runner at the final 
                     }
                     metadata.heartbeatAt = Date.now()
                     return true
+                },
+                renew: async (minRemainingMs) => {
+                    lockCalls.heartbeat += 1
+                    if (takenOver) {
+                        return false
+                    }
+                    metadata.heartbeatAt = Date.now()
+                    return OOB_LOCK_LEASE_MS >= minRemainingMs
                 },
                 release: async () => {
                     lockCalls.release += 1
@@ -5025,17 +5322,207 @@ test("a runner subagent denial is reported as permission denied", async () => {
 test("a lost lock at the write-capable load fails without running or saving", async () => {
     const h = harness({
         load: async (_sessionID, options) => {
+            // The lease was proven at acquisition; it is lost during the
+            // write-capable load, so the load's fence must fail.
+            h.lockCalls.held = false
             ;(options as { assertOwnership?: () => void }).assertOwnership?.()
             return { state: h.state, messages: [] }
         },
     })
-    h.lockCalls.held = false
     const output = await h.handler(input(), failWith)
 
     assert.equal(failureType(output), "runFailed")
     assert.equal((output as { message: string }).message, COMPRESS_PUBLIC_ERRORS.loadFailed)
     assert.equal(h.calls.run, 0)
     assert.equal(h.lockCalls.release, 1)
+})
+
+test("an already-stale acquired handle is closed without a write-capable load or runner", async () => {
+    let releases = 0
+    const h = harness({
+        tryAcquire: async (sessionID) => ({
+            sessionID,
+            lockPath: `/locks/${sessionID}.lock`,
+            metadata: {
+                sessionID,
+                runId: "run-stale",
+                pid: 1,
+                hostname: "host",
+                startedAt: 1,
+                heartbeatAt: 1,
+            },
+            isHeld: () => true,
+            freshFor: () => false,
+            leaseRemainingMs: () => 0,
+            heartbeat: async () => true,
+            renew: async () => true,
+            release: async () => {
+                releases += 1
+            },
+        }),
+    })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "alreadyRunning")
+    assert.equal(h.calls.load, 0, "a stale handle must not run the write-capable load")
+    assert.equal(h.calls.run, 0)
+    assert.equal(releases, 1, "the stale handle is released exactly once")
+})
+
+test("the caller timeout is capped by the acquired lease", async () => {
+    let leaseRemaining = 5_000
+    let seenTimeoutMs: number | undefined
+    const h = harness({
+        now: () => 0,
+        tryAcquire: async (sessionID) => ({
+            sessionID,
+            lockPath: `/locks/${sessionID}.lock`,
+            metadata: {
+                sessionID,
+                runId: "run-lease-cap",
+                pid: 1,
+                hostname: "host",
+                startedAt: 1,
+                heartbeatAt: 1,
+            },
+            isHeld: () => true,
+            freshFor: () => true,
+            leaseRemainingMs: () => leaseRemaining,
+            heartbeat: async () => true,
+            renew: async () => true,
+            release: async () => {},
+        }),
+        run: async (runInput) => {
+            seenTimeoutMs = runInput.timeoutMs
+            return result()
+        },
+    })
+    const output = (await h.handler(input({ timeoutMinutes: 30 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "completed")
+    assert.ok(seenTimeoutMs !== undefined && seenTimeoutMs <= leaseRemaining)
+})
+
+test("a takeover during the write-capable load fails at the pre-run renewal", async () => {
+    let takenOver = false
+    let renewals = 0
+    let releases = 0
+    let releaseLoad: () => void = () => {}
+    const loadGate = new Promise<void>((resolve) => {
+        releaseLoad = resolve
+    })
+    let loadStarted = false
+    const h = harness({
+        tryAcquire: async (sessionID) => ({
+            sessionID,
+            lockPath: `/locks/${sessionID}.lock`,
+            metadata: {
+                sessionID,
+                runId: "run-takeover",
+                pid: 1,
+                hostname: "host",
+                startedAt: 1,
+                heartbeatAt: 1,
+            },
+            isHeld: () => !takenOver,
+            freshFor: () => !takenOver,
+            leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
+            heartbeat: async () => !takenOver,
+            renew: async () => {
+                renewals += 1
+                return !takenOver
+            },
+            release: async () => {
+                releases += 1
+            },
+        }),
+        load: async () => {
+            loadStarted = true
+            await loadGate
+            return { state: h.state, messages: [] }
+        },
+    })
+    const pending = h.handler(input(), failWith)
+    while (!loadStarted) await nextTick()
+    takenOver = true
+    releaseLoad()
+    const output = await pending
+
+    assert.equal(failureType(output), "alreadyRunning")
+    assert.equal(h.calls.run, 0, "no runner may start after the lease is lost")
+    assert.equal(h.calls.load, 1, "the handler must not reload after the failed renewal")
+    assert.equal(releases, 1)
+    assert.equal(renewals, 1, "the pre-run renewal runs exactly once")
+})
+
+test("a throwing pre-run renewal fails closed before the runner", async () => {
+    let releases = 0
+    const h = harness({
+        tryAcquire: async (sessionID) => ({
+            sessionID,
+            lockPath: `/locks/${sessionID}.lock`,
+            metadata: {
+                sessionID,
+                runId: "run-throw",
+                pid: 1,
+                hostname: "host",
+                startedAt: 1,
+                heartbeatAt: 1,
+            },
+            isHeld: () => true,
+            freshFor: () => true,
+            leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
+            heartbeat: async () => true,
+            renew: async () => {
+                throw new Error("lease lost")
+            },
+            release: async () => {
+                releases += 1
+            },
+        }),
+    })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "alreadyRunning")
+    assert.equal(h.calls.run, 0)
+    assert.equal(releases, 1)
+})
+
+test("a renewal that consumes the deadline returns a timeout partial without a runner", async () => {
+    let current = 0
+    let releases = 0
+    const h = harness({
+        now: () => current,
+        tryAcquire: async (sessionID) => ({
+            sessionID,
+            lockPath: `/locks/${sessionID}.lock`,
+            metadata: {
+                sessionID,
+                runId: "run-deadline",
+                pid: 1,
+                hostname: "host",
+                startedAt: 1,
+                heartbeatAt: 1,
+            },
+            isHeld: () => true,
+            freshFor: () => true,
+            leaseRemainingMs: () => OOB_LOCK_LEASE_MS,
+            heartbeat: async () => true,
+            renew: async () => {
+                current = 30 * 60 * 1000
+                return true
+            },
+            release: async () => {
+                releases += 1
+            },
+        }),
+    })
+    const output = (await h.handler(input(), failWith)) as CompressResult
+
+    assert.equal(failureType(output), undefined)
+    assert.equal(output.stopped, "timeout")
+    assert.equal(h.calls.run, 0, "a consumed deadline must not start the runner")
+    assert.equal(releases, 1)
 })
 
 test("a runner timeout partial is returned without a handler-side save", async () => {

@@ -56,6 +56,7 @@ import {
 } from "../compress/oob"
 import { createOobGate, isCompressionCommand, type OobGateEntry } from "../compress/oob-guard"
 import {
+    OOB_LOCK_HEARTBEAT_MS,
     OOB_LOCK_LEASE_MS,
     createOobSessionLock,
     notifyIfOobLocked,
@@ -196,20 +197,18 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
 
     /**
      * Fail-closed ownership check between asynchronous preparation and the
-     * runner. A successful heartbeat both proves the handle still owns the
-     * lock and renews the lease; a lost lease, a throw, or a heartbeat that
-     * could not renew past the runner's first scheduled refresh means another
-     * process may already have reclaimed it, so no runner may start.
+     * runner. `renew` is strict: it reads the lock under the reclaim mutex and
+     * fails when the mutex cannot be obtained, when ownership cannot be
+     * verified, or when the renewed lease cannot cover the runner's first
+     * scheduled refresh. The cached-flag `heartbeat` path is deliberately not
+     * used here: another process may already have reclaimed the lock.
      */
     async function renewAdmissionLease(handle: OobLockHandle): Promise<boolean> {
         try {
-            if (!(await handle.heartbeat())) {
-                return false
-            }
+            return await handle.renew(OOB_LOCK_HEARTBEAT_MS)
         } catch {
             return false
         }
-        return !admissionLeaseExpired(handle)
     }
     const oobRuntime = createOutOfBandRuntime()
     // Worker writes must save through the plugin's injected adapter and a

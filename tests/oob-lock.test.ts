@@ -465,6 +465,78 @@ test("heartbeat stays held when the mutex never frees", async () => {
     )
 })
 
+test("freshFor admits exactly at the lease boundary and rejects one millisecond past it", async () => {
+    const time = clock(1_000)
+    const { lock } = setup({ time, leaseMs: 1_000 })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+
+    time.advance(1_000)
+    assert.equal(handle.freshFor(0), true, "the stale check is strict")
+    assert.equal(handle.leaseRemainingMs(), 0)
+
+    time.advance(1)
+    assert.equal(handle.freshFor(0), false)
+    assert.equal(handle.freshFor(-1), false, "a stale handle is fresh for nothing")
+    assert.equal(handle.leaseRemainingMs(), 0)
+})
+
+test("renew refreshes the lease and requires the window to fit inside it", async () => {
+    const time = clock(1_000)
+    const { lock } = setup({ time, leaseMs: 1_000 })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    time.advance(500)
+
+    assert.equal(await handle.renew(1_000), true)
+    assert.equal(handle.metadata.heartbeatAt, 1_500)
+    assert.equal(handle.freshFor(1_000), true)
+})
+
+test("renew fails closed when the requested window cannot be covered", async () => {
+    const time = clock(1_000)
+    const { fileSystem, lock, lockPath } = setup({ time, leaseMs: 1_000 })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+
+    assert.equal(await handle.renew(1_001), false)
+    assert.equal(handle.metadata.heartbeatAt, 1_000)
+    assert.equal(
+        (JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).heartbeatAt,
+        1_000,
+    )
+})
+
+test("renew fails when the reclaim mutex stays busy instead of accepting a cached heartbeat", async () => {
+    const { fileSystem, lock, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(mutexPath, "busy")
+
+    assert.equal(await handle.heartbeat(), true, "heartbeat keeps the cached held flag")
+    assert.equal(await handle.renew(1), false, "admission renewal is strict")
+    assert.equal(handle.metadata.heartbeatAt, 1_000)
+    assert.equal(handle.isHeld(), true)
+})
+
+test("renew fails once the handle is no longer held", async () => {
+    const { lock } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    await handle.release()
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(handle.freshFor(0), false, "a released handle is never fresh")
+})
+
+test("renew fails when another run has taken over the lock", async () => {
+    const time = clock(1_000)
+    const { fileSystem, lock, lockPath } = setup({ time })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(
+        lockPath,
+        JSON.stringify(metadata({ runId: "other", hostname: "host-b", heartbeatAt: 1_000 })),
+    )
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(handle.isHeld(), false)
+})
+
 test("default retry delay is used when the mutex stays busy", async () => {
     const fileSystem = new FakeFileSystem()
     const warnings: string[] = []

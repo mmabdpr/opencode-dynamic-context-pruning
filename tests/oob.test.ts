@@ -1028,7 +1028,10 @@ function scriptedLock(
                     heartbeatAt: 1,
                 },
                 isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
                 heartbeat,
+                renew: async () => true,
                 async release() {
                     onRelease()
                 },
@@ -2015,11 +2018,14 @@ test("runOutOfBandAgent refreshes the lock while a run is live", async () => {
                     heartbeatAt: 1,
                 },
                 isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
                 async heartbeat() {
                     beats++
                     resolveBeat()
                     throw undefined
                 },
+                renew: async () => true,
                 async release() {
                     releases++
                 },
@@ -2073,9 +2079,12 @@ test("runOutOfBandAgent stops exactly once when the lock heartbeat reports takeo
                     heartbeatAt: 1,
                 },
                 isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
                 async heartbeat() {
                     return false
                 },
+                renew: async () => true,
                 async release() {
                     releases++
                 },
@@ -5117,7 +5126,10 @@ test("a gated write cannot commit after a second real acquisition takes the lock
                     heartbeatAt: 1,
                 },
                 isHeld: () => current === token,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
                 heartbeat: async () => current === token,
+                renew: async () => current === token,
                 async release() {
                     if (current === token) current = undefined
                 },
