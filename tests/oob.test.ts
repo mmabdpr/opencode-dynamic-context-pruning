@@ -24,6 +24,7 @@ import {
     selectOutOfBandBlock,
     selectOutOfBandRange,
     OobChildDisposalError,
+    OobDeadlineExceededError,
     OobPermissionDeniedError,
     OobPersistenceError,
     OobPublicationBlockedError,
@@ -2795,6 +2796,106 @@ test("a stalled cleanup validation fails closed without saving", async () => {
     assert.equal(storage.writes.length, 0, "an unvalidated target must not be saved")
 })
 
+test("a cleanup save whose preparation crosses the deadline writes nothing and times out", async () => {
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({
+        state: createSessionState("compact"),
+        messages: [],
+    }))
+    const state = target.state
+    target.host.loadTarget = async () => ({ state, messages: [] })
+    let clock = 0
+    // Directory preparation happens after the first pre-write fence. Advancing
+    // the monotonic clock here forces the second fence to stop the write.
+    storage.storage.io = {
+        ...storage.storage.io!,
+        mkdir: async () => {
+            clock = 200
+        },
+    }
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 100,
+        now: () => clock,
+        cleanupTimeoutMs: 100,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout", "a fence expiry is a timeout, not a persist failure")
+    assert.equal(storage.writes.length, 0, "no write may start after the deadline")
+})
+
+test("late creation and disposal share one cleanup cutoff", async () => {
+    const sessionID = "ses_oob_single_cleanup_cutoff"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const events: string[] = []
+    let clock = 0
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        create() {
+            return new Promise((resolve) => {
+                setTimeout(() => {
+                    events.push("create-resolved")
+                    // Leave only a few milliseconds of the same cleanup
+                    // window for disposal.
+                    clock = 995
+                    resolve({ id: "child-late" })
+                }, 30)
+            })
+        },
+    })
+    const started = Date.now()
+
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: session as any,
+            host,
+            state,
+            messages: [],
+            sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            deadlineAt: 20,
+            now: () => clock,
+            cleanupTimeoutMs: 1000,
+            removeChild: async () => {
+                events.push("dispose-start")
+                return new Promise(() => {})
+            },
+            lock: scriptedLock(
+                async () => true,
+                () => events.push("released"),
+            ),
+            storage: memoryStorage().storage,
+            suppressSyntheticNotice: true,
+        }),
+        (error: unknown) => error instanceof OobChildDisposalError,
+    )
+
+    assert.deepEqual(events, ["create-resolved", "dispose-start", "released"])
+    assert.ok(
+        Date.now() - started < 500,
+        "disposal must share the create's cutoff instead of a fresh full window",
+    )
+})
+
 test("a cleanup validation of a different session blocks publication", async () => {
     const storage = memoryStorage()
     let loads = 0
@@ -3082,9 +3183,35 @@ test("a successful write followed by a stalled projection reports committed metr
         runtime,
         storage: storage.storage,
         loadTarget: async (_sessionID, options) => {
-            if (options?.readOnly && sawWrite) {
-                // The post-round projection stalls until the deadline.
-                return new Promise(() => {}) as any
+            if (options?.readOnly) {
+                if (sawWrite) {
+                    // The post-round projection stalls until the deadline.
+                    return new Promise(() => {}) as any
+                }
+                // The overview sees one more message than the committed write,
+                // so its read-only projection is larger. It must never be
+                // paired with the earlier commit's blocks in the partial.
+                return {
+                    state,
+                    messages: [
+                        ...messages,
+                        {
+                            info: {
+                                id: "m-overview-extra",
+                                role: "user",
+                                sessionID,
+                                time: { created: messages.length + 1 },
+                            },
+                            parts: [
+                                {
+                                    id: "m-overview-extra:text",
+                                    type: "text",
+                                    text: "extra ".repeat(400),
+                                },
+                            ],
+                        },
+                    ],
+                }
             }
             assignMessageRefs(state, messages)
             return { state, messages }
@@ -3094,9 +3221,10 @@ test("a successful write followed by a stalled projection reports committed metr
     const tools = createOutOfBandTools(host)
     const read = tools.find((entry) => entry.name === "dcp_oob_read")!.definition
     const compress = tools.find((entry) => entry.name === "dcp_oob_compress")!.definition
+    const overview = tools.find((entry) => entry.name === "dcp_oob_overview")!.definition
     let sawWrite = false
     let registered: any
-    let committed: { after: number; blocks: number } | undefined
+    let committed: { tokens: number; blocks: number; chunks: number } | undefined
     let writesAfterWrite = 0
     const originalRegister = runtime.register.bind(runtime)
     runtime.register = (run) => {
@@ -3123,12 +3251,16 @@ test("a successful write followed by a stalled projection reports committed metr
                 },
                 toolCtx,
             )
+            committed = registered.committed
+            assert.ok(committed, "the successful write records one commit snapshot")
+            const committedTokens = committed!.tokens
+            // Refresh the read-only projection (with one extra message) before
+            // the post-round projection stalls, proving the overview cannot
+            // mix its tokens with the committed blocks.
+            await overview.execute({}, toolCtx)
+            assert.notEqual(registered.lastProjectedTokens, committedTokens)
             sawWrite = true
             writesAfterWrite = storage.writes.length
-            committed = {
-                after: registered.lastProjectedTokens,
-                blocks: registered.lastActiveBlocks,
-            }
         },
         async wait() {},
         async context() {
@@ -3172,9 +3304,10 @@ test("a successful write followed by a stalled projection reports committed metr
     assert.equal(result.stopped, "timeout")
     assert.equal(result.chunks, 1, "the successful write is counted")
     assert.ok(committed)
-    assert.ok(committed!.after < baseline, "the write reduced the projection")
-    assert.equal(result.after, committed!.after, "the committed projection is reported")
+    assert.ok(committed!.tokens < baseline, "the write reduced the projection")
+    assert.equal(result.after, committed!.tokens, "the committed projection is reported")
     assert.equal(result.blocks, committed!.blocks, "the committed block count is reported")
+    assert.equal(result.chunks, committed!.chunks, "the committed chunk count is reported")
     assert.equal(
         storage.writes.length,
         writesAfterWrite,
@@ -3901,12 +4034,44 @@ test("assertRunOwnership rejects a revoked token", () => {
         active: true,
         controller: new AbortController(),
     }
-    assert.doesNotThrow(() => assertRunOwnership({ ownership } as any))
+    assert.doesNotThrow(() => assertRunOwnership({ ownership, now: () => 0 } as any))
     ownership.active = false
     assert.throws(
-        () => assertRunOwnership({ ownership } as any),
+        () => assertRunOwnership({ ownership, now: () => 0 } as any),
         (error: unknown) => error instanceof OobWriteRevokedError,
     )
+})
+
+test("assertRunOwnership treats an expired monotonic deadline as a timeout", () => {
+    let clock = 10
+    const run: any = {
+        ownership: {
+            runId: "run-deadline-fence",
+            active: true,
+            controller: new AbortController(),
+        } as OobRunOwnership,
+        status: "running",
+        deadlineAt: 20,
+        now: () => clock,
+    }
+    assert.doesNotThrow(() => assertRunOwnership(run), "a future deadline is writable")
+    clock = 25
+    assert.throws(
+        () => assertRunOwnership(run),
+        (error: unknown) => error instanceof OobDeadlineExceededError,
+    )
+    assert.equal(run.status, "timeout", "expiry is classified as a timeout")
+
+    const noDeadline: any = {
+        ownership: {
+            runId: "run-no-deadline",
+            active: true,
+            controller: new AbortController(),
+        } as OobRunOwnership,
+        status: "running",
+        now: () => 10_000,
+    }
+    assert.doesNotThrow(() => assertRunOwnership(noDeadline))
 })
 
 test("a timed-out round does not await a stalled child report", async () => {

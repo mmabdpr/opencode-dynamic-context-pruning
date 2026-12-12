@@ -89,6 +89,17 @@ function monotonicNow(): number {
     return performance.now()
 }
 
+/**
+ * The handler's absolute deadline expired at a stage boundary or inside the
+ * storage fence. It is a timeout partial, never a load/persist failure.
+ */
+class CompressDeadlineError extends Error {
+    constructor() {
+        super("The out-of-band compression deadline expired.")
+        this.name = "CompressDeadlineError"
+    }
+}
+
 export interface CompressEvents {
     compressProgress: CompressProgressEvent
     compressRound: CompressRoundEvent
@@ -419,6 +430,26 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             )
         }
 
+        // The caller's verified baseline and block count, returned unchanged
+        // when the absolute deadline expires before a stage starts. No load or
+        // save runs after this point.
+        const timeoutPartial = (): CompressResult => {
+            const blocks = planned.state.prune.messages.activeBlockIds.size
+            const output: CompressResult = {
+                sessionID,
+                dryRun: false,
+                stopped: "timeout",
+                chunks: 0,
+                rounds: 0,
+                before,
+                after: before,
+                blocks,
+                blocksBefore: blocks,
+            }
+            emitBestEffort(deps.emit, "compressResult", output)
+            return output
+        }
+
         emitBestEffort(deps.emit, "compressProgress", {
             sessionID,
             phase: "preparing",
@@ -476,6 +507,13 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         }
 
         const assertHeld = () => {
+            // The persistence adapter calls this fence before directory
+            // preparation and again immediately before `writeFile`. A load
+            // that starts before the deadline but writes after it must fail as
+            // a timeout partial, not as a revoked or persistence failure.
+            if (now() >= deadline) {
+                throw new CompressDeadlineError()
+            }
             if (!held.isHeld()) {
                 throw new OobWriteRevokedError()
             }
@@ -487,6 +525,12 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 phase: "locked",
                 message: "Lock acquired; starting the out-of-band compression agent.",
             })
+            // Check the absolute deadline before starting each stage: a fast
+            // post-lock stage can resolve after the deadline race already
+            // returned, and must not begin more work or write.
+            if (now() >= deadline) {
+                return timeoutPartial()
+            }
             // Re-read the read-only plan only now that the lock is held and
             // check permission before the write-capable loader can migrate,
             // reset, or save anything. A target that lost permission between
@@ -517,6 +561,11 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                     "permissionDenied",
                 )
             }
+            // The post-lock plan can resolve after the deadline; do not start
+            // the write-capable load in that case.
+            if (now() >= deadline) {
+                return timeoutPartial()
+            }
             // Load the current persisted state only now that permission and the
             // lock are both held. A contender must never migrate, reset, or
             // save prune state before learning the lock is already running.
@@ -530,6 +579,14 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 }),
                 remainingMs(deadline, now),
             )
+            if (
+                loadOutcome.kind === "error" &&
+                loadOutcome.error instanceof CompressDeadlineError
+            ) {
+                // The storage fence stopped the load's write after the
+                // deadline. Return the verified partial without another load.
+                return timeoutPartial()
+            }
             if (
                 loadOutcome.kind === "error" &&
                 loadOutcome.error instanceof OobPermissionDeniedError
@@ -574,6 +631,11 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                     message,
                     "permissionDenied",
                 )
+            }
+            // The load may have completed after the deadline without touching
+            // the fence. Do not start the runner in that case.
+            if (now() >= deadline) {
+                return timeoutPartial()
             }
             let round = 0
             let result: OutOfBandResult

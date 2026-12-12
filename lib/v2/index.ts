@@ -336,6 +336,14 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         expected?: CompressionTargetExpectation,
     ) {
         const session = await ctx.session.get({ sessionID })
+        // A record for another id must never be initialized or saved while
+        // this request holds the requested session's lock (R-0003). Reject it
+        // before any context lookup, agent lookup, or state initialization.
+        if (session.id !== sessionID) {
+            throw new OobTargetLocationError(
+                "The target session record does not match the requested session.",
+            )
+        }
         assertTargetLocation(session)
         const entries = await ctx.session.context({ sessionID })
         const selected = selectAgent(session, entries, agentID)

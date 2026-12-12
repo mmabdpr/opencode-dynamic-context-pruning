@@ -116,6 +116,18 @@ export class OobWriteRevokedError extends Error {
 }
 
 /**
+ * A write fence was entered after the run's absolute monotonic deadline. The
+ * write must not start, and the expiry is a timeout rather than a persistence
+ * failure.
+ */
+export class OobDeadlineExceededError extends Error {
+    constructor(message = "The out-of-band run deadline expired before the write.") {
+        super(message)
+        this.name = "OobDeadlineExceededError"
+    }
+}
+
+/**
  * The exact target record used for initialization no longer permits this
  * compression (permission revoked or the session became a subagent). The run
  * must fail before any state is initialized, migrated, or saved.
@@ -242,6 +254,10 @@ export interface OobRun {
     runId: string
     startedAt: number
     expiresAt: number
+    /** Absolute monotonic deadline supplied by the caller, when present. */
+    deadlineAt?: number
+    /** Monotonic clock paired with `deadlineAt` for write fences. */
+    now: () => number
     agent?: string
     directory: string
     instruction: string
@@ -252,8 +268,12 @@ export interface OobRun {
     maxWrites: number
     maxReadTokens: number
     lastProjectedTokens: number
-    /** Active block count at the latest successful write. */
-    lastActiveBlocks: number
+    /**
+     * Tokens, active block count, and committed write count captured together
+     * at the latest successful write. The timeout fallback reads this as one
+     * unit so a later read-only projection cannot mix values from two commits.
+     */
+    committed?: { tokens: number; blocks: number; chunks: number }
     /**
      * Cumulative net token reduction used for projections. Starts with prior
      * rounds' total, then successful writes add to it.
@@ -1101,6 +1121,13 @@ export function assertRunOwnership(run: OobRun): void {
     if (!run.ownership.active) {
         throw new OobWriteRevokedError()
     }
+    // The persistence adapter calls this fence twice: once before directory
+    // preparation and once immediately before `writeFile`. Checking the run's
+    // monotonic deadline here stops a write whose preparation crossed it.
+    if (run.deadlineAt !== undefined && run.now() >= run.deadlineAt) {
+        run.status = "timeout"
+        throw new OobDeadlineExceededError()
+    }
 }
 
 function assertRunMutable(host: OutOfBandToolHost, run: OobRun): void {
@@ -1670,7 +1697,15 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 run.reclaimedTokens,
             )
             run.lastProjectedTokens = projection.projectedContextTokens
-            run.lastActiveBlocks = afterLoad.state.prune.messages.activeBlockIds.size
+            // Publish one coherent commit snapshot. A later read-only
+            // projection (for example the overview tool) may refresh
+            // `lastProjectedTokens`, but it must never be paired with this
+            // commit's block count in a timeout partial.
+            run.committed = {
+                tokens: projection.projectedContextTokens,
+                blocks: afterLoad.state.prune.messages.activeBlockIds.size,
+                chunks: run.writes,
+            }
             run.revision = targetRevision(afterLoad.state, afterLoad.messages)
             if (reclaimedTokens <= 0) {
                 run.consecutiveNoProgress++
@@ -1951,6 +1986,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         if (current.state.compressPermission !== "allow") {
             throw new OobPermissionDeniedError("permission")
         }
+        // The loader resolves `isSubAgent` from the exact record's parentID.
+        // A transient disallowed parentID on any runner reload is terminal, so
+        // a later clean read cannot turn the denial into a successful save.
+        if (current.state.isSubAgent && !config.experimental.allowSubAgents) {
+            throw new OobPermissionDeniedError("subagent")
+        }
         return { kind: "value", current }
     }
 
@@ -2199,7 +2240,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 () => {},
             )
             async function settleLateChild(): Promise<void> {
-                const created = await bounded(createPromise)
+                // A single cleanup cutoff covers both the unresolved create
+                // and its disposal. A child that resolves just before the bound
+                // must not receive a second full window for disposal.
+                const cutoff = now() + cleanupBoundMs
+                const remainingCleanup = () => Math.max(0, cutoff - now())
+                const created = await bounded(createPromise, remainingCleanup())
                 if (created.kind !== "value") {
                     // The create never resolved inside the cleanup bound, so we
                     // cannot confirm that no child exists. Block publication
@@ -2211,7 +2257,10 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     })
                     return
                 }
-                const disposal = await bounded(disposeLateCreated(created.value))
+                const disposal = await bounded(
+                    disposeLateCreated(created.value),
+                    remainingCleanup(),
+                )
                 if (disposal.kind !== "value") {
                     // The child exists but disposal did not settle inside the
                     // cleanup bound. Fail closed instead of hoping a late
@@ -2268,6 +2317,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 // convert the remaining monotonic budget once; the run itself
                 // uses the monotonic `deadline` for every decision.
                 expiresAt: Date.now() + Math.max(0, remainingMs()),
+                deadlineAt: deadline,
+                now,
                 agent: childAgent,
                 directory: input.directory,
                 instruction,
@@ -2278,7 +2329,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 maxWrites: roundMaxWrites,
                 maxReadTokens: roundMaxRead,
                 lastProjectedTokens: projected,
-                lastActiveBlocks: current.state.prune.messages.activeBlockIds.size,
                 reclaimedTokens: totalReclaimed,
                 consecutiveNoProgress: 0,
                 status: "running",
@@ -2424,13 +2474,14 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 if (run.persistenceError !== undefined) {
                     persistenceFailure ??= run.persistenceError
                 }
-                if (run.writes > 0) {
-                    // A successful write already recorded its verified
-                    // projection and block count. Report those consistently if
-                    // the post-round projection later times out or fails, so a
-                    // new chunk count never pairs with pre-round metrics.
-                    after = run.lastProjectedTokens
-                    blocks = run.lastActiveBlocks
+                if (run.committed) {
+                    // A successful write recorded its verified projection,
+                    // block count, and chunk count together. Report that one
+                    // snapshot if the post-round projection later times out or
+                    // fails, so a newer read-only projection can never be
+                    // paired with an older commit's blocks.
+                    after = run.committed.tokens
+                    blocks = run.committed.blocks
                 }
                 await disposeActiveWorker(run.status)
             }
@@ -2666,6 +2717,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                         if (lockLost) {
                             throw new OobWriteRevokedError()
                         }
+                        // Directory preparation can await past the deadline.
+                        // The second fence (immediately before `writeFile`)
+                        // must stop the write and classify it as a timeout.
+                        if (now() >= deadline) {
+                            throw new OobDeadlineExceededError()
+                        }
                     },
                 })
                 const saveOutcome = await bounded(savePromise)
@@ -2677,10 +2734,20 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     await settleWithinBound(savePromise.catch(() => {}))
                     persistenceFailure ??= new OobPersistenceError()
                 } else if (saveOutcome.kind === "error") {
-                    persistenceFailure ??= new OobPersistenceError()
-                    logger.debug("Failed to persist the restored out-of-band state", {
-                        error: String(saveOutcome.error),
-                    })
+                    if (saveOutcome.error instanceof OobDeadlineExceededError) {
+                        // Expiry at a pre-write fence is a timeout partial, not
+                        // a persistence failure: nothing was written.
+                        if (stopped !== "failed" && stopped !== "timeout") {
+                            stopped = "timeout"
+                            stopDetail = "wall-clock limit reached during the cleanup save"
+                            errorText = stopDetail
+                        }
+                    } else {
+                        persistenceFailure ??= new OobPersistenceError()
+                        logger.debug("Failed to persist the restored out-of-band state", {
+                            error: String(saveOutcome.error),
+                        })
+                    }
                 } else {
                     publication = { kind: "saved" }
                 }

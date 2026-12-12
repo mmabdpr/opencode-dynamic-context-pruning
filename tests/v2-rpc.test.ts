@@ -106,7 +106,7 @@ interface HarnessOptions {
     tryAcquire?: (sessionID: string) => Promise<OobLockHandle>
     load?: (
         sessionID: string,
-        options: { signal?: AbortSignal },
+        options: { signal?: AbortSignal; assertOwnership?: () => void },
     ) => Promise<{ state: SessionState; messages: WithParts[] }>
     loadPlan?: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     run?: (input: CompressRunInput) => Promise<OutOfBandResult>
@@ -292,6 +292,7 @@ test("round observer delegates to the shared runtime and never breaks it", async
         childSessionID: "child-1",
         runId: "run-1",
         status: "running",
+        now: () => 0,
         ownership: runOwnership("run-1"),
     } as OobRun
     observed.register(run)
@@ -309,6 +310,7 @@ test("round observer delegates to the shared runtime and never breaks it", async
             childSessionID: "child-2",
             runId: "run-2",
             status: "running",
+            now: () => 0,
             ownership: runOwnership("run-2"),
         } as OobRun),
     )
@@ -322,6 +324,7 @@ test("round observer delegates to the shared runtime and never breaks it", async
             childSessionID: "child-3",
             runId: "run-3",
             status: "running",
+            now: () => 0,
             ownership: runOwnership("run-3"),
         } as OobRun),
     )
@@ -390,6 +393,7 @@ test("run adapter binds the plugin runner, shared runtime, and held lock", async
         childSessionID: "child-1",
         runId: "run-1",
         status: "running",
+        now: () => 0,
         ownership: runOwnership("run-1"),
     } as OobRun)
     assert.deepEqual(rounds, [{ runId: "run-1", childSessionID: "child-1" }])
@@ -709,6 +713,94 @@ test("a post-lock plan failure releases the lock and starts no run", async () =>
         (h.events.at(-1)?.data as { message: string }).message,
         COMPRESS_PUBLIC_ERRORS.loadFailed,
     )
+})
+
+test("a post-lock plan that resolves after the deadline returns the verified timeout partial", async () => {
+    let clock = 0
+    let plans = 0
+    const h = harness({
+        now: () => clock,
+        loadPlan: async () => {
+            plans += 1
+            if (plans === 2) {
+                // The fast post-lock plan returns after the absolute deadline.
+                clock = 120_000
+            }
+            return { state: h.state, messages: [] }
+        },
+    })
+    const output = (await h.handler(input({ timeoutMinutes: 1 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.dryRun, false)
+    assert.equal(output.chunks, 0)
+    assert.equal(output.rounds, 0)
+    assert.equal(output.before, output.after, "the verified baseline is reported unchanged")
+    assert.equal(output.blocks, output.blocksBefore)
+    assert.equal(h.calls.loadPlan, 2)
+    assert.equal(h.calls.load, 0, "no write-capable load may start after the deadline")
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal(h.events.at(-1)?.name, "compressResult")
+    assert.equal((h.events.at(-1)?.data as CompressResult).stopped, "timeout")
+})
+
+test("the write-capable load's storage fence rejects a load that crosses the deadline", async () => {
+    let clock = 0
+    const h = harness({
+        now: () => clock,
+        load: async (_sessionID, loadOptions) => {
+            // The loader calls the handler fence only after the clock moved, so
+            // the fence, not the pre-load stage check, must stop the run.
+            clock = 120_000
+            loadOptions.assertOwnership?.()
+            return { state: h.state, messages: [] }
+        },
+    })
+    const output = (await h.handler(input({ timeoutMinutes: 1 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.before, output.after)
+    assert.equal(h.calls.load, 1)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.release, 1)
+})
+
+test("a lock that settles after the deadline returns the timeout partial without loading", async () => {
+    let clock = 0
+    const h = harness({
+        now: () => clock,
+        tryAcquire: async () => {
+            clock = 120_000
+            return h.held
+        },
+    })
+    const output = (await h.handler(input({ timeoutMinutes: 1 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "timeout")
+    assert.equal(h.calls.loadPlan, 1, "only the preflight plan runs")
+    assert.equal(h.calls.load, 0)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+})
+
+test("a write-capable load that returns after the deadline starts no worker", async () => {
+    let clock = 0
+    const h = harness({
+        now: () => clock,
+        load: async () => {
+            clock = 120_000
+            return { state: h.state, messages: [] }
+        },
+    })
+    const output = (await h.handler(input({ timeoutMinutes: 1 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "timeout")
+    assert.equal(h.calls.load, 1)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.release, 1)
 })
 
 test("a permission revoked at the write-capable reload is denied defensively", async () => {
@@ -1483,6 +1575,57 @@ test("the registered compress handler runs end to end and keeps raw text off the
     }
 })
 
+test("a write-capable load whose record id differs from the request is rejected", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-record-id-"))
+    const sessionID = `ses_rpc_record_id_${Date.now()}`
+    const record: FakeSessionInfo = {
+        id: sessionID,
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+        location: { directory, workspaceID: "ws-1" },
+        permissions: [],
+    }
+    const sessions = new Map<string, FakeSessionInfo>([[sessionID, record]])
+    let contexts = 0
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions,
+        entries: (id) => {
+            if (id === sessionID) contexts += 1
+            return []
+        },
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        // Attempt 3 is the write-capable load: same location, different id.
+        getSession: (id, attempt) =>
+            id === sessionID && attempt === 3
+                ? { ...record, id: "ses_other_id" }
+                : sessions.get(id),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+
+    try {
+        const output = await h.handlers.compress!(
+            { sessionID, timeoutMinutes: 1 },
+            rpcCallContext(),
+        )
+
+        assert.equal(output.type, "runFailed")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.equal(contexts, 2, "only the read-only plans read the context")
+        assert.equal(h.agentGets(), 2, "no agent lookup for the mismatched record")
+        assert.equal(h.memory.writes.length, 0)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+    } finally {
+        await cleanup?.()
+    }
+})
+
 test("the registered worker tools write through the injected storage", async () => {
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
     const sessionID = "ses_rpc_registered_writes"
@@ -1911,6 +2054,8 @@ function lateTargetHarness(options: {
     mismatchAt?: number
     /** Returns a record with a parentID from this read on. */
     subagentAt?: number
+    /** Reports a parentID only at this exact read so a later read can clear it. */
+    subagentOnlyAt?: number
 }): ReturnType<typeof pluginHarness> & { attempts: number[] } {
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
     const record: FakeSessionInfo = {
@@ -1960,6 +2105,9 @@ function lateTargetHarness(options: {
                 return { ...record, id: `${options.sessionID}-moved` }
             }
             if (options.subagentAt !== undefined && attempt >= options.subagentAt) {
+                return { ...record, parentID: "ses_parent" }
+            }
+            if (options.subagentOnlyAt !== undefined && attempt === options.subagentOnlyAt) {
                 return { ...record, parentID: "ses_parent" }
             }
             if (options.movedAt !== undefined && attempt >= options.movedAt) {
@@ -2175,6 +2323,39 @@ test("a denial on a runner reload stays terminal even when cleanup allows", asyn
             h.memory.writes.length,
             writesBefore,
             "a denial is terminal even if a later read allows",
+        )
+        assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a transient parentID on a runner reload denies the registered run", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const sessionID = "ses_rpc_subagent_then_allow"
+    // Attempt 8 is the post-round reload; attempt 9 is the cleanup validation.
+    // The record carries a parentID only at attempt 8, so cleanup later reads
+    // an eligible record and the denial must still be terminal.
+    const h = lateTargetHarness({ sessionID, subagentOnlyAt: 8 })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const writesBefore = h.memory.writes.length
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.ok(h.attempts.includes(8), "the work reload must observe the parentID")
+        assert.ok(h.attempts.includes(9), "cleanup must run against the later eligible record")
+        assert.equal(output.type, "permissionDenied")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.subagentDenied)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+        assert.equal(
+            h.memory.writes.length,
+            writesBefore,
+            "a transient subagent denial must block every later save",
         )
         assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
     } finally {

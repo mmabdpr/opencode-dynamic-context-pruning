@@ -14,6 +14,7 @@ import {
     OOB_READ_TOKEN_BUDGET,
     OOB_ROUND_READ_TOKEN_BUDGET,
     OOB_WALL_CLOCK_MS,
+    OobDeadlineExceededError,
     parseOutOfBandWorkerDecision,
     PROTECTED_CONTENT_HEADINGS,
     runOutOfBandAgent,
@@ -169,8 +170,10 @@ function createHarness(
     const runtime = createOutOfBandRuntime()
     const legacyCalls: Array<{ args: any; toolCtx: any }> = []
 
-    const fakeLegacyFor = (state: SessionState) => ({
+    const fakeLegacyFor = (state: SessionState, hooks?: { assertOwnership?: () => void }) => ({
         async execute(args: any, toolCtx: any) {
+            // Mirror the production legacy writer's commit fence.
+            hooks?.assertOwnership?.()
             legacyCalls.push({ args, toolCtx })
             const entry = args.content[0]
             const startId = state.messageIds.byRef.get(entry.startId)
@@ -286,6 +289,7 @@ function createHarness(
             runId: "run-1",
             startedAt: Date.now(),
             expiresAt: Date.now() + 60_000,
+            now: () => Date.now(),
             agent: "build",
             directory: "/tmp/project",
             instruction: "test instruction",
@@ -296,7 +300,6 @@ function createHarness(
             maxWrites: options.maxWrites ?? 3,
             maxReadTokens: 2_000_000,
             lastProjectedTokens: 0,
-            lastActiveBlocks: target.state.prune.messages.activeBlockIds.size,
             reclaimedTokens: 0,
             consecutiveNoProgress: 0,
             status: "running",
@@ -631,6 +634,104 @@ test("unknown, expired, and over-budget runs fail closed", async () => {
     budget.registerRun()
     await budget.call("dcp_oob_overview", {})
     await assert.rejects(budget.call("dcp_oob_overview", {}), /tool-call budget exhausted/)
+})
+
+test("a worker write fence entered after the deadline writes nothing and the round times out", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const state = harness.target.state
+    const blocksBefore = state.prune.messages.activeBlockIds.size
+    let clock = 0
+    const interrupts: string[] = []
+    const files = new Map<string, string>()
+    const writes: string[] = []
+    const storage = {
+        baseDir: "/mem/oob-deadline",
+        throwOnError: true,
+        io: {
+            existsSync: (path: string) => files.has(path),
+            mkdir: async () => {},
+            readFile: async (path: string) => {
+                const content = files.get(path)
+                if (content === undefined) throw new Error(`ENOENT: ${path}`)
+                return content
+            },
+            writeFile: async (path: string, content: string) => {
+                writes.push(path)
+                files.set(path, content)
+            },
+            readdir: async (path: string) =>
+                [...files.keys()]
+                    .filter((file) => file.startsWith(`${path}/`))
+                    .map((file) => file.slice(path.length + 1)),
+        },
+    }
+    const session = {
+        async create() {
+            return { id: "child-deadline-write" }
+        },
+        async prompt({ sessionID }: { sessionID: string }) {
+            const overview = await harness.call("dcp_oob_overview", {}, sessionID)
+            assert.match(overview, /candidateRanges/)
+            await harness.call("dcp_oob_read", { startRef: "@1@", endRef: "@3@" }, sessionID)
+            // Cross the run's monotonic deadline before the worker's commit
+            // fence is consulted.
+            clock = 200
+            await assert.rejects(
+                harness.call(
+                    "dcp_oob_compress",
+                    {
+                        topic: "Too late",
+                        startId: "@1@",
+                        endId: "@3@",
+                        summary: "late summary",
+                    },
+                    sessionID,
+                ),
+                (error: unknown) => error instanceof OobDeadlineExceededError,
+            )
+        },
+        async wait() {},
+        async context() {
+            return childEntries("done\nDCP-OOB: DONE")
+        },
+        async get() {
+            return {
+                id: "child-deadline-write",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt({ sessionID }: { sessionID: string }) {
+            interrupts.push(sessionID)
+        },
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 100,
+        now: () => clock,
+        cleanupTimeoutMs: 10,
+        removeChild: async (sessionID: string) => {
+            interrupts.push(sessionID)
+        },
+        lock: harness.host.lock,
+        storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.rounds, 1)
+    assert.equal(state.prune.messages.activeBlockIds.size, blocksBefore)
+    assert.equal(harness.legacyCalls.length, 0, "the fenced write must not be applied")
+    assert.deepEqual(interrupts, ["child-deadline-write"])
+    assert.equal(writes.length, 0, "a deadlined run must not persist")
 })
 
 test("runs an autonomous child that reads, decides, writes, and reports", async () => {
