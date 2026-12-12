@@ -7,8 +7,13 @@
  * assignment happens before `lib/state` resolves a storage path.
  */
 
-import { mkdtempSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-process.env.XDG_DATA_HOME = mkdtempSync(join(tmpdir(), "dcp-test-home-"))
+const testDataHome = mkdtempSync(join(tmpdir(), "dcp-test-home-"))
+process.env.XDG_DATA_HOME = testDataHome
+
+process.on("exit", () => {
+    rmSync(testDataHome, { recursive: true, force: true })
+})

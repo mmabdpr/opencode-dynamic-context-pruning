@@ -1,7 +1,9 @@
+// Must stay first: points persistence at a throwaway XDG data directory.
+import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
 import test, { after } from "node:test"
 import { existsSync, unlinkSync } from "node:fs"
-import { homedir } from "node:os"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
     buildTranscript,
@@ -20,13 +22,21 @@ import {
     type OutOfBandToolHost,
 } from "../lib/compress/oob"
 import { assignMessageRefs } from "../lib/message-ids"
-import { createSessionState, type SessionState, type WithParts } from "../lib/state"
+import {
+    createSessionState,
+    saveSessionState,
+    type SessionState,
+    type WithParts,
+} from "../lib/state"
 import { countAllMessageTokens, countTokens } from "../lib/token-utils"
 import { allocateBlockId, wrapCompressedSummary } from "../lib/compress/state"
 import { syncCompressionBlocks } from "../lib/messages"
 
 const sessionsToClean = new Set<string>()
-const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
+const dataHome = process.env.XDG_DATA_HOME ?? ""
+if (!dataHome) {
+    throw new Error("tests must set XDG_DATA_HOME via tests/helpers/isolate-data-home")
+}
 
 after(() => {
     for (const sessionID of sessionsToClean) {
@@ -296,6 +306,26 @@ function childEntries(report: string) {
         },
     ]
 }
+
+test("session persistence from this file lands in the isolated data home", async () => {
+    const state = createSessionState("compact")
+    state.sessionId = "ses_oob_tools_persistence_check"
+    state.stats.totalPruneTokens = 3
+    sessionsToClean.add(state.sessionId)
+
+    await saveSessionState(state, logger())
+
+    const statePath = join(
+        dataHome,
+        "opencode",
+        "storage",
+        "plugin",
+        "dcp",
+        `${state.sessionId}.json`,
+    )
+    assert.equal(statePath.startsWith(tmpdir()), true)
+    assert.equal(existsSync(statePath), true)
+})
 
 test("overview exposes projected tokens, block refs, and paginated ranges", async () => {
     const harness = createHarness({ withBlock: true })
