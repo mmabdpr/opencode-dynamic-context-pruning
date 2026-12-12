@@ -17,7 +17,7 @@ export function isMessageWithInfo(message: unknown): message is WithParts {
         typeof info.sessionID === "string" &&
         info.sessionID.length > 0 &&
         (info.role === "user" || info.role === "assistant") &&
-        info.time !== undefined &&
+        info.time != null &&
         typeof info.time === "object" &&
         typeof info.time.created === "number" &&
         Array.isArray(parts)

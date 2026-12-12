@@ -278,6 +278,13 @@ test("isMessageWithInfo rejects malformed messages", () => {
     )
     assert.equal(
         isMessageWithInfo({
+            info: { id: "m", sessionID: SESSION, role: "user", time: null },
+            parts: [],
+        }),
+        false,
+    )
+    assert.equal(
+        isMessageWithInfo({
             info: { id: "m", sessionID: SESSION, role: "user", time: { created: "1" } },
             parts: [],
         }),
@@ -987,7 +994,7 @@ test("prune skips compacted messages and handles question input absence", () => 
         time: { created: 1 },
     })
     const question = completedToolPart("q", "question", "question", "q-out", {})
-    const messages = [old, userMessage("q", [question])]
+    const messages = [old, userMessage("q", [question], { time: { created: 20 } })]
     prune(state, logger(), buildConfig(), messages)
     assert.equal(
         old.parts[0] && (old.parts[0] as { state: { output: string } }).state.output,
@@ -1034,10 +1041,11 @@ test("prune replaces string inputs for errored tools", () => {
 test("prune skips non-tool parts and unpruned tools in compacted ranges", () => {
     const state = createSessionState()
     state.prune.tools.set("pruned", 1)
-    const message = assistantMessage("a", [
-        textPart("a", "hello"),
-        completedToolPart("a", "pruned", "read", "out"),
-    ])
+    const message = assistantMessage(
+        "a",
+        [textPart("a", "hello"), completedToolPart("a", "pruned", "read", "out")],
+        { time: { created: 20 } },
+    )
     // A compacted message exercises the compacted early-continue in every prune pass.
     state.lastCompaction = 10
     const compacted = assistantMessage("b", [completedToolPart("b", "pruned", "read", "kept")], {
