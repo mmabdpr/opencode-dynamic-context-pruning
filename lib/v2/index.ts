@@ -259,7 +259,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         agentID?: string,
         knownSession?: SessionRecord,
         reload = false,
+        storageOverride?: StorageOptions,
     ) {
+        const storage = storageOverride ?? options.storage
         const [session, entries] = knownSession
             ? [knownSession, await ctx.session.context({ sessionID })]
             : await Promise.all([
@@ -285,17 +287,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             logger,
             messages,
             config.manualMode.enabled,
-            options.storage,
+            storage,
             reload,
         )
-        await checkSession(
-            client,
-            state,
-            logger,
-            messages,
-            config.manualMode.enabled,
-            options.storage,
-        )
+        await checkSession(client, state, logger, messages, config.manualMode.enabled, storage)
         state.compressPermission = compressPermissionFor(agent, session)
         return { state, entries, session, messages }
     }
@@ -307,10 +302,15 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
      * the window where a target moves between the preflight verify and load.
      * Snapshot and manual keep using the shared loader unchanged.
      */
-    async function loadCompressionTarget(sessionID: string, agentID?: string, reload = false) {
+    async function loadCompressionTarget(
+        sessionID: string,
+        agentID?: string,
+        reload = false,
+        storageOverride?: StorageOptions,
+    ) {
         const session = await ctx.session.get({ sessionID })
         assertTargetLocation(session)
-        return load(sessionID, agentID, session, reload)
+        return load(sessionID, agentID, session, reload, storageOverride)
     }
 
     function compressPermissionFor(
@@ -863,10 +863,15 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     const compressRpc = createCompressRpcHandler({
         config,
         verifyTarget: verifyCompressTarget,
-        load: async (sessionID) => {
+        load: async (sessionID, loadOptions) => {
             // Reload persisted state under the acquired lock so a later holder
-            // never overwrites what a previous process already saved.
-            const { state, messages } = await loadCompressionTarget(sessionID, undefined, true)
+            // never overwrites what a previous process already saved. The
+            // signal cancels a stalled loader's writes if the RPC deadline
+            // expires before the load returns.
+            const { state, messages } = await loadCompressionTarget(sessionID, undefined, true, {
+                ...options.storage,
+                signal: loadOptions.signal,
+            })
             return { state, messages }
         },
         loadPlan,

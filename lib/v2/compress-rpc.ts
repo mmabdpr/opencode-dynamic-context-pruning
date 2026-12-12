@@ -175,7 +175,10 @@ export interface CompressRpcDeps {
      */
     verifyTarget: (sessionID: string) => Promise<{ parentID?: string }>
     /** Write-capable loader used by a real run. */
-    load: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
+    load: (
+        sessionID: string,
+        options: { signal?: AbortSignal },
+    ) => Promise<{ state: SessionState; messages: WithParts[] }>
     /** Read-only loader used by a dry run; must not persist migrated state. */
     loadPlan: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     lock: OobSessionLock
@@ -459,8 +462,15 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             // lock are both held. A contender must never migrate, reset, or
             // save prune state before learning the lock is already running.
             let current: { state: SessionState; messages: WithParts[] }
-            const loadOutcome = await withinDeadline(deps.load(sessionID), remainingMs(deadline))
+            const loadAbort = new AbortController()
+            const loadOutcome = await withinDeadline(
+                deps.load(sessionID, { signal: loadAbort.signal }),
+                remainingMs(deadline),
+            )
             if (loadOutcome.kind !== "value") {
+                // A stalled loader may still save migrated state; cancel it so
+                // nothing commits after the lock is released.
+                loadAbort.abort()
                 return reportFailure(
                     deps.emit,
                     fail,

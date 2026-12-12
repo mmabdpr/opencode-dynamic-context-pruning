@@ -98,7 +98,10 @@ interface HarnessOptions {
     allowSubAgents?: boolean
     verifyTarget?: (sessionID: string) => Promise<void>
     tryAcquire?: (sessionID: string) => Promise<OobLockHandle>
-    load?: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
+    load?: (
+        sessionID: string,
+        options: { signal?: AbortSignal },
+    ) => Promise<{ state: SessionState; messages: WithParts[] }>
     loadPlan?: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     run?: (input: CompressRunInput) => Promise<OutOfBandResult>
     persist?: (state: SessionState, options?: { signal?: AbortSignal }) => Promise<void>
@@ -159,10 +162,10 @@ function harness(options: HarnessOptions = {}) {
             }
             return { parentID: options.subAgent ? "ses_parent" : undefined }
         },
-        load: async (sessionID) => {
+        load: async (sessionID, loadOptions) => {
             calls.load += 1
             if (options.load) {
-                return options.load(sessionID)
+                return options.load(sessionID, loadOptions)
             }
             return { state, messages: [] }
         },
@@ -604,9 +607,13 @@ test("a final save that stalls is bounded, cancelled, and releases the lock", as
     assert.equal(persistSignal?.aborted, true, "the stalled persist must be cancelled")
 })
 
-test("a load that stalls under the lock is bounded and releases the lock", async () => {
+test("a load that stalls under the lock is bounded, cancelled, and releases the lock", async () => {
+    let loadSignal: AbortSignal | undefined
     const h = harness({
-        load: () => new Promise(() => {}),
+        load: (_sessionID, options) => {
+            loadSignal = options?.signal
+            return new Promise(() => {})
+        },
     })
     const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
 
@@ -616,6 +623,7 @@ test("a load that stalls under the lock is bounded and releases the lock", async
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.calls.run, 0)
     assert.equal(h.calls.persist, 0)
+    assert.equal(loadSignal?.aborted, true, "the stalled load must be cancelled")
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "run-failed")
     assert.equal(
         (h.events.at(-1)?.data as { message: string }).message,
