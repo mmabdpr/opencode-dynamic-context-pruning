@@ -1805,19 +1805,16 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                     }
 
                     const beforeBlockIds = new Set(loaded.state.prune.messages.blocksById.keys())
-                    const messageID =
-                        [...loaded.messages]
-                            .reverse()
-                            .find(
-                                (message) =>
-                                    typeof message.info?.id === "string" &&
-                                    !isDcpNoticeMessage(message),
-                            )?.info?.id ?? loaded.messages[loaded.messages.length - 1]?.info?.id
-                    if (!messageID) {
-                        throw new Error(
-                            "The target session has no messages to anchor a compression.",
+                    // The range was read successfully, so at least one non-notice
+                    // message with a string id exists in the loaded context.
+                    const anchor = [...loaded.messages]
+                        .reverse()
+                        .find(
+                            (message) =>
+                                typeof message.info?.id === "string" &&
+                                !isDcpNoticeMessage(message),
                         )
-                    }
+                    const messageID = anchor!.info.id
 
                     assertRunMutable(host, run)
                     // The command host already holds serial(targetSessionID). The

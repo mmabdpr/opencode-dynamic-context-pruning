@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
     buildTranscript,
+    DCP_NOTICE_PREFIX,
     createOutOfBandRuntime,
     createOutOfBandTools,
     OOB_DEFAULT_INSTRUCTION,
@@ -1634,4 +1635,124 @@ test("an empty user instruction falls back to the default agent instruction", as
     })
 
     assert.ok(prompts[0].text.includes(OOB_DEFAULT_INSTRUCTION))
+})
+
+test("worker writes reject invalid status, boundaries, refs, and unread ranges", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const run = harness.registerRun()
+    await harness.call("dcp_oob_overview", {})
+
+    run.status = "no-progress"
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Bad status",
+            startId: "@1@",
+            endId: "@2@",
+            summary: "short",
+        }),
+        /DCP out-of-band run is no-progress; no further writes are allowed/,
+    )
+    run.status = "running"
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Bad ref",
+            startId: "not-a-ref",
+            endId: "not-a-ref",
+            summary: "short",
+        }),
+        /must be message refs/,
+    )
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Unmapped",
+            startId: "@99@",
+            endId: "@99@",
+            summary: "short",
+        }),
+        /not mapped to a current message/,
+    )
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Reversed",
+            startId: "@3@",
+            endId: "@1@",
+            summary: "short",
+        }),
+        /startId appears after endId/,
+    )
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Unread",
+            startId: "@1@",
+            endId: "@3@",
+            summary: "short",
+        }),
+        /Read messages @1@\.\.@3@ to completion/,
+    )
+    assert.equal(harness.legacyCalls.length, 0)
+})
+
+test("replacing an inactive block is rejected", async () => {
+    const harness = createHarness({ withBlock: true, maxWrites: 3 })
+    const run = harness.registerRun()
+    const overview = await harness.call("dcp_oob_overview", {})
+    const blockRef = /@b\d+@/.exec(overview)?.[0] ?? "@b1@"
+    harness.target.block.active = false
+    harness.target.block.deactivatedByUser = true
+    run.revision = targetRevision(harness.target.state, harness.target.messages)
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Inactive",
+            startId: blockRef,
+            endId: blockRef,
+            summary: "short",
+        }),
+        /is not active/,
+    )
+    assert.equal(run.writes, 0)
+})
+
+test("consecutive writes with no net reduction stop the round", async () => {
+    const harness = createHarness({ maxWrites: 10 })
+    const run = harness.registerRun()
+    await harness.call("dcp_oob_overview", {})
+    await harness.call("dcp_oob_read", { startRef: "@4@", endRef: "@4@" })
+
+    let output = ""
+    for (let index = 0; index < 3; index++) {
+        output = await harness.call("dcp_oob_compress", {
+            topic: `Pointless ${index}`,
+            startId: "@4@",
+            endId: "@4@",
+            summary: "an intentionally verbose summary ".repeat(60),
+        })
+        await harness.call("dcp_oob_read", { startRef: "@4@", endRef: "@4@" })
+    }
+
+    assert.match(output, /stopped after consecutive writes with no net token reduction/)
+    assert.equal(run.status, "no-progress")
+})
+
+test("a reference that maps to a missing message is rejected", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const run = harness.registerRun()
+    await harness.call("dcp_oob_overview", {})
+    harness.target.state.messageIds.byRef.set("@9@", "ghost-message")
+    run.revision = targetRevision(harness.target.state, harness.target.messages)
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Ghost",
+            startId: "@9@",
+            endId: "@9@",
+            summary: "short",
+        }),
+        /no longer in the target context/,
+    )
+    assert.equal(harness.legacyCalls.length, 0)
 })
