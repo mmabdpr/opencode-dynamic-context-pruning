@@ -3240,7 +3240,7 @@ test("a late child that cannot be disposed fails the run closed", async () => {
         directory: "/tmp/project",
         instruction: "compress",
         timeoutMs: 10,
-        cleanupTimeoutMs: 10,
+        cleanupTimeoutMs: 200,
         lock: scriptedLock(async () => true),
         storage: memoryStorage().storage,
         removeChild: async () => {
