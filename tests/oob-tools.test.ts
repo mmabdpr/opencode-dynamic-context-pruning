@@ -16,6 +16,7 @@ import {
     OOB_WALL_CLOCK_MS,
     OobDeadlineExceededError,
     parseOutOfBandWorkerDecision,
+    projectContextTokens,
     PROTECTED_CONTENT_HEADINGS,
     runOutOfBandAgent,
     targetRevision,
@@ -679,6 +680,122 @@ test("a range write that consumes an existing block subtracts its summary tokens
     })
     assert.match(output, /write applied/)
     assert.equal(run.writes, 1)
+})
+
+test("a range writer that creates no block fails the round without a reload or chunk", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const state = harness.target.state
+    let writerCalls = 0
+    harness.host.legacyFor = (() => ({
+        async execute() {
+            writerCalls += 1
+            return "Compressed messages."
+        },
+    })) as any
+
+    let reloads = 0
+    const baseLoadTarget = harness.host.loadTarget
+    harness.host.loadTarget = async (sessionID: string) => {
+        reloads += 1
+        return baseLoadTarget(sessionID)
+    }
+
+    const childID = "child-no-block"
+    const session = {
+        async create() {
+            return { id: childID }
+        },
+        async prompt({ sessionID }: { sessionID: string }) {
+            await harness.call("dcp_oob_read", { startRef: "@1@", endRef: "@3@" }, sessionID)
+            const reloadsBeforeWrite = reloads
+            await assert.rejects(
+                harness.call(
+                    "dcp_oob_compress",
+                    {
+                        topic: "No block",
+                        startId: "@1@",
+                        endId: "@3@",
+                        summary: "short summary",
+                    },
+                    sessionID,
+                ),
+                /did not create a compression block/,
+            )
+            assert.equal(
+                reloads,
+                reloadsBeforeWrite + 1,
+                "only the pre-write load runs; the guard fails before the reload",
+            )
+            assert.equal(harness.runtime.runs.get(childID)?.writes, 0, "no chunk is counted")
+            throw new Error("the blockless write must fail the round")
+        },
+        async wait() {},
+        async context() {
+            return childEntries("unreachable")
+        },
+        async get() {
+            return { id: childID, agent: "build", model: { providerID: "provider", id: "model" } }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 20,
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(writerCalls, 1)
+    assert.equal(harness.runtime.runs.size, 0)
+})
+
+test("a successful write response reports the post-reload token projection", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const run = harness.registerRun()
+    run.rangeReads.set("@1@:@3@", buildTranscript(harness.target.messages, 0, 2))
+    const baseLoadTarget = harness.host.loadTarget
+    let loads = 0
+    harness.host.loadTarget = async (sessionID: string) => {
+        loads += 1
+        if (loads === 2) {
+            // The target gains content between the commit snapshot and the
+            // reload, so the pre-reload projection differs from the fresh one.
+            harness.target.messages.push(message("m-extra", "user", 99, "extra ".repeat(200)))
+        }
+        return baseLoadTarget(sessionID)
+    }
+
+    const output = await harness.call("dcp_oob_compress", {
+        topic: "Projection",
+        startId: "@1@",
+        endId: "@3@",
+        summary: "short summary",
+    })
+    const expected = projectContextTokens(
+        harness.target.state,
+        harness.target.messages,
+        run.reclaimedTokens,
+    )
+    const projected = Number(/projectedContextTokens: (\d+)/.exec(output)![1])
+    assert.equal(projected, expected.projectedContextTokens)
+    assert.notEqual(
+        run.lastProjectedTokens,
+        expected.projectedContextTokens,
+        "the commit snapshot must differ from the post-reload projection",
+    )
+    assert.equal(
+        run.committed?.tokens,
+        run.lastProjectedTokens,
+        "the timeout fallback keeps the commit-time projection",
+    )
+    assert.match(output, new RegExp(`reportedContextTokens: ${expected.reportedContextTokens}`))
 })
 
 test("only one active out-of-band run is allowed per target", () => {

@@ -775,6 +775,85 @@ test("a post-lock plan that resolves after the deadline returns the verified tim
     assert.equal((h.events.at(-1)?.data as CompressResult).stopped, "timeout")
 })
 
+test("a post-lock plan rejection after the deadline returns the verified timeout partial", async () => {
+    let clock = 0
+    let plans = 0
+    const h = harness({
+        now: () => clock,
+        loadPlan: async () => {
+            plans += 1
+            if (plans === 2) {
+                // The plan rejects quickly, but after the monotonic deadline.
+                clock = 120_000
+                throw new Error("post-lock plan read failed")
+            }
+            return { state: h.state, messages: [] }
+        },
+    })
+    h.state.systemPromptTokens = 1_234
+    const output = (await h.handler(input({ timeoutMinutes: 1 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.before, 1_234, "carries the caller's nonzero verified baseline")
+    assert.equal(output.after, 1_234)
+    assert.equal(h.calls.load, 0)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal(h.events.at(-1)?.name, "compressResult")
+    assert.equal((h.events.at(-1)?.data as CompressResult).stopped, "timeout")
+})
+
+test("a write-capable load rejection after the deadline is aborted and returns the timeout partial", async () => {
+    let clock = 0
+    let loadSignal: AbortSignal | undefined
+    const h = harness({
+        now: () => clock,
+        load: async (_sessionID, options) => {
+            loadSignal = options?.signal
+            clock = 120_000
+            throw new Error("write-capable load read failed")
+        },
+    })
+    h.state.systemPromptTokens = 2_500
+    const output = (await h.handler(input({ timeoutMinutes: 1 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.before, 2_500, "carries the caller's nonzero verified baseline")
+    assert.equal(output.after, 2_500)
+    assert.equal(h.calls.load, 1)
+    assert.equal(h.calls.run, 0)
+    assert.equal(loadSignal?.aborted, true, "the failed load must be cancelled")
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal((h.events.at(-1)?.data as CompressResult).stopped, "timeout")
+})
+
+test("a post-lock plan rejection before the deadline still fails as runFailed", async () => {
+    let plans = 0
+    const h = harness({
+        now: () => 0,
+        loadPlan: async () => {
+            plans += 1
+            if (plans === 2) {
+                throw new Error("post-lock plan read failed before the deadline")
+            }
+            return { state: h.state, messages: [] }
+        },
+    })
+    const output = await h.handler(input({ timeoutMinutes: 1 }), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal(h.calls.load, 0)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.acquire, 1)
+    assert.equal(h.lockCalls.release, 1)
+    assert.equal(
+        (h.events.at(-1)?.data as { message: string }).message,
+        COMPRESS_PUBLIC_ERRORS.loadFailed,
+    )
+})
+
 test("the write-capable load's storage fence rejects a load that crosses the deadline", async () => {
     let clock = 0
     const h = harness({

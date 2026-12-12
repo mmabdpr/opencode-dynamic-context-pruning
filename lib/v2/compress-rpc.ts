@@ -548,6 +548,11 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 return timeoutPartial()
             }
             if (lockedPlan.kind !== "value") {
+                // A rejection that settles after the absolute deadline but
+                // before the timer callback is a timeout, not a load failure.
+                if (now() >= deadline) {
+                    return timeoutPartial()
+                }
                 return reportFailure(
                     deps.emit,
                     fail,
@@ -625,6 +630,11 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 // A stalled loader may still save migrated state; cancel it so
                 // nothing commits after the lock is released.
                 loadAbort.abort()
+                // A rejection that settles after the absolute deadline but
+                // before the timer callback is a timeout, not a load failure.
+                if (now() >= deadline) {
+                    return timeoutPartial()
+                }
                 return reportFailure(
                     deps.emit,
                     fail,

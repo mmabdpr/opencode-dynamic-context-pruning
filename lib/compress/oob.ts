@@ -1749,7 +1749,7 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                     `block: ${blockRef}`,
                     `summaryTokens: ${summaryTokens}`,
                     `reclaimedTokens: ${reclaimedTokens}`,
-                    `projectedContextTokens: ${run.lastProjectedTokens}`,
+                    `projectedContextTokens: ${projection.projectedContextTokens}`,
                     `reportedContextTokens: ${projection.reportedContextTokens}`,
                     `modelContextLimit: ${afterLoad.state.modelContextLimit && afterLoad.state.modelContextLimit > 0 ? afterLoad.state.modelContextLimit : "unknown"}`,
                     `activeCompressionBlocks: ${[...afterLoad.state.prune.messages.blocksById.values()].filter((block) => block.active).length}`,
