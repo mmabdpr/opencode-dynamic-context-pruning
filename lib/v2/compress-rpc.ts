@@ -66,8 +66,10 @@ type DeadlineOutcome<T> =
  */
 function withinDeadline<T>(promise: Promise<T>, remainingMs: number): Promise<DeadlineOutcome<T>> {
     return new Promise((resolve) => {
+        // This timer settles an awaited promise, so it must stay referenced.
+        // Unref'ing it let the event loop drain before the deadline fired,
+        // leaving the RPC await permanently pending (Node 20 test runner).
         const timer = setTimeout(() => resolve({ kind: "timeout" }), Math.max(1, remainingMs))
-        timer.unref?.()
         promise.then(
             (value) => {
                 clearTimeout(timer)

@@ -1820,8 +1820,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         { kind: "value"; value: T } | { kind: "error"; error: unknown } | { kind: "timeout" }
     > {
         return new Promise((resolve) => {
+            // This timer settles an awaited promise, so it must stay referenced.
+            // Unref'ing it let the event loop drain before the timeout fired,
+            // leaving the caller's await permanently pending when no other
+            // handle was active (Node 20 test runner).
             const timer = setTimeout(() => resolve({ kind: "timeout" }), ms)
-            timer.unref?.()
             promise.then(
                 (value) => {
                     clearTimeout(timer)
@@ -2205,9 +2208,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             // deadline, the late-resolution handler below disposes it.
             const roundRemainingMs = remainingMs()
             const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
+                // This timer settles an awaited race, so it stays referenced.
+                // An unref'd deadline could never fire once the event loop
+                // drained, stranding the run and its lock.
                 roundTimer = setTimeout(() => resolve({ kind: "timeout" }), roundRemainingMs)
             })
-            roundTimer?.unref?.()
             let disposeLateChild = false
             // Both the proactive continuation and the continuation the runner
             // awaits share this one promise. Otherwise the first starts the
