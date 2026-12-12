@@ -129,8 +129,12 @@ export function createOutOfBandRunAdapter(
 
 export interface CompressRpcDeps {
     config: PluginConfig
-    /** Confirms the target belongs to this plugin's directory/workspace. */
-    verifyTarget: (sessionID: string) => Promise<void>
+    /**
+     * Confirms the target belongs to this plugin's directory/workspace and
+     * returns the exact validated session record. Subagent status is derived
+     * from its parentID so a failed secondary lookup cannot allow a subagent.
+     */
+    verifyTarget: (sessionID: string) => Promise<{ parentID?: string }>
     /** Write-capable loader used by a real run. */
     load: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     /** Read-only loader used by a dry run; must not persist migrated state. */
@@ -252,8 +256,9 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 : OOB_DEFAULT_INSTRUCTION
         const timeoutMinutes = normalizeTimeoutMinutes(input.timeoutMinutes)
 
+        let target: { parentID?: string }
         try {
-            await deps.verifyTarget(sessionID)
+            target = await deps.verifyTarget(sessionID)
         } catch {
             return reportFailure(
                 deps.emit,
@@ -302,7 +307,10 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             return output
         }
 
-        if (state.isSubAgent && !deps.config.experimental.allowSubAgents) {
+        // Subagent status comes from the exact record location validation ran
+        // on, never from cached state: the state lookup fails open, so a
+        // transient secondary failure must not admit a known subagent.
+        if (target.parentID && !deps.config.experimental.allowSubAgents) {
             return reportFailure(
                 deps.emit,
                 fail,

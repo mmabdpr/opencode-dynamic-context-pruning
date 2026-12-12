@@ -53,8 +53,9 @@ import {
     createOobSessionLock,
     notifyIfOobLocked,
     type OobNoticeSession,
+    type OobSessionLock,
 } from "../compress/oob-lock"
-import { rpc } from "./rpc"
+import { rpc, type CompressInput } from "./rpc"
 import {
     createCompressRpcHandler,
     createOutOfBandRunAdapter,
@@ -104,6 +105,8 @@ export async function runOobCommandWithLockNotice(
 export interface SetupOptions {
     /** Injects the persistence seam for tests without changing production paths. */
     storage?: StorageOptions
+    /** Injects the shared per-session lock for tests without changing production paths. */
+    lock?: OobSessionLock
 }
 
 export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
@@ -151,7 +154,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         const historyIds = new Set(historyMessages.map((message) => message.info.id))
         return [...cached.filter((message) => !historyIds.has(message.info.id)), ...historyMessages]
     }
-    const oobLock = createOobSessionLock()
+    const oobLock = options.lock ?? createOobSessionLock()
     const oobRuntime = createOutOfBandRuntime()
 
     async function isOutOfBandSession(sessionID: string): Promise<boolean> {
@@ -221,11 +224,15 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         },
     }
 
-    async function load(sessionID: string, agentID?: string) {
-        const [session, entries] = await Promise.all([
-            ctx.session.get({ sessionID }),
-            ctx.session.context({ sessionID }),
-        ])
+    type SessionRecord = Awaited<ReturnType<typeof ctx.session.get>>
+
+    async function load(sessionID: string, agentID?: string, knownSession?: SessionRecord) {
+        const [session, entries] = knownSession
+            ? [knownSession, await ctx.session.context({ sessionID })]
+            : await Promise.all([
+                  ctx.session.get({ sessionID }),
+                  ctx.session.context({ sessionID }),
+              ])
         const selected =
             agentID ??
             session.agent ??
@@ -260,15 +267,16 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     }
 
     /**
-     * Loads a target that this process will compress. The location guard is
-     * deliberately outside the shared loader: snapshot and manual keep their
-     * historical behavior, while RPC compression and worker reloads validate
-     * the exact record they will operate on.
+     * Loads a target that this process will compress. The exact session record
+     * is fetched and location-validated before the write-capable loader can
+     * look up an agent or persist migrated/compaction state, which also closes
+     * the window where a target moves between the preflight verify and load.
+     * Snapshot and manual keep using the shared loader unchanged.
      */
     async function loadCompressionTarget(sessionID: string, agentID?: string) {
-        const loaded = await load(sessionID, agentID)
-        assertTargetLocation(loaded.session)
-        return loaded
+        const session = await ctx.session.get({ sessionID })
+        assertTargetLocation(session)
+        return load(sessionID, agentID, session)
     }
 
     function compressPermissionFor(
@@ -312,8 +320,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         }
     }
 
-    async function verifyCompressTarget(sessionID: string): Promise<void> {
-        assertTargetLocation(await ctx.session.get({ sessionID }))
+    async function verifyCompressTarget(sessionID: string): Promise<SessionRecord> {
+        const session = await ctx.session.get({ sessionID })
+        assertTargetLocation(session)
+        return session
     }
 
     /**
@@ -816,8 +826,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     })
     const registration = await ctx.rpc.register(rpc, {
         status: async () => ({ enabled: config.commands.enabled, ...getPluginIdentity() }),
-        snapshot: ({ sessionID }) =>
-            serial(sessionID, async () => {
+        snapshot: (input) => {
+            const { sessionID } = input as { sessionID: string }
+            return serial(sessionID, async () => {
                 const { state, messages } = await load(sessionID)
                 syncCompressionBlocks(state, logger, messages)
                 return {
@@ -828,15 +839,18 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     context: analyzeContextTokens(state, messages),
                     stats: await buildStatsReport(state, logger),
                 }
-            }),
-        manual: ({ sessionID, enabled }) =>
-            serial(sessionID, async () => {
+            })
+        },
+        manual: (input) => {
+            const { sessionID, enabled } = input as { sessionID: string; enabled: boolean }
+            return serial(sessionID, async () => {
                 const { state } = await load(sessionID)
                 state.manualMode = enabled ? "active" : false
                 await saveSessionState(state, logger)
                 return {}
-            }),
-        compress: (input, context) => compressRpc(input, context.error),
+            })
+        },
+        compress: (input, context) => compressRpc(input as CompressInput, context.error),
     })
     emitCompressEvent = (name, data) => registration.events.emit(name, data as never)
     logger.info("DCP V2 initialized")
