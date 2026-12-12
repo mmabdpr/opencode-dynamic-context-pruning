@@ -952,10 +952,12 @@ test("probe.ts entry prints usage when imported as the command", async () => {
     const originalWrite = process.stdout.write
     const chunks: string[] = []
     process.argv = [process.execPath, "cli/probe.ts", "--help"]
-    process.stdout.write = ((chunk: any) => {
+    // Forward writes so the node:test TAP reporter keeps working, and record a
+    // copy for the assertion: the entry writes usage through process.stdout.
+    process.stdout.write = function (this: any, chunk: any, ...rest: any[]) {
         chunks.push(String(chunk))
-        return true
-    }) as any
+        return originalWrite.apply(process.stdout, [chunk, ...rest] as any)
+    } as any
     try {
         await import("../cli/probe.ts")
     } finally {
@@ -963,5 +965,5 @@ test("probe.ts entry prints usage when imported as the command", async () => {
         process.stdout.write = originalWrite
         process.exitCode = originalExitCode
     }
-    assert.equal(chunks.join(""), USAGE)
+    assert.equal(chunks.join("").includes(USAGE), true)
 })
