@@ -20,7 +20,6 @@ export const prune = (
     summaryBase?: WithParts,
 ): void => {
     filterCompressedRanges(state, logger, config, messages, summaryBase)
-    // pruneFullTool(state, logger, messages)
     pruneToolOutputs(state, logger, messages)
     pruneToolInputs(state, logger, messages)
     pruneToolErrors(state, logger, messages)

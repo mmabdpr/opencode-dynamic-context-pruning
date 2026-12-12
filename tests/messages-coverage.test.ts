@@ -990,6 +990,7 @@ test("prune skips compacted messages and handles question input absence", () => 
     const state = createSessionState()
     state.lastCompaction = 10
     state.prune.tools.set("old", 1)
+    state.prune.tools.set("question", 1)
     const old = assistantMessage("old", [completedToolPart("old", "old", "read", "output")], {
         time: { created: 1 },
     })
@@ -1052,6 +1053,10 @@ test("prune skips non-tool parts and unpruned tools in compacted ranges", () => 
         time: { created: 1 },
     })
     prune(state, logger(), buildConfig(), [message, compacted])
+    assert.equal(
+        (message.parts[1] as { state: { output: string } }).state.output,
+        PRUNED_TOOL_OUTPUT_REPLACEMENT,
+    )
     assert.equal((compacted.parts[0] as { state: { output: string } }).state.output, "kept")
 })
 

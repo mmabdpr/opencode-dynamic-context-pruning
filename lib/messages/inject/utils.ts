@@ -239,8 +239,7 @@ function injectAnchoredNudge(message: WithParts, nudgeText: string): void {
 
     const syntheticPart = createSyntheticTextPart(message, nudgeText)
     const firstToolIndex = message.parts.findIndex((p) => p.type === "tool")
-    const insertAt = firstToolIndex === -1 ? 0 : firstToolIndex
-    message.parts.splice(insertAt, 0, syntheticPart)
+    message.parts.splice(Math.max(firstToolIndex, 0), 0, syntheticPart)
 }
 
 function collectAnchoredMessages(
