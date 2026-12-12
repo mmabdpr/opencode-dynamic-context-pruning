@@ -4535,6 +4535,278 @@ test("a delegated command drops its admission when the queue outlives the lock l
     }
 })
 
+test("a native command re-probes the mutex inside the serial queue before loading", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_queued_mutex"
+    let clock = 1_000
+    let mutexBusy = false
+    const counters = { acquire: 0, release: 0, renew: 0 }
+    const queuedLock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            counters.acquire += 1
+            const lockMetadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-queued",
+                pid: 1,
+                hostname: "host",
+                startedAt: clock,
+                heartbeatAt: clock,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata: lockMetadata,
+                isHeld: () => true,
+                freshFor: (minRemainingMs) =>
+                    OOB_LOCK_LEASE_MS - (clock - lockMetadata.heartbeatAt) >= minRemainingMs,
+                leaseRemainingMs: () =>
+                    Math.max(0, OOB_LOCK_LEASE_MS - (clock - lockMetadata.heartbeatAt)),
+                heartbeat: async () => {
+                    lockMetadata.heartbeatAt = clock
+                    return true
+                },
+                renew: async (minRemainingMs) => {
+                    counters.renew += 1
+                    if (mutexBusy) return false
+                    lockMetadata.heartbeatAt = clock
+                    return OOB_LOCK_LEASE_MS >= minRemainingMs
+                },
+                release: async () => {
+                    counters.release += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+        lock: queuedLock,
+        now: () => clock,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: queuedLock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => clock,
+    })
+    try {
+        const statePath = join("/mem/dcp", `${sessionID}.json`)
+        const io = h.memory.storage.io!
+        const write = io.writeFile.bind(io)
+        let releaseManual!: () => void
+        const manualGate = new Promise<void>((resolve) => {
+            releaseManual = resolve
+        })
+        let manualStarted = false
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === statePath && !manualStarted) {
+                manualStarted = true
+                await manualGate
+            }
+            return write(...args)
+        }
+
+        const manual = h.handlers.manual!({ sessionID, enabled: true }, rpcCallContext())
+        while (!manualStarted) await nextTick()
+        const loadsBefore = h.sessionGets()
+
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        const pending = command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        for (let tick = 0; tick < 8 && counters.acquire === 0; tick += 1) await nextTick()
+        assert.equal(counters.acquire, 1, "the command claims the lock before queueing")
+        // The early pre-queue probe runs before the callback queues behind the
+        // predecessor's serial section.
+        for (let tick = 0; tick < 8 && counters.renew < 1; tick += 1) await nextTick()
+        assert.equal(counters.renew, 1)
+        for (let tick = 0; tick < 4; tick += 1) await nextTick()
+        mutexBusy = true
+        releaseManual()
+        await manual
+        await pending
+
+        assert.equal(
+            h.sessionGets(),
+            loadsBefore,
+            "the re-probe must reject before any target load",
+        )
+        assert.equal(h.created.length, 0, "no runner may start")
+        assert.equal(
+            h.memory.writes.filter((path) => path === statePath).length,
+            1,
+            "only the predecessor's save may write",
+        )
+        assert.equal(counters.release, 1, "the handle is released exactly once")
+        assert.equal(counters.renew, 2, "the early probe plus the in-queue re-probe")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the busy mutex must announce the already-running outcome",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a delegated command re-probes the mutex inside the serial queue before loading", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_host_queued_mutex"
+    let clock = 1_000
+    let mutexBusy = false
+    const counters = { acquire: 0, release: 0, renew: 0 }
+    const queuedLock: OobSessionLock = {
+        directory: "/mem/locks",
+        tryAcquire: async (id) => {
+            counters.acquire += 1
+            const lockMetadata: OobLockHandle["metadata"] = {
+                sessionID: id,
+                runId: "run-queued",
+                pid: 1,
+                hostname: "host",
+                startedAt: clock,
+                heartbeatAt: clock,
+            }
+            return {
+                sessionID: id,
+                lockPath: `/mem/locks/${id}.lock`,
+                metadata: lockMetadata,
+                isHeld: () => true,
+                freshFor: (minRemainingMs) =>
+                    OOB_LOCK_LEASE_MS - (clock - lockMetadata.heartbeatAt) >= minRemainingMs,
+                leaseRemainingMs: () =>
+                    Math.max(0, OOB_LOCK_LEASE_MS - (clock - lockMetadata.heartbeatAt)),
+                heartbeat: async () => {
+                    lockMetadata.heartbeatAt = clock
+                    return true
+                },
+                renew: async (minRemainingMs) => {
+                    counters.renew += 1
+                    if (mutexBusy) return false
+                    lockMetadata.heartbeatAt = clock
+                    return OOB_LOCK_LEASE_MS >= minRemainingMs
+                },
+                release: async () => {
+                    counters.release += 1
+                },
+            }
+        },
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+        lock: queuedLock,
+        now: () => clock,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: queuedLock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => clock,
+    })
+    try {
+        const statePath = join("/mem/dcp", `${sessionID}.json`)
+        const io = h.memory.storage.io!
+        const write = io.writeFile.bind(io)
+        let releaseManual!: () => void
+        const manualGate = new Promise<void>((resolve) => {
+            releaseManual = resolve
+        })
+        let manualStarted = false
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === statePath && !manualStarted) {
+                manualStarted = true
+                await manualGate
+            }
+            return write(...args)
+        }
+
+        const manual = h.handlers.manual!({ sessionID, enabled: true }, rpcCallContext())
+        while (!manualStarted) await nextTick()
+        const loadsBefore = h.sessionGets()
+
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
+        const pending = host.runOutOfBand({
+            sessionID,
+            instruction: "focus",
+            messages: [],
+        })
+        for (let tick = 0; tick < 8 && counters.acquire === 0; tick += 1) await nextTick()
+        assert.equal(counters.acquire, 1, "the delegated request claims the lock before queueing")
+        for (let tick = 0; tick < 8 && counters.renew < 1; tick += 1) await nextTick()
+        assert.equal(counters.renew, 1)
+        for (let tick = 0; tick < 4; tick += 1) await nextTick()
+        mutexBusy = true
+        releaseManual()
+        await manual
+        await pending
+
+        assert.equal(
+            h.sessionGets(),
+            loadsBefore,
+            "the re-probe must reject before the delegated target load",
+        )
+        assert.equal(h.created.length, 0, "no runner may start")
+        assert.equal(
+            h.memory.writes.filter((path) => path === statePath).length,
+            1,
+            "only the predecessor's save may write",
+        )
+        assert.equal(counters.release, 1, "the handle is released exactly once")
+        assert.equal(counters.renew, 2, "the early probe plus the in-queue re-probe")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the busy mutex must announce the already-running outcome",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
 test("a native command fails closed when admission renewal cannot prove the lease", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_renew_mutex_busy"
@@ -4645,8 +4917,8 @@ test("a native command fails closed when admission renewal cannot prove the leas
         assert.equal(h.memory.writes.length, 0, "no state may be written after the failed renewal")
         assert.equal(
             renewals,
-            2,
-            "admission probes the lease before preparing and re-proves it after the load",
+            3,
+            "admission probes the lease before the queue, before the load, and after the load",
         )
         assert.equal(releases, 1, "the handle is released exactly once")
         assert.ok(
@@ -4663,7 +4935,7 @@ test("a native command fails closed when admission renewal cannot prove the leas
             delivery: "prompt",
         })
         assert.equal(h.created.length, 0, "a throwing renewal must not start a run")
-        assert.equal(renewals, 3, "the second admission rejects at its pre-preparation lease probe")
+        assert.equal(renewals, 4, "the second admission rejects at its pre-queue lease probe")
         assert.equal(releases, 2, "the second handle is released exactly once")
     } finally {
         await cleanup?.()
@@ -4762,9 +5034,10 @@ test("a native command admits a lease exactly at the boundary", async () => {
         })
 
         assert.equal(h.created.length, 1, "exactly-at-lease admission must still start a run")
-        // The pre-preparation probe, the post-preparation check, and the final
-        // pre-runner check each prove the refreshed lease.
-        assert.equal(renewals, 3, "admission proves the refreshed lease")
+        // The pre-queue probe, the in-queue pre-load check, the
+        // post-preparation check, and the final pre-runner check each prove
+        // the refreshed lease.
+        assert.equal(renewals, 4, "admission proves the refreshed lease")
         assert.equal(releases, 1, "the handle is released exactly once")
         assert.ok(
             !h.synthetics.some((notice) => notice.includes("already running")),

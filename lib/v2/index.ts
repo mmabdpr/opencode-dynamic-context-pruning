@@ -941,7 +941,15 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     return
                 }
                 const runCommand = withAutomaticSaves(async (saves) => {
-                    if (admissionLeaseExpired(lockHandle)) {
+                    // The early probe can go stale while this callback waits
+                    // for the per-target serial queue. Re-probe inside the
+                    // queue immediately before the write-capable load so a
+                    // mutex that became busy (or a lease that can no longer be
+                    // renewed) rejects before any load or reset write.
+                    if (
+                        admissionLeaseExpired(lockHandle) ||
+                        !(await renewAdmissionLease(lockHandle))
+                    ) {
                         await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
                         return
                     }
@@ -1051,7 +1059,18 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 }
                             }
                             const runCommand = withAutomaticSaves(async (saves) => {
-                                if (admitted && admissionLeaseExpired(admitted.lockHandle)) {
+                                // The early probe can go stale while this
+                                // callback waits for the per-target serial
+                                // queue. Re-probe inside the queue immediately
+                                // before the write-capable load so a mutex that
+                                // became busy (or a lease that can no longer be
+                                // renewed) rejects before any load or reset
+                                // write.
+                                if (
+                                    admitted &&
+                                    (admissionLeaseExpired(admitted.lockHandle) ||
+                                        !(await renewAdmissionLease(admitted.lockHandle)))
+                                ) {
                                     await announceOobGateRejection(invocation.sessionID, {
                                         ok: false,
                                         reason: "active",
