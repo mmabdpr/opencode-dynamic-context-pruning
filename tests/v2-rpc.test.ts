@@ -6563,7 +6563,16 @@ test("the context hook settles an automatic save inside its serial section", asy
     }
 
     const hooks = new Map<string, (event: any) => Promise<unknown>>()
-    const entries = [{ id: "m1", type: "user", text: "hello", time: { created: 1 } }]
+    const entries = [
+        { id: "m1", type: "user", text: "hello", time: { created: 1 } },
+        {
+            id: "cmp-1",
+            type: "compaction",
+            status: "completed",
+            content: [{ type: "text", text: "Compacted history." }],
+            time: { created: 9_999_999 },
+        },
+    ]
     const h = pluginHarness({
         directory,
         workspaceID: "ws-1",
@@ -6647,8 +6656,6 @@ test("an RPC load joins the serial section before its automatic save can overwri
     const sessionID = `ses_rpc_load_serial_${Date.now()}`
     const statePath = join("/mem/dcp", `${sessionID}.json`)
     const memory = memoryStorage()
-    // A stale iteration anchor makes the write-capable RPC load defer an
-    // automatic save that rewrites the state it just read.
     memory.files.set(
         statePath,
         JSON.stringify({
@@ -6657,28 +6664,37 @@ test("an RPC load joins the serial section before its automatic save can overwri
             nudges: {
                 contextLimitAnchors: [],
                 turnNudgeAnchors: [],
-                iterationNudgeAnchors: ["m2"],
+                iterationNudgeAnchors: [],
             },
         }),
     )
     const io = memory.storage.io!
-    const write = io.writeFile.bind(io)
-    let releaseWrite: () => void = () => {}
-    let enteredWrite: () => void = () => {}
-    const gate = new Promise<void>((resolve) => {
-        releaseWrite = resolve
+    const read = io.readFile.bind(io)
+    let armed = false
+    let releaseRead: () => void = () => {}
+    let enteredRead: () => void = () => {}
+    const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve
     })
     const entered = new Promise<void>((resolve) => {
-        enteredWrite = resolve
+        enteredRead = resolve
     })
-    let gated = false
-    io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
-        if (args[0] === statePath && !gated) {
-            gated = true
-            enteredWrite()
-            await gate
+    let gatedRead = false
+    let postLockReads = 0
+    io.readFile = async (path: string) => {
+        if (armed && path === statePath) postLockReads += 1
+        // Two reads are the locked read-only plan; the third belongs to the
+        // write-capable load that must join the serial section.
+        if (armed && path === statePath && postLockReads === 3 && !gatedRead) {
+            gatedRead = true
+            // Capture the state the load will apply, then suspend it so an
+            // in-band publish can land between that read and the load's write.
+            const content = await read(path)
+            enteredRead()
+            await readGate
+            return content
         }
-        return write(...args)
+        return read(path)
     }
 
     const hooks = new Map<string, (event: any) => Promise<unknown>>()
@@ -6712,6 +6728,15 @@ test("an RPC load joins the serial section before its automatic save can overwri
         logger: h.logger,
     })
 
+    const acquire = h.lock.tryAcquire.bind(h.lock)
+    h.lock.tryAcquire = async (id: string) => {
+        const handle = await acquire(id)
+        // The read-only preflight runs before the lock; the next state read is
+        // the write-capable load that must join the serial section.
+        armed = true
+        return handle
+    }
+
     try {
         const compressPromise = h.handlers.compress!(
             { sessionID, instruction: "compress", timeoutMinutes: 5 },
@@ -6720,17 +6745,17 @@ test("an RPC load joins the serial section before its automatic save can overwri
         await entered
 
         // The in-band publish requests the same serial section while the
-        // load's automatic save is suspended. It must queue, not land between
-        // the load's read and that deferred write.
+        // load is suspended after its read. It must queue, not land between
+        // that read and the load's automatic save.
         const manualPromise = h.handlers.manual!({ sessionID, enabled: true }, rpcCallContext())
-        await new Promise((resolve) => setTimeout(resolve, 20))
+        await new Promise((resolve) => setTimeout(resolve, 200))
         assert.equal(
             memory.writes.filter((path) => path === statePath).length,
             0,
             "the in-band publish must wait for the load's automatic save",
         )
 
-        releaseWrite()
+        releaseRead()
         const [output] = await Promise.all([compressPromise, manualPromise])
         assert.equal(output.stopped, "completed")
         const persisted = JSON.parse(memory.files.get(statePath)!) as {
@@ -6742,6 +6767,7 @@ test("an RPC load joins the serial section before its automatic save can overwri
             "the load's automatic save must not overwrite the in-band publish",
         )
     } finally {
+        releaseRead()
         await cleanup?.()
     }
 })
