@@ -1,11 +1,11 @@
 import type { Plugin } from "@opencode/plugin"
 import { tool, type ToolDefinition } from "@opencode-ai/plugin"
 import type { ConfigOptions } from "../config"
-import { Logger } from "../logger"
+import { Logger, type LoggerDependencies } from "../logger"
 import { PromptStore, type PromptStoreOptions } from "../prompts/store"
 import { createCompressMessageTool, createCompressRangeTool } from "../compress"
 import { attachCompressionDuration } from "../compress/state"
-import { createCommandExecuteHandler, createSystemPromptHandler } from "../hooks"
+import { createCommandExecuteHandler, createSystemPromptHandler, type CommandHost } from "../hooks"
 import {
     applyPersistedState,
     createSessionState,
@@ -117,6 +117,8 @@ export interface SetupOptions {
     lock?: OobSessionLock
     /** Injects configuration I/O so tests never write a real default config. */
     config?: ConfigOptions
+    /** Injects logger environment/home access so tests never probe the real home. */
+    logger?: LoggerDependencies
     /**
      * Injects prompt-store I/O and environment so registration tests never read
      * or write the real prompt directories. Production keeps the real adapters.
@@ -146,7 +148,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         )
         return
     }
-    const logger = new Logger(config.debug)
+    const logger = new Logger(config.debug, options.logger)
     const prompts = new PromptStore(
         logger,
         ctx.location.directory,
@@ -787,26 +789,6 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         })
     }
 
-    async function executeOutOfBandCommand(input: {
-        sessionID: string
-        instruction: string
-        state: SessionState
-        messages: WithParts[]
-    }): Promise<OutOfBandResult | undefined> {
-        const entry = compressionGate.enterOob(input.sessionID, input.instruction)
-        if (!entry.ok) {
-            await announceOobGateRejection(input.sessionID, entry)
-            return
-        }
-        return runAdmittedOutOfBandCommand({
-            sessionID: input.sessionID,
-            instruction: input.instruction,
-            state: input.state,
-            messages: input.messages,
-            entry,
-        })
-    }
-
     await ctx.tool.transform((editor) => {
         if (config.compress.permission !== "deny") {
             const definition = define(createSessionState("compact"))
@@ -959,20 +941,54 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     description: name === "dcp" ? "DCP commands" : "Trigger DCP manual compression",
                     execute: async (invocation) => {
                         try {
-                            if (
-                                isCompressionCommand(name, invocation.prompt.text) &&
-                                compressionGate.isOob(invocation.sessionID)
-                            ) {
-                                await ctx.session.synthetic({
-                                    sessionID: invocation.sessionID,
-                                    text: `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`,
-                                    description: "DCP command output",
-                                    resume: false,
-                                })
-                                return
+                            // Resolve OOB admission and the shared cross-process
+                            // lock before entering the per-target serial queue.
+                            // A second compression request must fail closed here
+                            // instead of waiting behind a run it can never start.
+                            const isCompression = isCompressionCommand(name, invocation.prompt.text)
+                            let admitted:
+                                | { entry: OobGateAdmission; lockHandle: OobLockHandle }
+                                | undefined
+                            let realLock: OobLockHandle | undefined
+                            if (isCompression) {
+                                const entry = compressionGate.enterOob(
+                                    invocation.sessionID,
+                                    invocation.prompt.text,
+                                )
+                                if (!entry.ok) {
+                                    await announceOobGateRejection(invocation.sessionID, entry)
+                                    return
+                                }
+                                try {
+                                    const handle = await oobLock.tryAcquire(invocation.sessionID)
+                                    realLock = handle
+                                    // The runner must not release the real
+                                    // handle: this frame owns exactly-once
+                                    // release in the finally below. Delegating
+                                    // the other members keeps heartbeat and
+                                    // ownership unchanged.
+                                    admitted = {
+                                        entry,
+                                        lockHandle: {
+                                            ...handle,
+                                            release: async () => {},
+                                        },
+                                    }
+                                } catch (error) {
+                                    entry.release(false)
+                                    if (
+                                        await notifyIfOobLocked(
+                                            error,
+                                            oobSessionApi,
+                                            invocation.sessionID,
+                                            DCP_NOTICE_PREFIX,
+                                        )
+                                    )
+                                        return
+                                    throw error
+                                }
                             }
-                            const saves = collectAutomaticSaves()
-                            const promptTask = serial(invocation.sessionID, async () => {
+                            const runCommand = withAutomaticSaves(async (saves) => {
                                 const { state, messages } = await load(
                                     invocation.sessionID,
                                     undefined,
@@ -997,6 +1013,18 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 )
                                     allowed(state)
                                 const output = { parts: [] }
+                                const admittedRun = admitted
+                                const runOutOfBand: CommandHost["runOutOfBand"] = admittedRun
+                                    ? ({ sessionID, instruction, messages }) =>
+                                          runAdmittedOutOfBandCommand({
+                                              sessionID,
+                                              instruction,
+                                              state,
+                                              messages,
+                                              entry: admittedRun.entry,
+                                              lockHandle: admittedRun.lockHandle,
+                                          })
+                                    : undefined
                                 await createCommandExecuteHandler(
                                     client,
                                     state,
@@ -1029,13 +1057,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                                 resume: false,
                                             })
                                         },
-                                        runOutOfBand: ({ sessionID, instruction, messages }) =>
-                                            executeOutOfBandCommand({
-                                                sessionID,
-                                                instruction,
-                                                state,
-                                                messages,
-                                            }),
+                                        runOutOfBand,
                                     },
                                 )(
                                     {
@@ -1052,13 +1074,22 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 state.pendingManualTrigger = null
                                 return pending.prompt
                             })
-                            const prompt = await promptTask.finally(() => saves.settled())
-                            if (prompt)
-                                await ctx.session.prompt({
-                                    sessionID: invocation.sessionID,
-                                    text: prompt,
-                                    delivery: invocation.delivery,
-                                })
+                            try {
+                                const promptTask = serial(invocation.sessionID, runCommand)
+                                const prompt = await promptTask
+                                if (prompt)
+                                    await ctx.session.prompt({
+                                        sessionID: invocation.sessionID,
+                                        text: prompt,
+                                        delivery: invocation.delivery,
+                                    })
+                            } finally {
+                                // The gate release is idempotent: a settled run
+                                // already released it. The lock is released
+                                // exactly once after every queued save settles.
+                                if (admitted) admitted.entry.release(false)
+                                if (realLock) await realLock.release()
+                            }
                         } catch (error: any) {
                             const message = error?.message ?? String(error)
                             logger.error("DCP command failed", {
@@ -1153,7 +1184,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         state.compressPermission !== "deny" &&
                         (!state.isSubAgent || config.experimental.allowSubAgents),
                     context: analyzeContextTokens(state, messages),
-                    stats: await buildStatsReport(state, logger),
+                    stats: await buildStatsReport(state, logger, options.storage),
                 }
             })
             return serial(sessionID, runSnapshot)
