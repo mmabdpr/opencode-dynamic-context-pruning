@@ -1363,15 +1363,21 @@ test("the successful response reports the validated record, not the pre-round pr
         } as any)
         validated.prune.messages.activeBlockIds.add(blockId)
     }
+    let readOnlyLoads = 0
     const host: OutOfBandToolHost = {
         config: config({ outOfBandMaxChunks: 1 }),
         logger: logger(),
         runtime: createOutOfBandRuntime(),
         loadTarget: async (_id, options) => {
-            // Only the cleanup validation (read-only) sees the new blocks.
-            return options?.readOnly
-                ? { state: validated, messages }
-                : { state: preRound, messages }
+            if (!options?.readOnly) {
+                return { state: preRound, messages }
+            }
+            readOnlyLoads += 1
+            // The post-round projection sees the pre-round blocks; only the
+            // cleanup validation observes the two additional active blocks.
+            return readOnlyLoads === 1
+                ? { state: preRound, messages }
+                : { state: validated, messages }
         },
         legacyFor: () => ({ execute: async () => "compressed" }),
     }
@@ -1411,6 +1417,11 @@ test("the successful response reports the validated record, not the pre-round pr
 
     const preProjection = projectContextTokens(preRound, messages, 0)
     const validatedProjection = projectContextTokens(validated, messages, 0)
+    assert.equal(
+        readOnlyLoads,
+        2,
+        "the post-round projection and the cleanup validation are the only read-only loads",
+    )
     assert.equal(result.stopped, "completed")
     assert.equal(result.blocks, 3)
     assert.equal(result.after, validatedProjection.projectedContextTokens)
