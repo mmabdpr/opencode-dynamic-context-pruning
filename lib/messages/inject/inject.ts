@@ -12,6 +12,7 @@ import {
     messageHasCompress,
 } from "../query"
 import { saveSessionState } from "../../state/persistence"
+import type { StorageOptions } from "../../state/persistence"
 import {
     appendToTextPart,
     appendToLastTextPart,
@@ -30,6 +31,8 @@ import {
     isContextOverLimits,
 } from "./utils"
 
+export type DeferSave = (task: () => Promise<void>) => void
+
 export const injectCompressNudges = (
     state: SessionState,
     config: PluginConfig,
@@ -38,7 +41,17 @@ export const injectCompressNudges = (
     prompts: RuntimePrompts,
     compressionPriorities?: CompressionPriorityMap,
     createAnchors = true,
+    deferSave?: DeferSave,
+    storage?: StorageOptions,
 ): void => {
+    const persist = () => {
+        if (deferSave) {
+            deferSave(() => saveSessionState(state, logger, undefined, storage))
+            return
+        }
+        void saveSessionState(state, logger, undefined, storage)
+    }
+
     if (compressPermission(state, config) === "deny") {
         return
     }
@@ -59,7 +72,7 @@ export const injectCompressNudges = (
         state.nudges.contextLimitAnchors.clear()
         state.nudges.turnNudgeAnchors.clear()
         state.nudges.iterationNudgeAnchors.clear()
-        void saveSessionState(state, logger)
+        persist()
         return
     }
 
@@ -144,7 +157,7 @@ export const injectCompressNudges = (
     applyAnchoredNudges(state, config, messages, prompts, compressionPriorities)
 
     if (anchorsChanged) {
-        void saveSessionState(state, logger)
+        persist()
     }
 }
 

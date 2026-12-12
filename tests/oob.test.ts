@@ -1002,6 +1002,7 @@ function agentLockTarget(options: { permission?: string } = {}) {
         messages,
         host,
         session,
+        storage: memoryStorage().storage,
         firstPrompt,
         resolveWait: () => releaseWait(),
         counts: () => ({ prompted, created }),
@@ -1055,6 +1056,7 @@ test("two concurrent out-of-band runs for one session yield exactly one active r
         directory: "/tmp/project",
         instruction: "compress",
         lock,
+        storage: harness.storage,
     }
 
     const first = runOutOfBandAgent(input)
@@ -1322,11 +1324,99 @@ test("cleanup publishes the freshly validated state after an in-band save", asyn
         `the post-round projection and the cleanup validation must both run (stopped=${result.stopped}; ${JSON.stringify(warnings)})`,
     )
     assert.equal(result.stopped, "completed")
+    // The response must report the same validated record the save writes, not
+    // the earlier post-round (or pre-round) projection.
+    const preRoundProjection = projectContextTokens(initial.state, initial.messages, 0)
+    const validatedProjection = projectContextTokens(current, initial.messages, 0)
+    assert.equal(result.blocks, 2)
+    assert.equal(result.after, validatedProjection.projectedContextTokens)
+    assert.notEqual(result.after, preRoundProjection.projectedContextTokens)
     // The save must use the final read (blocks 1 and 2), not the stale
     // post-round snapshot (block 1 only) that the in-band save superseded.
     const persisted = JSON.parse(storage.files.get(stateFile)!)
     assert.deepEqual(persisted.prune.messages.activeBlockIds, [1, 2])
     assert.deepEqual(Object.keys(persisted.prune.messages.blocksById), ["1", "2"])
+})
+
+test("the successful response reports the validated record, not the pre-round projection", async () => {
+    const sessionID = "ses_oob_response_validated_record"
+    const storage = memoryStorage()
+    const stateFile = join("/mem/oob", `${sessionID}.json`)
+    const base = buildActiveBlockState("summary ".repeat(20))
+    const preRound = base.state
+    preRound.sessionId = sessionID
+    preRound.compressPermission = "allow"
+    const messages = base.messages
+    // The cleanup validation observes two additional active blocks that no
+    // earlier projection saw.
+    const validated = buildActiveBlockState("summary ".repeat(20)).state
+    validated.sessionId = sessionID
+    validated.compressPermission = "allow"
+    validated.prune.messages = structuredClone(preRound.prune.messages)
+    for (const blockId of [2, 3]) {
+        validated.prune.messages.blocksById.set(blockId, {
+            ...base.block,
+            blockId,
+            runId: blockId,
+            createdAt: blockId,
+            summary: `summary ${blockId}`,
+        } as any)
+        validated.prune.messages.activeBlockIds.add(blockId)
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async (_id, options) => {
+            // Only the cleanup validation (read-only) sees the new blocks.
+            return options?.readOnly
+                ? { state: validated, messages }
+                : { state: preRound, messages }
+        },
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+    const session = {
+        async create() {
+            return { id: "child-validated" }
+        },
+        async prompt() {},
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-validated",
+                agent: "build",
+                outcome: "succeeded",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state: preRound,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    const preProjection = projectContextTokens(preRound, messages, 0)
+    const validatedProjection = projectContextTokens(validated, messages, 0)
+    assert.equal(result.stopped, "completed")
+    assert.equal(result.blocks, 3)
+    assert.equal(result.after, validatedProjection.projectedContextTokens)
+    assert.notEqual(result.after, preProjection.projectedContextTokens)
+    const persisted = JSON.parse(storage.files.get(stateFile)!)
+    assert.deepEqual(persisted.prune.messages.activeBlockIds, [1, 2, 3])
 })
 
 test("the final cleanup read and save share the per-session serial section", async () => {
@@ -1444,6 +1534,7 @@ test("a manual mode toggle while a worker is paused survives the run", async () 
     const harness = agentLockTarget()
     harness.state.manualMode = "active"
     const run = runOutOfBandAgent({
+        storage: harness.storage,
         session: harness.session as any,
         host: harness.host,
         state: harness.state,
@@ -1494,6 +1585,7 @@ test("an RPC-driven run suppresses the legacy synthetic notice and its worker te
 
     const result = await (() => {
         const run = runOutOfBandAgent({
+            storage: harness.storage,
             session: harness.session as any,
             host: harness.host,
             state: harness.state,
@@ -1588,6 +1680,7 @@ test("a manual toggle is not lost when a CONTINUE round reinstalls the marker", 
         legacyFor: () => ({ execute: async () => "compressed" }),
     }
 
+    const storage = memoryStorage()
     const result = await runOutOfBandAgent({
         session: session as any,
         host,
@@ -1597,6 +1690,7 @@ test("a manual toggle is not lost when a CONTINUE round reinstalls the marker", 
         directory: "/tmp/project",
         instruction: "compress",
         suppressSyntheticNotice: true,
+        storage: storage.storage,
         lockOptions: {
             directory: "/locks",
             fileSystem: new MemoryLockFileSystem(),
@@ -1687,6 +1781,7 @@ test("the latest manual toggle wins across opposite toggles in two rounds", asyn
         directory: "/tmp/project",
         instruction: "compress",
         suppressSyntheticNotice: true,
+        storage: memoryStorage().storage,
         lockOptions: {
             directory: "/locks",
             fileSystem: new MemoryLockFileSystem(),
@@ -1810,6 +1905,7 @@ test("a failing range write keeps the latest manual toggle across two rounds", a
         directory: "/tmp/project",
         instruction: "compress",
         suppressSyntheticNotice: true,
+        storage: memoryStorage().storage,
         lockOptions: {
             directory: "/locks",
             fileSystem: new MemoryLockFileSystem(),
@@ -1840,6 +1936,7 @@ test("a failed target still releases a host-provided lock", async () => {
 
     await assert.rejects(
         runOutOfBandAgent({
+            storage: harness.storage,
             session: harness.session as any,
             host: harness.host,
             state: harness.state,
@@ -1859,6 +1956,7 @@ test("runOutOfBandAgent creates its default lock from injected options", async (
     const fileSystem = new MemoryLockFileSystem()
     const harness = agentLockTarget()
     const run = runOutOfBandAgent({
+        storage: harness.storage,
         session: harness.session as any,
         host: harness.host,
         state: harness.state,
@@ -1919,6 +2017,7 @@ test("runOutOfBandAgent refreshes the lock while a run is live", async () => {
     }
 
     const run = runOutOfBandAgent({
+        storage: harness.storage,
         session: harness.session as any,
         host: harness.host,
         state: harness.state,
@@ -2009,6 +2108,7 @@ test("keeps the run alive while the lock heartbeat stays held", async () => {
     })
 
     const run = runOutOfBandAgent({
+        storage: harness.storage,
         session: harness.session as any,
         host: harness.host,
         state: harness.state,
@@ -2039,6 +2139,7 @@ test("fails closed when the lock is lost and the child cannot be disposed", asyn
 
     await assert.rejects(
         runOutOfBandAgent({
+            storage: harness.storage,
             session: harness.session as any,
             host: harness.host,
             state: harness.state,
@@ -2073,6 +2174,7 @@ test("a second lost-lock signal does not stop the run twice", async () => {
     })
 
     const run = runOutOfBandAgent({
+        storage: harness.storage,
         session: harness.session as any,
         host: harness.host,
         state: harness.state,
@@ -2114,6 +2216,7 @@ test("stops before the first round when the lock is lost during the initial load
     })
 
     const run = runOutOfBandAgent({
+        storage: harness.storage,
         session: harness.session as any,
         host: harness.host,
         state: harness.state,
@@ -2164,6 +2267,7 @@ test("stops before starting a round when the lock is lost during the target load
     const lock = scriptedLock(async () => (roundReached ? false : true))
 
     const run = runOutOfBandAgent({
+        storage: harness.storage,
         session: harness.session as any,
         host: harness.host,
         state: harness.state,
@@ -3671,6 +3775,7 @@ test("a round rejection after the fence marked the run timed out is a timeout pa
         timeoutMs: 1000,
         cleanupTimeoutMs: 10,
         lock: scriptedLock(async () => true),
+        storage: memoryStorage().storage,
         suppressSyntheticNotice: true,
     })
 
@@ -3715,6 +3820,7 @@ test("a round rejection with a non-error value reports a failed partial", async 
         timeoutMs: 1000,
         cleanupTimeoutMs: 10,
         lock: scriptedLock(async () => true),
+        storage: memoryStorage().storage,
         suppressSyntheticNotice: true,
     })
 
@@ -5240,4 +5346,157 @@ test("setup constructs its default shared lock when the host injects none", asyn
     } finally {
         await cleanup?.()
     }
+})
+
+test("a stalled cleanup queue admission is bounded by the operator deadline", async () => {
+    const sessionID = "ses_oob_serialize_deadline"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    state.modelContextLimit = 100_000
+    const messages = [message("m1", "user", 1, "hello")]
+    assignMessageRefs(state, messages)
+    const storage = memoryStorage()
+    let loads = 0
+    let queued: (() => Promise<void>) | undefined
+    let releases = 0
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        storage: storage.storage,
+        loadTarget: async () => {
+            loads += 1
+            assignMessageRefs(state, messages)
+            return { state, messages }
+        },
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+    const session = {
+        async create() {
+            return { id: "child-serialize-deadline" }
+        },
+        async prompt() {},
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-serialize-deadline",
+                agent: "build",
+                outcome: "succeeded",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+
+    const started = Date.now()
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 120,
+        cleanupTimeoutMs: 20,
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+        serialize: async (_sessionID, operation) => {
+            queued = operation
+            // The predecessor in the session queue never settles.
+            return new Promise<never>(() => {})
+        },
+        lock: scriptedLock(
+            async () => true,
+            () => {
+                releases += 1
+            },
+        ),
+    })
+    const elapsed = Date.now() - started
+
+    assert.equal(result.stopped, "timeout")
+    assert.ok(elapsed < 1_000, `the deadline must bound queue admission (took ${elapsed}ms)`)
+    assert.equal(result.chunks, 0)
+    assert.equal(result.after, result.before)
+    assert.equal(releases, 1, "the lock must be released exactly once")
+    assert.deepEqual(storage.writes, [], "an expired admission must not write")
+
+    const loadsAtReturn = loads
+    assert.ok(queued, "the run must have joined the cleanup queue")
+    await queued()
+    assert.equal(loads, loadsAtReturn, "an expired admission must not read the target")
+    assert.deepEqual(storage.writes, [], "an expired admission must stay a no-op")
+})
+
+test("a cleanup queue rejection surfaces after the run and releases the lock", async () => {
+    const sessionID = "ses_oob_serialize_rejection"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    state.modelContextLimit = 100_000
+    const messages = [message("m1", "user", 1, "hello")]
+    assignMessageRefs(state, messages)
+    const storage = memoryStorage()
+    let releases = 0
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        storage: storage.storage,
+        loadTarget: async () => ({ state, messages }),
+        legacyFor: () => ({ execute: async () => "compressed" }),
+    }
+    const session = {
+        async create() {
+            return { id: "child-serialize-rejection" }
+        },
+        async prompt() {},
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: "child-serialize-rejection",
+                agent: "build",
+                outcome: "succeeded",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: session as any,
+            host,
+            state,
+            messages,
+            sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            storage: storage.storage,
+            suppressSyntheticNotice: true,
+            serialize: async () => {
+                throw new Error("the cleanup queue failed")
+            },
+            lock: scriptedLock(
+                async () => true,
+                () => {
+                    releases += 1
+                },
+            ),
+        }),
+        /the cleanup queue failed/,
+    )
+
+    assert.equal(releases, 1, "the lock must be released exactly once")
+    assert.deepEqual(storage.writes, [], "a rejected admission must not write")
 })

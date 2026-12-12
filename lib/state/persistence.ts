@@ -193,17 +193,28 @@ export async function saveSessionState(
     }
 }
 
-export async function loadSessionState(
+export type SessionStateLoadResult =
+    | { kind: "missing" }
+    | { kind: "loaded"; state: PersistedSessionState }
+    | { kind: "failed"; error: unknown }
+
+/**
+ * Read persisted session state while preserving the difference between a
+ * session that was never saved and a read/parse failure. A caller that
+ * publishes state must treat `failed` as a no-write terminal outcome instead
+ * of assuming an empty state.
+ */
+export async function loadSessionStateResult(
     sessionId: string,
     logger: Logger,
     options?: StorageOptions,
-): Promise<PersistedSessionState | null> {
+): Promise<SessionStateLoadResult> {
     const io = resolveStorageIo(options)
     try {
         const filePath = getSessionFilePath(resolveStorageDir(options), sessionId)
 
         if (!io.existsSync(filePath)) {
-            return null
+            return { kind: "missing" }
         }
 
         const content = await io.readFile(filePath, "utf-8")
@@ -223,7 +234,7 @@ export async function loadSessionState(
             logger.warn("Invalid session state file, ignoring", {
                 sessionId: sessionId,
             })
-            return null
+            return { kind: "failed", error: new Error("Invalid session state file") }
         }
 
         const rawContextLimitAnchors = Array.isArray(state.nudges.contextLimitAnchors)
@@ -278,14 +289,23 @@ export async function loadSessionState(
             sessionId: sessionId,
         })
 
-        return state
+        return { kind: "loaded", state }
     } catch (error: any) {
         logger.warn("Failed to load session state", {
             sessionId: sessionId,
             error: error?.message,
         })
-        return null
+        return { kind: "failed", error }
     }
+}
+
+export async function loadSessionState(
+    sessionId: string,
+    logger: Logger,
+    options?: StorageOptions,
+): Promise<PersistedSessionState | null> {
+    const result = await loadSessionStateResult(sessionId, logger, options)
+    return result.kind === "loaded" ? result.state : null
 }
 
 function emptyPersistedState(manualMode: boolean): PersistedSessionState {

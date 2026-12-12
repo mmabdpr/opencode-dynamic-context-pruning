@@ -29,6 +29,7 @@ export const checkSession = async (
     messages: WithParts[],
     manualModeDefault: boolean,
     options?: StorageOptions,
+    deferSave?: (task: () => Promise<void>) => void,
 ): Promise<void> => {
     const lastUserMessage = getLastUserMessage(messages)
     if (!lastUserMessage) {
@@ -58,7 +59,14 @@ export const checkSession = async (
             timestamp: lastCompactionTimestamp,
         })
 
-        void saveSessionState(state, logger, undefined, options)
+        const persist = () => {
+            if (deferSave) {
+                deferSave(() => saveSessionState(state, logger, undefined, options))
+                return
+            }
+            void saveSessionState(state, logger, undefined, options)
+        }
+        persist()
     }
 
     state.currentTurn = countTurns(state, messages)

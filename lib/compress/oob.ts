@@ -2388,6 +2388,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             let roundFailed = false
             /** The child record's terminal execution outcome, when readable. */
             let roundTerminalOutcome: string | undefined
+            /**
+             * The post-round projection completed against a fresh record. Its
+             * metrics are the best evidence for a successful round; the
+             * write-time committed snapshot is only a timeout fallback.
+             */
+            let roundVerified = false
 
             try {
                 host.runtime.register(run)
@@ -2564,11 +2570,13 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 if (run.committed) {
                     // A successful write recorded its verified projection,
                     // block count, and chunk count together before the reload.
-                    // Report that one snapshot if the post-round projection
-                    // later times out or fails, so a newer read-only projection
-                    // can never be paired with an older commit's blocks.
-                    after = run.committed.tokens
-                    blocks = run.committed.blocks
+                    // Only a round whose post-round projection timed out or
+                    // failed falls back to that snapshot; a verified round keeps
+                    // the fresher record metrics.
+                    if (!roundVerified) {
+                        after = run.committed.tokens
+                        blocks = run.committed.blocks
+                    }
                 }
                 await disposeActiveWorker(run.status)
             }
@@ -2617,6 +2625,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     totalReclaimed,
                 ).projectedContextTokens
                 blocks = verified.state.prune.messages.activeBlockIds.size
+                roundVerified = true
             } catch (verifyError: any) {
                 // A target that left this workspace belongs to another plugin
                 // process, and a target that revoked permission or became a
@@ -2815,6 +2824,15 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     })
                     return
                 }
+                // Report the metrics of the exact record this save publishes,
+                // including an in-band save that landed after the post-round
+                // projection. The verified snapshot is the timeout fallback.
+                after = projectContextTokens(
+                    record.state,
+                    record.messages,
+                    totalReclaimed,
+                ).projectedContextTokens
+                blocks = record.state.prune.messages.activeBlockIds.size
                 // Publish the freshly validated record, never an earlier
                 // projection snapshot: an in-band save that landed after the
                 // post-round read is part of this state and must survive.
@@ -2873,9 +2891,32 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             // Only join the session queue when this run may still publish; a
             // failed or timed-out run must not wait behind an in-band writer.
             // The read and the save share this one critical section, so an
-            // in-band save can never land between them.
+            // in-band save can never land between them. Queue admission itself
+            // is bounded by the remaining work deadline: an in-band publisher
+            // may be waiting on user permission, and a stalled predecessor must
+            // not keep this run's lock past expiry.
             if (input.serialize && !cleanupPublicationBlocked()) {
-                await input.serialize(sessionID, publishCleanupState)
+                let queueExpired = false
+                const admission = await bounded(
+                    input.serialize(sessionID, async () => {
+                        // An expired admission is a strict no-op: no read, no
+                        // validation, no write.
+                        if (queueExpired) return
+                        await publishCleanupState()
+                    }),
+                    Math.max(0, remainingMs()),
+                )
+                if (admission.kind === "timeout") {
+                    queueExpired = true
+                    if (stopped !== "failed" && stopped !== "timeout") {
+                        stopped = "timeout"
+                        stopDetail =
+                            "wall-clock limit reached before the cleanup section became available"
+                        errorText = stopDetail
+                    }
+                } else if (admission.kind === "error") {
+                    throw admission.error
+                }
             } else {
                 await publishCleanupState()
             }

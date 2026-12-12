@@ -11,7 +11,7 @@ import {
     createSessionState,
     ensureSessionInitialized,
     checkSession,
-    loadSessionState,
+    loadSessionStateResult,
     saveSessionState,
     syncToolCache,
     type SessionState,
@@ -45,6 +45,7 @@ import {
     isolateOutOfBandTools,
     notifyOverLimit as notifyOutOfBandOverLimit,
     OobPermissionDeniedError,
+    OobPublicationBlockedError,
     OobTargetLocationError,
     removeDcpNotices,
     runOutOfBandAgent,
@@ -235,6 +236,33 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         return pending
     }
 
+    interface PendingAutomaticSaves {
+        defer: (task: () => Promise<void>) => void
+        settled: () => Promise<void>
+    }
+
+    /**
+     * Automatic saves (anchor cleanup and compaction resets) must never outlive
+     * the serial section that triggered them: a write that is still pending
+     * when the section resolves can land after another publisher's read. Each
+     * section collects those saves, runs them in order, and awaits settlement
+     * before the queue entry resolves. A failure is logged rather than
+     * surfacing as an unhandled rejection.
+     */
+    function collectAutomaticSaves(): PendingAutomaticSaves {
+        let tail: Promise<void> = Promise.resolve()
+        return {
+            defer: (task) => {
+                tail = tail.then(task).catch((error: any) => {
+                    logger.warn("Failed to save automatic session state", {
+                        error: error?.message ?? String(error),
+                    })
+                })
+            },
+            settled: () => tail,
+        }
+    }
+
     const client = {
         session: {
             get: async ({ path }: { path: { id: string } }) => ({
@@ -272,6 +300,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         agent: AgentRecord,
         reload: boolean,
         storageOverride: StorageOptions | undefined,
+        deferSave?: (task: () => Promise<void>) => void,
     ) {
         const storage = storageOverride ?? options.storage
         let state = sessions.get(sessionID)
@@ -290,7 +319,15 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             storage,
             reload,
         )
-        await checkSession(client, state, logger, messages, config.manualMode.enabled, storage)
+        await checkSession(
+            client,
+            state,
+            logger,
+            messages,
+            config.manualMode.enabled,
+            storage,
+            deferSave,
+        )
         state.compressPermission = compressPermissionFor(agent, session)
         return { state, entries, session, messages }
     }
@@ -313,6 +350,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         agentID?: string,
         reload = false,
         storageOverride?: StorageOptions,
+        deferSave?: (task: () => Promise<void>) => void,
     ) {
         const [session, entries] = await Promise.all([
             ctx.session.get({ sessionID }),
@@ -320,7 +358,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         ])
         const selected = selectAgent(session, entries, agentID)
         const { data: agent } = await ctx.agent.get({ agentID: selected })
-        return loadResolved(sessionID, session, entries, agent, reload, storageOverride)
+        return loadResolved(sessionID, session, entries, agent, reload, storageOverride, deferSave)
     }
 
     interface CompressionTargetExpectation {
@@ -342,6 +380,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         reload = false,
         storageOverride?: StorageOptions,
         expected?: CompressionTargetExpectation,
+        deferSave?: (task: () => Promise<void>) => void,
     ) {
         const session = await ctx.session.get({ sessionID })
         // A record for another id must never be initialized or saved while
@@ -364,7 +403,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 throw new OobPermissionDeniedError("subagent")
             }
         }
-        return loadResolved(sessionID, session, entries, agent, reload, storageOverride)
+        return loadResolved(sessionID, session, entries, agent, reload, storageOverride, deferSave)
     }
 
     function compressPermissionFor(
@@ -432,8 +471,14 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         // now carries a parentID) can never be persisted.
         state.sessionId = session.id
         state.isSubAgent = Boolean(session.parentID)
-        const persisted = await loadSessionState(sessionID, logger, options.storage)
-        if (persisted) applyPersistedState(state, persisted)
+        // A missing file is a genuinely empty state. A failed read or parse
+        // must never be published as empty over committed state: report the
+        // existing typed no-write outcome and let cleanup skip its save.
+        const persisted = await loadSessionStateResult(sessionID, logger, options.storage)
+        if (persisted.kind === "failed") {
+            throw new OobPublicationBlockedError("validation-failed")
+        }
+        if (persisted.kind === "loaded") applyPersistedState(state, persisted.state)
         state.compressPermission = compressPermissionFor(agent, session)
         return { state, messages }
     }
@@ -486,102 +531,117 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 return
             }
             return serial(event.sessionID, async () => {
-                const { state, entries, session, messages } = await load(
-                    event.sessionID,
-                    event.agent,
-                )
-                if (state.isSubAgent && !config.experimental.allowSubAgents) {
-                    delete event.tools?.compress
-                    return
-                }
-                if (state.compressPermission === "deny") delete event.tools?.compress
-                state.modelContextLimit = limits.get(`${event.model.providerID}/${event.model.id}`)
-                state.systemPromptTokens = countTokens(
-                    event.system.map((part) => part.text).join("\n"),
-                )
-                const view = project(event.messages, entries, {
-                    ...session,
-                    agent: event.agent,
-                    model: event.model,
-                })
-                const entryIds = new Set(entries.map((entry) => entry.id))
-                const missingFromContext = event.messages.filter(
-                    (message) => message.id && !entryIds.has(message.id),
-                ).length
-                if (missingFromContext > 0 && !partialContextWarned.has(event.sessionID)) {
-                    partialContextWarned.add(event.sessionID)
-                    logger.warn("DCP is projecting native messages missing from session.context", {
-                        sessionID: event.sessionID,
-                        missing: missingFromContext,
-                        native: event.messages.length,
-                        context: entries.length,
-                    })
-                }
-                if (kind === "context") {
-                    const tail = view.messages
-                        .filter((message) => !entryIds.has(message.info.id))
-                        .map((message) => structuredClone(message))
-                    if (tail.length > 0) {
-                        fullContext.set(event.sessionID, tail)
-                    } else {
-                        fullContext.delete(event.sessionID)
+                const saves = collectAutomaticSaves()
+                try {
+                    const { state, entries, session, messages } = await load(
+                        event.sessionID,
+                        event.agent,
+                        false,
+                        undefined,
+                        saves.defer,
+                    )
+                    if (state.isSubAgent && !config.experimental.allowSubAgents) {
+                        delete event.tools?.compress
+                        return
                     }
+                    if (state.compressPermission === "deny") delete event.tools?.compress
+                    state.modelContextLimit = limits.get(
+                        `${event.model.providerID}/${event.model.id}`,
+                    )
+                    state.systemPromptTokens = countTokens(
+                        event.system.map((part) => part.text).join("\n"),
+                    )
+                    const view = project(event.messages, entries, {
+                        ...session,
+                        agent: event.agent,
+                        model: event.model,
+                    })
+                    const entryIds = new Set(entries.map((entry) => entry.id))
+                    const missingFromContext = event.messages.filter(
+                        (message) => message.id && !entryIds.has(message.id),
+                    ).length
+                    if (missingFromContext > 0 && !partialContextWarned.has(event.sessionID)) {
+                        partialContextWarned.add(event.sessionID)
+                        logger.warn(
+                            "DCP is projecting native messages missing from session.context",
+                            {
+                                sessionID: event.sessionID,
+                                missing: missingFromContext,
+                                native: event.messages.length,
+                                context: entries.length,
+                            },
+                        )
+                    }
+                    if (kind === "context") {
+                        const tail = view.messages
+                            .filter((message) => !entryIds.has(message.info.id))
+                            .map((message) => structuredClone(message))
+                        if (tail.length > 0) {
+                            fullContext.set(event.sessionID, tail)
+                        } else {
+                            fullContext.delete(event.sessionID)
+                        }
+                    }
+                    removeDcpNotices(view.messages)
+                    stripHallucinations(view.messages, state.idFormat)
+                    assignMessageRefs(state, view.messages)
+                    // Compaction may select only a prefix; block origins can be in the retained tail.
+                    const syncMessages = new Map<string, WithParts>()
+                    for (const message of messages) syncMessages.set(message.info.id, message)
+                    for (const message of view.messages) syncMessages.set(message.info.id, message)
+                    syncCompressionBlocks(state, logger, [...syncMessages.values()])
+                    syncToolCache(state, config, logger, view.messages)
+                    buildToolIdList(state, view.messages)
+                    prune(state, logger, config, view.messages, view.summaryBase)
+                    activeContextIds.set(
+                        event.sessionID,
+                        new Set(view.messages.map((message) => message.info.id)),
+                    )
+                    await injectExtendedSubAgentResults(
+                        client,
+                        state,
+                        logger,
+                        view.messages,
+                        config.experimental.allowSubAgents,
+                    )
+                    const priorities = buildPriorityMap(config, state, view.messages)
+                    prompts.reload()
+                    injectCompressNudges(
+                        state,
+                        config,
+                        logger,
+                        view.messages,
+                        prompts.getRuntimePrompts(),
+                        priorities,
+                        kind === "context",
+                        saves.defer,
+                        options.storage,
+                    )
+                    injectMessageIds(state, config, view.messages, priorities)
+                    applyPendingManualTrigger(state, view.messages, logger)
+                    event.messages = view.restore()
+                    const system = { system: event.system.map((part) => part.text) }
+                    await createSystemPromptHandler(
+                        state,
+                        logger,
+                        config,
+                        prompts,
+                    )(
+                        {
+                            sessionID: event.sessionID,
+                            model: { limit: { context: state.modelContextLimit ?? 0 } },
+                        },
+                        system,
+                    )
+                    event.system = system.system.map((text, index) => ({
+                        ...event.system[index],
+                        type: "text",
+                        text,
+                    }))
+                    await logger.saveContext(event.sessionID, view.messages)
+                } finally {
+                    await saves.settled()
                 }
-                removeDcpNotices(view.messages)
-                stripHallucinations(view.messages, state.idFormat)
-                assignMessageRefs(state, view.messages)
-                // Compaction may select only a prefix; block origins can be in the retained tail.
-                const syncMessages = new Map<string, WithParts>()
-                for (const message of messages) syncMessages.set(message.info.id, message)
-                for (const message of view.messages) syncMessages.set(message.info.id, message)
-                syncCompressionBlocks(state, logger, [...syncMessages.values()])
-                syncToolCache(state, config, logger, view.messages)
-                buildToolIdList(state, view.messages)
-                prune(state, logger, config, view.messages, view.summaryBase)
-                activeContextIds.set(
-                    event.sessionID,
-                    new Set(view.messages.map((message) => message.info.id)),
-                )
-                await injectExtendedSubAgentResults(
-                    client,
-                    state,
-                    logger,
-                    view.messages,
-                    config.experimental.allowSubAgents,
-                )
-                const priorities = buildPriorityMap(config, state, view.messages)
-                prompts.reload()
-                injectCompressNudges(
-                    state,
-                    config,
-                    logger,
-                    view.messages,
-                    prompts.getRuntimePrompts(),
-                    priorities,
-                    kind === "context",
-                )
-                injectMessageIds(state, config, view.messages, priorities)
-                applyPendingManualTrigger(state, view.messages, logger)
-                event.messages = view.restore()
-                const system = { system: event.system.map((part) => part.text) }
-                await createSystemPromptHandler(
-                    state,
-                    logger,
-                    config,
-                    prompts,
-                )(
-                    {
-                        sessionID: event.sessionID,
-                        model: { limit: { context: state.modelContextLimit ?? 0 } },
-                    },
-                    system,
-                )
-                event.system = system.system.map((text, index) => ({
-                    ...event.system[index],
-                    type: "text",
-                    text,
-                }))
-                await logger.saveContext(event.sessionID, view.messages)
             })
         })
 
@@ -605,6 +665,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // initialize, migrate, or save state. Write-capable loads carry the
             // run's ownership token into the storage adapter and re-check the
             // exact target record's permission/subagent eligibility first.
+            const saves = collectAutomaticSaves()
             const loaded = loadOptions?.readOnly
                 ? await loadPlan(sessionID)
                 : await loadCompressionTarget(
@@ -620,7 +681,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                           permission: "allow",
                           allowSubAgents: config.experimental.allowSubAgents,
                       },
+                      saves.defer,
                   )
+            // Automatic saves triggered by the load belong to this section;
+            // settle them before the caller proceeds with the run.
+            await saves.settled()
             const params = getCurrentParams(loaded.state, loaded.messages, logger)
             if (params.providerId && params.modelId) {
                 const limit = limits.get(`${params.providerId}/${params.modelId}`)
@@ -739,52 +804,64 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 options: { codemode: false, permission: "compress" },
                 execute: (input, context) =>
                     serial(context.sessionID, async () => {
-                        const { state } = await load(context.sessionID, context.agent)
-                        allowed(state)
-                        const started = Date.now()
-                        const legacy = define(state)
-                        const content = await legacy.execute(input, {
-                            sessionID: context.sessionID,
-                            messageID: context.messageID,
-                            callID: context.id,
-                            agent: context.agent,
-                            directory: ctx.location.directory,
-                            worktree: ctx.location.directory,
-                            abort: new AbortController().signal,
-                            ask: async () => {
-                                allowed(state)
-                                if (state.compressPermission !== "ask") return
-                                if (!permission.assert)
-                                    throw new Error(
-                                        "DCP: compress permission 'ask' requires OpenCode 2.0.29 or newer. Compression was not performed.",
-                                    )
-                                await permission.assert({
-                                    sessionID: context.sessionID,
-                                    agent: context.agent,
-                                    action: "compress",
-                                    resources: ["*"],
-                                    save: ["*"],
-                                    source: {
-                                        type: "tool",
-                                        messageID: context.messageID,
-                                        id: context.id,
-                                    },
-                                })
-                            },
-                            metadata: ({ title }: { title?: string }) => {
-                                void context.progress({ title })
-                            },
-                        } as Parameters<typeof legacy.execute>[1])
-                        attachCompressionDuration(
-                            state.prune.messages,
-                            context.messageID,
-                            context.id,
-                            Date.now() - started,
-                        )
-                        await saveSessionState(state, logger)
-                        // Both shared compression executors return text; the V1 helper's
-                        // public return type also permits unrelated attachment results.
-                        return { content: content as string }
+                        const saves = collectAutomaticSaves()
+                        try {
+                            const { state } = await load(
+                                context.sessionID,
+                                context.agent,
+                                false,
+                                undefined,
+                                saves.defer,
+                            )
+                            allowed(state)
+                            const started = Date.now()
+                            const legacy = define(state)
+                            const content = await legacy.execute(input, {
+                                sessionID: context.sessionID,
+                                messageID: context.messageID,
+                                callID: context.id,
+                                agent: context.agent,
+                                directory: ctx.location.directory,
+                                worktree: ctx.location.directory,
+                                abort: new AbortController().signal,
+                                ask: async () => {
+                                    allowed(state)
+                                    if (state.compressPermission !== "ask") return
+                                    if (!permission.assert)
+                                        throw new Error(
+                                            "DCP: compress permission 'ask' requires OpenCode 2.0.29 or newer. Compression was not performed.",
+                                        )
+                                    await permission.assert({
+                                        sessionID: context.sessionID,
+                                        agent: context.agent,
+                                        action: "compress",
+                                        resources: ["*"],
+                                        save: ["*"],
+                                        source: {
+                                            type: "tool",
+                                            messageID: context.messageID,
+                                            id: context.id,
+                                        },
+                                    })
+                                },
+                                metadata: ({ title }: { title?: string }) => {
+                                    void context.progress({ title })
+                                },
+                            } as Parameters<typeof legacy.execute>[1])
+                            attachCompressionDuration(
+                                state.prune.messages,
+                                context.messageID,
+                                context.id,
+                                Date.now() - started,
+                            )
+                            await saves.settled()
+                            await saveSessionState(state, logger)
+                            // Both shared compression executors return text; the V1 helper's
+                            // public return type also permits unrelated attachment results.
+                            return { content: content as string }
+                        } finally {
+                            await saves.settled()
+                        }
                     }),
             })
         }
@@ -823,29 +900,41 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             }
             try {
                 return await serial(sessionID, async () => {
-                    const { state, messages } = await load(sessionID)
-                    const params = getCurrentParams(state, messages, logger)
-                    if (params.providerId && params.modelId) {
-                        const limit = limits.get(`${params.providerId}/${params.modelId}`)
-                        if (limit) {
-                            state.modelContextLimit = limit
+                    const saves = collectAutomaticSaves()
+                    try {
+                        const { state, messages } = await load(
+                            sessionID,
+                            undefined,
+                            false,
+                            undefined,
+                            saves.defer,
+                        )
+                        await saves.settled()
+                        const params = getCurrentParams(state, messages, logger)
+                        if (params.providerId && params.modelId) {
+                            const limit = limits.get(`${params.providerId}/${params.modelId}`)
+                            if (limit) {
+                                state.modelContextLimit = limit
+                            }
                         }
+                        // The runner must not release the real handle: this frame
+                        // owns exactly-once release in the finally below. Delegating
+                        // the other members keeps them unchanged by this branch.
+                        const runnerHandle: OobLockHandle = {
+                            ...lockHandle,
+                            release: async () => {},
+                        }
+                        return runAdmittedOutOfBandCommand({
+                            sessionID,
+                            instruction,
+                            state,
+                            messages,
+                            entry,
+                            lockHandle: runnerHandle,
+                        })
+                    } finally {
+                        await saves.settled()
                     }
-                    // The runner must not release the real handle: this frame
-                    // owns exactly-once release in the finally below. Delegating
-                    // the other members keeps them unchanged by this branch.
-                    const runnerHandle: OobLockHandle = {
-                        ...lockHandle,
-                        release: async () => {},
-                    }
-                    return runAdmittedOutOfBandCommand({
-                        sessionID,
-                        instruction,
-                        state,
-                        messages,
-                        entry,
-                        lockHandle: runnerHandle,
-                    })
                 })
             } finally {
                 // The gate release is idempotent: when the admitted command
@@ -877,78 +966,89 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 return
                             }
                             const prompt = await serial(invocation.sessionID, async () => {
-                                const { state, messages } = await load(invocation.sessionID)
-                                const params = getCurrentParams(state, messages, logger)
-                                if (params.providerId && params.modelId) {
-                                    const limit = limits.get(
-                                        `${params.providerId}/${params.modelId}`,
+                                const saves = collectAutomaticSaves()
+                                try {
+                                    const { state, messages } = await load(
+                                        invocation.sessionID,
+                                        undefined,
+                                        false,
+                                        undefined,
+                                        saves.defer,
                                     )
-                                    if (limit) {
-                                        state.modelContextLimit = limit
+                                    const params = getCurrentParams(state, messages, logger)
+                                    if (params.providerId && params.modelId) {
+                                        const limit = limits.get(
+                                            `${params.providerId}/${params.modelId}`,
+                                        )
+                                        if (limit) {
+                                            state.modelContextLimit = limit
+                                        }
                                     }
-                                }
-                                const permission =
-                                    state.compressPermission ?? config.compress.permission
-                                if (
-                                    name === "dcp-compress" ||
-                                    invocation.prompt.text.trim().split(/\s+/)[0] === "compress"
-                                )
-                                    allowed(state)
-                                const output = { parts: [] }
-                                await createCommandExecuteHandler(
-                                    client,
-                                    state,
-                                    logger,
-                                    config,
-                                    ctx.location.directory,
-                                    { global: { compress: permission }, agents: {} },
-                                    {
-                                        modelLimit: state.modelContextLimit,
-                                        notifyOverLimit: async ({
-                                            sessionID,
-                                            live,
-                                            limit,
-                                            mode,
-                                        }) => {
-                                            await notifyOutOfBandOverLimit({
-                                                session: ctx.session as any,
+                                    const permission =
+                                        state.compressPermission ?? config.compress.permission
+                                    if (
+                                        name === "dcp-compress" ||
+                                        invocation.prompt.text.trim().split(/\s+/)[0] === "compress"
+                                    )
+                                        allowed(state)
+                                    const output = { parts: [] }
+                                    await createCommandExecuteHandler(
+                                        client,
+                                        state,
+                                        logger,
+                                        config,
+                                        ctx.location.directory,
+                                        { global: { compress: permission }, agents: {} },
+                                        {
+                                            modelLimit: state.modelContextLimit,
+                                            notifyOverLimit: async ({
                                                 sessionID,
-                                                logger,
                                                 live,
                                                 limit,
                                                 mode,
-                                            })
+                                            }) => {
+                                                await notifyOutOfBandOverLimit({
+                                                    session: ctx.session as any,
+                                                    sessionID,
+                                                    logger,
+                                                    live,
+                                                    limit,
+                                                    mode,
+                                                })
+                                            },
+                                            sendMessage: async ({ sessionID, text }) => {
+                                                await ctx.session.synthetic({
+                                                    sessionID,
+                                                    text: `${DCP_NOTICE_PREFIX}\n${text}`,
+                                                    description: "DCP command output",
+                                                    resume: false,
+                                                })
+                                            },
+                                            runOutOfBand: ({ sessionID, instruction, messages }) =>
+                                                executeOutOfBandCommand({
+                                                    sessionID,
+                                                    instruction,
+                                                    state,
+                                                    messages,
+                                                }),
                                         },
-                                        sendMessage: async ({ sessionID, text }) => {
-                                            await ctx.session.synthetic({
-                                                sessionID,
-                                                text: `${DCP_NOTICE_PREFIX}\n${text}`,
-                                                description: "DCP command output",
-                                                resume: false,
-                                            })
+                                    )(
+                                        {
+                                            command: name,
+                                            sessionID: invocation.sessionID,
+                                            arguments: invocation.prompt.text,
                                         },
-                                        runOutOfBand: ({ sessionID, instruction, messages }) =>
-                                            executeOutOfBandCommand({
-                                                sessionID,
-                                                instruction,
-                                                state,
-                                                messages,
-                                            }),
-                                    },
-                                )(
-                                    {
-                                        command: name,
-                                        sessionID: invocation.sessionID,
-                                        arguments: invocation.prompt.text,
-                                    },
-                                    output,
-                                )
-                                state.compressPermission = permission
-                                const pending = state.pendingManualTrigger
-                                if (!pending) return
-                                allowed(state)
-                                state.pendingManualTrigger = null
-                                return pending.prompt
+                                        output,
+                                    )
+                                    state.compressPermission = permission
+                                    const pending = state.pendingManualTrigger
+                                    if (!pending) return
+                                    allowed(state)
+                                    state.pendingManualTrigger = null
+                                    return pending.prompt
+                                } finally {
+                                    await saves.settled()
+                                }
                             })
                             if (prompt)
                                 await ctx.session.prompt({
@@ -988,6 +1088,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // never overwrites what a previous process already saved. The
             // signal cancels a stalled loader's writes if the RPC deadline
             // expires before the load returns.
+            const saves = collectAutomaticSaves()
             const { state, messages } = await loadCompressionTarget(
                 sessionID,
                 undefined,
@@ -1001,7 +1102,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     permission: loadOptions.expectedPermission,
                     allowSubAgents: config.experimental.allowSubAgents,
                 },
+                saves.defer,
             )
+            // Settle automatic saves before the write-capable load returns so
+            // no pending write can land between the runner's final read and
+            // its serialized save.
+            await saves.settled()
             return { state, messages }
         },
         loadPlan,
@@ -1028,25 +1134,49 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         snapshot: (input) => {
             const { sessionID } = input as { sessionID: string }
             return serial(sessionID, async () => {
-                const { state, messages } = await load(sessionID)
-                syncCompressionBlocks(state, logger, messages)
-                return {
-                    manualMode: !!state.manualMode,
-                    canCompress:
-                        state.compressPermission !== "deny" &&
-                        (!state.isSubAgent || config.experimental.allowSubAgents),
-                    context: analyzeContextTokens(state, messages),
-                    stats: await buildStatsReport(state, logger),
+                const saves = collectAutomaticSaves()
+                try {
+                    const { state, messages } = await load(
+                        sessionID,
+                        undefined,
+                        false,
+                        undefined,
+                        saves.defer,
+                    )
+                    await saves.settled()
+                    syncCompressionBlocks(state, logger, messages)
+                    return {
+                        manualMode: !!state.manualMode,
+                        canCompress:
+                            state.compressPermission !== "deny" &&
+                            (!state.isSubAgent || config.experimental.allowSubAgents),
+                        context: analyzeContextTokens(state, messages),
+                        stats: await buildStatsReport(state, logger),
+                    }
+                } finally {
+                    await saves.settled()
                 }
             })
         },
         manual: (input) => {
             const { sessionID, enabled } = input as { sessionID: string; enabled: boolean }
             return serial(sessionID, async () => {
-                const { state } = await load(sessionID)
-                state.manualMode = enabled ? "active" : false
-                await saveSessionState(state, logger)
-                return {}
+                const saves = collectAutomaticSaves()
+                try {
+                    const { state } = await load(
+                        sessionID,
+                        undefined,
+                        false,
+                        undefined,
+                        saves.defer,
+                    )
+                    await saves.settled()
+                    state.manualMode = enabled ? "active" : false
+                    await saveSessionState(state, logger)
+                    return {}
+                } finally {
+                    await saves.settled()
+                }
             })
         },
         compress: (input, context) => compressRpc(input as CompressInput, context.error),

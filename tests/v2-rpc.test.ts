@@ -1459,6 +1459,8 @@ function pluginHarness(options: {
     prompts?: PromptStoreOptions
     /** Models reported by the model registry; populates the context limits. */
     models?: Array<{ providerID: string; id: string; limit: { context: number } }>
+    /** Captures registered session hook callbacks by name. */
+    hooks?: Map<string, (event: any) => Promise<unknown>>
 }) {
     const configIo = options.config ?? memoryConfig()
     const promptStore = options.prompts ?? memoryPromptStore()
@@ -1519,7 +1521,10 @@ function pluginHarness(options: {
             },
         },
         session: {
-            hook: async () => ({ dispose: async () => {} }),
+            hook: async (name: string, callback: (event: any) => Promise<unknown>) => {
+                options.hooks?.set(name, callback)
+                return { dispose: async () => {} }
+            },
             get: async ({ sessionID }: { sessionID: string }) => {
                 const attempt = getAttempts.get(sessionID) ?? 0
                 getAttempts.set(sessionID, attempt + 1)
@@ -3882,6 +3887,210 @@ test("persistence during a run keeps a configured manual default of on", async (
             persisted.manualMode,
             true,
             "the configured default must not be persisted as off",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("the context hook settles an automatic save inside its serial section", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_rpc_hook_serial_${Date.now()}`
+    const statePath = join("/mem/dcp", `${sessionID}.json`)
+    const memory = memoryStorage()
+    // Seed a stale iteration anchor. Clearing it is an automatic save inside
+    // the context hook's serial section, not an explicit publication.
+    memory.files.set(
+        statePath,
+        JSON.stringify({
+            prune: { tools: {}, messages: { byMessageId: {}, blocksById: {} } },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: ["m2"],
+            },
+        }),
+    )
+    const io = memory.storage.io!
+    const write = io.writeFile.bind(io)
+    let releaseWrite: () => void = () => {}
+    let enteredWrite: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+        releaseWrite = resolve
+    })
+    const entered = new Promise<void>((resolve) => {
+        enteredWrite = resolve
+    })
+    let gated = false
+    io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+        if (args[0] === statePath && !gated) {
+            gated = true
+            enteredWrite()
+            await gate
+        }
+        return write(...args)
+    }
+
+    const hooks = new Map<string, (event: any) => Promise<unknown>>()
+    const entries = [{ id: "m1", type: "user", text: "hello", time: { created: 1 } }]
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: memory.storage,
+        hooks,
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: memory.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
+
+    try {
+        const hook = hooks.get("context")
+        assert.ok(hook, "the context hook must be registered")
+        const event = {
+            sessionID,
+            agent: "build",
+            tools: {} as Record<string, unknown>,
+            model: { providerID: "provider", id: "model" },
+            system: [{ type: "text", text: "system" }],
+            messages: [{ id: "m1", role: "user", content: [{ type: "text", text: "hello" }] }],
+        }
+        const hookPromise = hook(event)
+        await entered
+
+        const compressPromise = h.handlers.compress!(
+            { sessionID, instruction: "compress", timeoutMinutes: 5 },
+            rpcCallContext(),
+        )
+        // The child is disposed before cleanup publication; wait for that
+        // milestone so the cleanup attempt is imminent.
+        const deadline = Date.now() + 5_000
+        while (h.removed.length === 0 && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 5))
+        }
+        assert.equal(h.removed.length, 1)
+        // While the automatic write is still gated, the cleanup publication
+        // must not have written its pre-save snapshot.
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        assert.equal(
+            memory.writes.filter((path) => path === statePath).length,
+            0,
+            "cleanup must wait for the automatic save inside the section",
+        )
+
+        releaseWrite()
+        const [, output] = await Promise.all([hookPromise, compressPromise])
+
+        assert.equal(output.stopped, "completed")
+        const stateWrites = memory.writes.filter((path) => path === statePath)
+        assert.equal(stateWrites.length, 2, "exactly one automatic and one cleanup write")
+        const persisted = JSON.parse(memory.files.get(statePath)!) as {
+            nudges: { iterationNudgeAnchors: string[] }
+        }
+        assert.deepEqual(
+            persisted.nudges.iterationNudgeAnchors,
+            [],
+            "the cleanup save must include the automatic update, never overwrite it",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a failed final validation read is a typed failure with zero writes", async () => {
+    const sessionID = "ses_rpc_final_read_failure"
+    const statePath = join("/mem/dcp", `${sessionID}.json`)
+    const seed = JSON.stringify({
+        prune: { tools: {}, messages: { byMessageId: {}, blocksById: {} } },
+        stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+        nudges: { contextLimitAnchors: [], turnNudgeAnchors: [], iterationNudgeAnchors: [] },
+    })
+
+    for (const failure of ["throw", "malformed"] as const) {
+        const h = lateTargetHarness({ sessionID })
+        h.memory.files.set(statePath, seed)
+        const io = h.memory.storage.io!
+        const read = io.readFile.bind(io)
+        io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
+            // Only the cleanup validation read happens after the child is
+            // disposed; earlier reads must keep succeeding so the run reaches
+            // the final publication attempt.
+            if (args[0] === statePath && h.removed.length > 0) {
+                if (failure === "throw") throw new Error("simulated read failure")
+                return "{ this is not json"
+            }
+            return read(...args)
+        }
+        const cleanup = await setup(h.ctx as any, {
+            storage: h.storage,
+            lock: h.lock,
+            config: h.config.options,
+            prompts: h.promptStore,
+        })
+        try {
+            const writesBefore = h.memory.writes.filter((path) => path === statePath).length
+            const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+            assert.equal(h.created.length, 1, `${failure}: the worker must have run`)
+            assert.deepEqual(h.removed, h.created)
+            assert.equal(
+                output.type,
+                "runFailed",
+                `${failure}: failed read must not report success`,
+            )
+            assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+            assert.equal(h.lockCalls.acquire, 1)
+            assert.equal(h.lockCalls.release, 1)
+            assert.equal(
+                h.memory.writes.filter((path) => path === statePath).length,
+                writesBefore,
+                `${failure}: a failed read must never be published`,
+            )
+            assert.equal(
+                h.memory.files.get(statePath),
+                seed,
+                `${failure}: the file must be unchanged`,
+            )
+        } finally {
+            await cleanup?.()
+        }
+    }
+
+    // A genuinely missing file is still a legitimate empty state.
+    const h = lateTargetHarness({ sessionID: "ses_rpc_missing_final_state" })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
+    try {
+        const output = await h.handlers.compress!(
+            { sessionID: "ses_rpc_missing_final_state" },
+            rpcCallContext(),
+        )
+        assert.equal(output.stopped, "completed")
+        assert.ok(
+            h.memory.files.has(join("/mem/dcp", "ses_rpc_missing_final_state.json")),
+            "a missing state is saved as the run's result",
         )
     } finally {
         await cleanup?.()
