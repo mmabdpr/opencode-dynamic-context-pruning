@@ -295,7 +295,11 @@ interface LockContext {
     onWarning: (message: string, detail: Record<string, unknown>) => void
 }
 
-function describeHolder(metadata: OobLockMetadata | undefined, lockPath: string, now: number): string {
+function describeHolder(
+    metadata: OobLockMetadata | undefined,
+    lockPath: string,
+    now: number,
+): string {
     const manual = `If no compression is running for this session, remove ${lockPath} and retry.`
     if (!metadata) {
         return `out-of-band compression lock ${lockPath} already exists and cannot be inspected; no takeover is attempted. ${manual}`
@@ -351,7 +355,8 @@ function createHandle(
         lockPath,
         metadata: cached,
         isHeld: () => held,
-        freshFor: (minRemainingMs) => held && age() <= context.leaseMs && context.leaseMs - age() >= minRemainingMs,
+        freshFor: (minRemainingMs) =>
+            held && age() <= context.leaseMs && context.leaseMs - age() >= minRemainingMs,
         leaseRemainingMs: () => (held ? Math.max(0, context.leaseMs - age()) : 0),
         heartbeat: async () => {
             if (!held) {
@@ -483,7 +488,14 @@ export function createOobSessionLock(options: OobLockOptions = {}): OobSessionLo
             try {
                 await descriptor.write(JSON.stringify(metadata))
                 const descriptorStat = await descriptor.stat()
-                return createHandle(context, sessionID, lockPath, descriptor, descriptorStat, metadata)
+                return createHandle(
+                    context,
+                    sessionID,
+                    lockPath,
+                    descriptor,
+                    descriptorStat,
+                    metadata,
+                )
             } catch (error) {
                 // A lock we could not publish is not someone else's: remove the
                 // exact inode we opened, then close it.

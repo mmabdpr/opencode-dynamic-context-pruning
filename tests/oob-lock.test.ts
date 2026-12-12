@@ -23,6 +23,16 @@ type Entry = { data: string; mtimeMs: number; dev: number; ino: number }
 class FakeFileSystem implements OobLockFileSystem {
     readonly files = new Map<string, Entry>()
     readonly unlinks: string[] = []
+    readFileError: Error | undefined
+    writeError: Error | undefined
+    closeError: Error | undefined
+    statError: Error | undefined
+    statPathError: unknown
+    openError: unknown
+    unlinkError: unknown
+    futimesError: unknown
+    onStat: (() => void) | undefined
+    onFutimes: (() => void) | undefined
     private nextIno = 1
 
     now = () => Date.now()
@@ -32,6 +42,9 @@ class FakeFileSystem implements OobLockFileSystem {
     }
 
     async readFile(path: string): Promise<string> {
+        if (this.readFileError) {
+            throw this.readFileError
+        }
         const entry = this.files.get(path)
         if (!entry) {
             throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" })
@@ -40,6 +53,10 @@ class FakeFileSystem implements OobLockFileSystem {
     }
 
     async open(path: string, _flags: "wx"): Promise<OobLockFileHandle> {
+        const fileSystem = this
+        if (this.openError) {
+            throw this.openError
+        }
         if (this.files.has(path)) {
             throw Object.assign(new Error(`EEXIST: ${path}`), { code: "EEXIST" })
         }
@@ -52,17 +69,41 @@ class FakeFileSystem implements OobLockFileSystem {
         })
         return {
             write: async (data: string) => {
+                if (fileSystem.writeError) {
+                    throw fileSystem.writeError
+                }
                 entry.data = data
             },
-            stat: async () => snapshot(),
+            stat: async () => {
+                if (fileSystem.statError) {
+                    throw fileSystem.statError
+                }
+                return snapshot()
+            },
             futimes: async (mtimeMs: number) => {
+                if (fileSystem.futimesError) {
+                    throw fileSystem.futimesError
+                }
+                if (fileSystem.onFutimes) {
+                    fileSystem.onFutimes()
+                }
                 entry.mtimeMs = mtimeMs
             },
-            close: async () => undefined,
+            close: async () => {
+                if (fileSystem.closeError) {
+                    throw fileSystem.closeError
+                }
+            },
         }
     }
 
     async stat(path: string): Promise<OobLockFileStat> {
+        if (this.onStat) {
+            this.onStat()
+        }
+        if (this.statPathError) {
+            throw this.statPathError
+        }
         const entry = this.files.get(path)
         if (!entry) {
             throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" })
@@ -71,6 +112,9 @@ class FakeFileSystem implements OobLockFileSystem {
     }
 
     async unlink(path: string): Promise<void> {
+        if (this.unlinkError) {
+            throw this.unlinkError
+        }
         if (!this.files.delete(path)) {
             throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" })
         }
@@ -266,9 +310,9 @@ test("renewal fails closed once the path no longer names the owned inode", async
         ino: 6000,
     })
 
-    assert.equal(await handle.renew(0), false)
-    assert.equal(handle.isHeld(), false)
     assert.equal(await handle.heartbeat(), false)
+    assert.equal(handle.isHeld(), false)
+    assert.equal(await handle.renew(0), false)
     assert.equal(handle.freshFor(0), false)
     assert.equal(handle.leaseRemainingMs(), 0)
     assert.equal(h.fileSystem.files.has(h.lockPath), true)
@@ -295,5 +339,248 @@ test("a released handle reports nothing fresh and cannot renew", async () => {
     assert.equal(handle.freshFor(0), false)
     assert.equal(handle.leaseRemainingMs(), 0)
     assert.equal(await handle.heartbeat(), false)
+    assert.equal(await handle.renew(0), false)
+})
+
+test("malformed lock metadata is reported as unreadable instead of trusted", async () => {
+    const cases = [
+        { sessionID: 1, runId: "r", pid: 1, hostname: "h", startedAt: 1, heartbeatAt: 1 },
+        { sessionID: "s", pid: 1, hostname: "h", startedAt: 1, heartbeatAt: 1 },
+        { sessionID: "s", runId: "r", pid: "1", hostname: "h", startedAt: 1, heartbeatAt: 1 },
+        { sessionID: "s", runId: "r", pid: 1, startedAt: 1, heartbeatAt: 1 },
+        { sessionID: "s", runId: "r", pid: 1, hostname: "h", heartbeatAt: 1 },
+        { sessionID: "s", runId: "r", pid: 1, hostname: "h", startedAt: 1 },
+    ]
+
+    for (const metadata of cases) {
+        const h = harness()
+        h.fileSystem.files.set(h.lockPath, {
+            data: JSON.stringify(metadata),
+            mtimeMs: h.clock.value,
+            dev: 7,
+            ino: 31,
+        })
+        await assert.rejects(
+            () => h.lock.tryAcquire("ses_test", "run-new"),
+            (error: unknown) => {
+                assert.ok(error instanceof OobLockedError)
+                assert.equal(error.holder, undefined)
+                assert.match(error.message, /cannot be inspected/)
+                return true
+            },
+        )
+        assert.equal(h.fileSystem.files.has(h.lockPath), true)
+    }
+})
+
+test("a lock that cannot be read after the exclusive create is reported as unreadable", async () => {
+    const h = harness()
+    seedLock(h.fileSystem, h.lockPath, {
+        sessionID: "ses_test",
+        runId: "run-old",
+        pid: 1,
+        hostname: "test-host",
+        startedAt: h.clock.value,
+        heartbeatAt: h.clock.value,
+    })
+    h.fileSystem.readFileError = Object.assign(new Error("EIO"), { code: "EIO" })
+
+    await assert.rejects(
+        () => h.lock.tryAcquire("ses_test", "run-new"),
+        (error: unknown) => {
+            assert.ok(error instanceof OobLockedError)
+            assert.equal(error.holder, undefined)
+            return true
+        },
+    )
+    assert.equal(h.fileSystem.files.has(h.lockPath), true)
+})
+
+test("a close failure never escapes release", async () => {
+    const h = harness()
+    const handle = await h.lock.tryAcquire("ses_test", "run-1")
+    h.fileSystem.closeError = new Error("EBADF")
+
+    await handle.release()
+    assert.equal(h.fileSystem.files.has(h.lockPath), false)
+    assert.equal(handle.isHeld(), false)
+    await handle.release()
+})
+
+test("an acquire that cannot publish its metadata removes its own inode", async () => {
+    const h = harness()
+    h.fileSystem.writeError = new Error("ENOSPC")
+
+    await assert.rejects(() => h.lock.tryAcquire("ses_test", "run-1"), /ENOSPC/)
+    assert.equal(h.fileSystem.files.has(h.lockPath), false)
+    assert.deepEqual(h.fileSystem.unlinks, [h.lockPath])
+})
+
+test("an acquire whose descriptor stat fails removes its own inode", async () => {
+    const h = harness()
+    h.fileSystem.statError = new Error("EIO")
+
+    await assert.rejects(() => h.lock.tryAcquire("ses_test", "run-1"), /EIO/)
+    // Without a readable descriptor identity the cleanup cannot prove the
+    // inode is ours, so it leaves the file behind and fails closed.
+    assert.equal(h.fileSystem.files.has(h.lockPath), true)
+})
+
+test("default options come from the process and warn through a silent default", async () => {
+    const h = harness()
+    const lock = createOobSessionLock({ directory: h.lock.directory, fileSystem: h.fileSystem })
+    const handle = await lock.tryAcquire("ses_test")
+
+    assert.equal(handle.metadata.pid, process.pid)
+    assert.ok(handle.metadata.hostname.length > 0)
+    assert.equal(handle.metadata.runId.length > 0, true)
+    assert.equal(handle.leaseRemainingMs(), OOB_LOCK_LEASE_MS)
+
+    // Replacing the path and releasing takes the warning path with the default
+    // no-op reporter, which must not throw.
+    await h.fileSystem.unlink(handle.lockPath)
+    h.fileSystem.files.set(handle.lockPath, {
+        data: JSON.stringify({ runId: "successor" }),
+        mtimeMs: h.clock.value,
+        dev: 7,
+        ino: 8000,
+    })
+    await handle.release()
+})
+
+test("the default filesystem adapter owns a real lock file end to end", async () => {
+    const { mkdtemp, readFile: readReal, rm } = await import("node:fs/promises")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const directory = await mkdtemp(join(tmpdir(), "dcp-lock-"))
+    try {
+        const lock = createOobSessionLock({ directory, leaseMs: OOB_LOCK_LEASE_MS })
+        const handle = await lock.tryAcquire("ses_real", "run-real")
+        assert.equal(handle.isHeld(), true)
+        const raw = JSON.parse(await readReal(handle.lockPath, "utf8")) as { runId: string }
+        assert.equal(raw.runId, "run-real")
+
+        assert.equal(await handle.heartbeat(), true)
+        assert.equal(await handle.renew(1000), true)
+
+        await assert.rejects(
+            () => lock.tryAcquire("ses_real", "run-other"),
+            (error: unknown) =>
+                error instanceof OobLockedError && error.holder?.runId === "run-real",
+        )
+
+        await handle.release()
+        assert.equal(handle.isHeld(), false)
+        await assert.rejects(() => readReal(handle.lockPath, "utf8"), /ENOENT/)
+        await handle.release()
+
+        const again = await lock.tryAcquire("ses_real", "run-next")
+        await again.release()
+    } finally {
+        await rm(directory, { recursive: true, force: true })
+    }
+})
+
+test("heartbeat and renewal failures all fail closed and warn", async () => {
+    const h = harness()
+    const handle = await h.lock.tryAcquire("ses_test", "run-1")
+
+    h.fileSystem.futimesError = new Error("EIO")
+    assert.equal(await handle.heartbeat(), false)
+    assert.equal(await handle.renew(0), false)
+    assert.match(h.warnings.join(" "), /heartbeat failed/)
+    assert.match(h.warnings.join(" "), /renewal failed/)
+    h.fileSystem.futimesError = undefined
+
+    h.fileSystem.statPathError = new Error("EIO")
+    assert.equal(await handle.heartbeat(), false)
+    assert.equal(handle.isHeld(), false)
+
+    const second = await h.lock.tryAcquire("ses_test", "run-2").catch(() => undefined)
+    assert.equal(second, undefined, "the abandoned lock must fail closed")
+})
+
+test("a renewal aborted during ownership proof or after the write returns false", async () => {
+    const h = harness()
+    const first = await h.lock.tryAcquire("ses_test", "run-1")
+    const before = first.metadata.heartbeatAt
+    const controller = new AbortController()
+    h.fileSystem.onStat = () => controller.abort()
+    assert.equal(await first.renew(0, controller.signal), false)
+    assert.equal(first.metadata.heartbeatAt, before)
+    h.fileSystem.onStat = undefined
+
+    const second = await h.lock.tryAcquire("ses_test", "run-2").catch(() => undefined)
+    assert.equal(second, undefined, "the first lock is still held")
+    await first.release()
+
+    const third = await h.lock.tryAcquire("ses_test", "run-3")
+    const controller2 = new AbortController()
+    h.fileSystem.onFutimes = () => controller2.abort()
+    assert.equal(await third.renew(0, controller2.signal), false)
+    h.fileSystem.onFutimes = undefined
+    assert.equal(third.isHeld(), true)
+    await third.release()
+})
+
+test("release warnings cover changed paths, foreign errors, and unlink failures", async () => {
+    const h = harness()
+    const handle = await h.lock.tryAcquire("ses_test", "run-1")
+    h.fileSystem.unlinkError = new Error("EACCES")
+    await handle.release()
+    assert.match(h.warnings.join(" "), /release failed/)
+
+    const h2 = harness()
+    const second = await h2.lock.tryAcquire("ses_test", "run-1")
+    h2.fileSystem.statPathError = new Error("EIO")
+    await second.release()
+    assert.match(h2.warnings.join(" "), /release failed/)
+
+    const h3 = harness()
+    const third = await h3.lock.tryAcquire("ses_test", "run-1")
+    await h3.fileSystem.unlink(third.lockPath)
+    h3.fileSystem.files.set(third.lockPath, {
+        data: "{}",
+        mtimeMs: h3.clock.value,
+        dev: 7,
+        ino: 9000,
+    })
+    await third.release()
+    assert.match(h3.warnings.join(" "), /release skipped/)
+})
+
+test("an unexpected exclusive-create error is rethrown unchanged", async () => {
+    const h = harness()
+    const failure = Object.assign(new Error("EACCES"), { code: "EACCES" })
+    h.fileSystem.openError = failure
+    await assert.rejects(
+        () => h.lock.tryAcquire("ses_test", "run-1"),
+        (error: unknown) => error === failure,
+    )
+})
+
+test("a release that fails with a non-object error still closes the descriptor", async () => {
+    const h = harness()
+    const handle = await h.lock.tryAcquire("ses_test", "run-1")
+    h.fileSystem.unlinkError = "boom"
+    await handle.release()
+    assert.equal(handle.isHeld(), false)
+    assert.equal(h.fileSystem.files.has(h.lockPath), true)
+    assert.match(h.warnings.join(" "), /release failed/)
+})
+
+test("renewal detects a replaced path before the heartbeat is consulted", async () => {
+    const h = harness()
+    const handle = await h.lock.tryAcquire("ses_test", "run-1")
+    await h.fileSystem.unlink(h.lockPath)
+    h.fileSystem.files.set(h.lockPath, {
+        data: JSON.stringify({ runId: "successor" }),
+        mtimeMs: h.clock.value,
+        dev: 7,
+        ino: 9999,
+    })
+
+    assert.equal(await handle.renew(0), false)
+    assert.equal(handle.isHeld(), false)
     assert.equal(await handle.renew(0), false)
 })

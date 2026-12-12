@@ -6254,9 +6254,9 @@ test("a stale lock file fails closed for a live or a dead recorded owner", async
         assert.equal(fileSystem.paths.has(lockPath), true, "the stale lock file is preserved")
         assert.equal(
             (
-                JSON.parse(
-                    fileSystem.inodes.get(fileSystem.paths.get(lockPath)!)!.data,
-                ) as { runId: string }
+                JSON.parse(fileSystem.inodes.get(fileSystem.paths.get(lockPath)!)!.data) as {
+                    runId: string
+                }
             ).runId,
             "run-stale",
             "the recorded owner is never replaced",
