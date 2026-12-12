@@ -2011,6 +2011,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 ).projectedContextTokens
                 blocks = verified.state.prune.messages.activeBlockIds.size
             } catch (verifyError: any) {
+                // A target that left this workspace now belongs to another
+                // plugin process. Rethrow so the outer catch marks it moved
+                // and cleanup neither saves here nor lets the caller persist.
+                if (verifyError instanceof OobTargetLocationError) {
+                    throw verifyError
+                }
                 errorText = verifyError?.message ?? String(verifyError)
                 logger.warn("Failed to verify out-of-band target state", {
                     sessionID,
@@ -2092,6 +2098,30 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 clearTimeout(roundTimer)
             }
             await disposeActiveWorker(activeRun?.status)
+            // Validate the target location one last time before the cleanup
+            // save. A move between the last worker reload and this point must
+            // not be persisted by this process; the typed error also tells the
+            // caller not to persist its own state.
+            if (!targetMoved) {
+                try {
+                    await host.loadTarget(sessionID)
+                } catch (validationError: any) {
+                    if (validationError instanceof OobTargetLocationError) {
+                        targetMoved = true
+                        logger.warn("Out-of-band target left this workspace during cleanup", {
+                            sessionID,
+                        })
+                    } else {
+                        logger.debug(
+                            "Failed to re-validate the out-of-band target before cleanup",
+                            {
+                                sessionID,
+                                error: String(validationError),
+                            },
+                        )
+                    }
+                }
+            }
             const restoreState = loaded?.state ?? input.state
             // The run owns the "compress-pending" marker it sets each round.
             // A value other than the marker at cleanup is the user's latest
@@ -2138,6 +2168,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             blocks = finalTarget.state.prune.messages.activeBlockIds.size
         }
     } catch (error: any) {
+        // A target that left this workspace after cleanup belongs to another
+        // plugin process. Propagate so the caller skips its own persist.
+        if (error instanceof OobTargetLocationError) {
+            throw error
+        }
         logger.debug("Failed to compute final out-of-band projection", {
             error: error?.message ?? String(error),
         })

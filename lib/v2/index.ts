@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import { tool, type ToolDefinition } from "@opencode-ai/plugin"
+import type { ConfigOptions } from "../config"
 import { Logger } from "../logger"
 import { PromptStore } from "../prompts/store"
 import { createCompressMessageTool, createCompressRangeTool } from "../compress"
@@ -108,6 +109,8 @@ export interface SetupOptions {
     storage?: StorageOptions
     /** Injects the shared per-session lock for tests without changing production paths. */
     lock?: OobSessionLock
+    /** Injects configuration I/O so tests never write a real default config. */
+    config?: ConfigOptions
 }
 
 export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
@@ -121,7 +124,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             },
         },
     }
-    const config = getConfig({ directory: ctx.location.directory, client: warnings })
+    const config = getConfig(
+        { directory: ctx.location.directory, client: warnings },
+        options.config,
+    )
     if (!config.enabled) {
         await ctx.rpc.register(
             { ...rpc, methods: { status: rpc.methods.status } },
