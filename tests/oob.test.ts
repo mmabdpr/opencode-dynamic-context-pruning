@@ -879,6 +879,8 @@ test("v1 command host routes out-of-band through the registered V2 host", async 
 
 class MemoryLockFileSystem implements OobLockFileSystem {
     files = new Map<string, string>()
+    mtimes = new Map<string, number>()
+    now = () => Date.now()
 
     async mkdir(): Promise<unknown> {
         return undefined
@@ -901,6 +903,7 @@ class MemoryLockFileSystem implements OobLockFileSystem {
             throw error
         }
         this.files.set(path, data)
+        this.mtimes.set(path, this.now())
         return undefined
     }
 
@@ -910,6 +913,7 @@ class MemoryLockFileSystem implements OobLockFileSystem {
             error.code = "ENOENT"
             throw error
         }
+        this.mtimes.delete(path)
     }
 
     async rename(from: string, to: string): Promise<void> {
@@ -919,17 +923,21 @@ class MemoryLockFileSystem implements OobLockFileSystem {
             error.code = "ENOENT"
             throw error
         }
+        const mtime = this.mtimes.get(from) ?? this.now()
         this.files.delete(from)
+        this.mtimes.delete(from)
         this.files.set(to, value)
+        this.mtimes.set(to, mtime)
     }
 
     async stat(path: string): Promise<{ mtimeMs: number }> {
-        if (!this.files.has(path)) {
+        const mtime = this.mtimes.get(path)
+        if (mtime === undefined && !this.files.has(path)) {
             const error = new Error("ENOENT") as NodeJS.ErrnoException
             error.code = "ENOENT"
             throw error
         }
-        return { mtimeMs: Date.now() }
+        return { mtimeMs: mtime ?? this.now() }
     }
 }
 

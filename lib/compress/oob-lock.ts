@@ -414,19 +414,54 @@ async function mutexIsStale(context: LockContext, existing: ExistingLock): Promi
 }
 
 /**
- * Re-prove that this process still owns the reclaim mutex. The mutex is the
- * only authority for mutating the lock file, so a mutex that expired or was
- * taken over while a staged heartbeat was being written must never publish
- * that heartbeat over the new owner's lock. Both the owner identity and the
- * mutex lease are checked; the caller reads the lock again as well.
+ * Identity of the reclaim mutex this process acquired. The exact bytes we
+ * wrote, the runId they record and the file mtime together name one mutex
+ * generation. A successor that reclaims an expired mutex creates a different
+ * generation, so a displaced owner can neither publish over it nor remove it.
  */
-async function mutexStillOwnedBy(context: LockContext, owner: OobLockMetadata): Promise<boolean> {
+interface MutexGeneration {
+    raw: string
+    runId: string
+    mtimeMs: number
+}
+
+/**
+ * Record the generation of the mutex this process just created. The stat is
+ * what fixes the mtime; a mutex that vanished between the exclusive create and
+ * this stat is reported as unowned so the caller retries the bounded loop.
+ */
+async function captureMutexGeneration(
+    context: LockContext,
+    owner: OobLockMetadata,
+): Promise<MutexGeneration | undefined> {
+    const mtimeMs = await statMtime(context.fileSystem, context.mutexPath)
+    if (mtimeMs === undefined) {
+        return undefined
+    }
+    return { raw: JSON.stringify(owner), runId: owner.runId, mtimeMs }
+}
+
+/**
+ * Re-prove that this process still owns the reclaim mutex, by generation. The
+ * mutex is the only authority for mutating the lock file, so a mutex that
+ * expired, was rewritten, or was taken over while a staged heartbeat was being
+ * written must never publish that heartbeat over the new owner's lock. Both the
+ * generation and the mutex lease are checked; the caller reads the lock again
+ * as well.
+ */
+async function mutexStillOwnedBy(
+    context: LockContext,
+    generation: MutexGeneration,
+): Promise<boolean> {
     const current = await readExisting(context.fileSystem, context.mutexPath)
-    if (!current?.metadata || current.metadata.runId !== owner.runId) {
+    if (!current?.metadata || current.metadata.runId !== generation.runId) {
+        return false
+    }
+    if (current.raw !== generation.raw) {
         return false
     }
     const mtimeMs = await statMtime(context.fileSystem, context.mutexPath)
-    if (mtimeMs === undefined) {
+    if (mtimeMs === undefined || mtimeMs !== generation.mtimeMs) {
         return false
     }
     return context.now() - mtimeMs <= context.mutexLeaseMs
@@ -486,32 +521,47 @@ async function removeStaleMutex(
 }
 
 /**
- * Create the reclaim mutex. `wx` makes this an atomic test-and-set: exactly one
- * contender wins the right to inspect and mutate the lock. If a crashed owner
- * left a stale mutex behind, it is removed and the create retried once; the
- * caller's bounded retry loop handles further contention.
+ * Create the reclaim mutex and record its generation. `wx` makes this an atomic
+ * test-and-set: exactly one contender wins the right to inspect and mutate the
+ * lock. If a crashed owner left a stale mutex behind, it is removed and the
+ * create retried once; the caller's bounded retry loop handles further
+ * contention.
  */
-async function enterMutex(context: LockContext, owner: OobLockMetadata): Promise<boolean> {
+async function enterMutex(
+    context: LockContext,
+    owner: OobLockMetadata,
+): Promise<MutexGeneration | undefined> {
     if (await createExclusive(context.fileSystem, context.mutexPath, owner)) {
-        return true
+        return captureMutexGeneration(context, owner)
     }
     const existing = await readExisting(context.fileSystem, context.mutexPath)
     if (!existing) {
-        return false
+        return undefined
     }
     if (!(await mutexIsStale(context, existing))) {
-        return false
+        return undefined
     }
     await removeStaleMutex(context, existing, owner)
-    return createExclusive(context.fileSystem, context.mutexPath, owner)
+    if (!(await createExclusive(context.fileSystem, context.mutexPath, owner))) {
+        return undefined
+    }
+    return captureMutexGeneration(context, owner)
 }
 
 /**
- * Remove the mutex. Best effort: a failed unlink only delays the next
- * contender until the mutex lease expires. Stale mutexes are recovered.
+ * Remove the mutex, but only while it is still the generation this critical
+ * section acquired. A successor may already own a newer mutex after a lease
+ * expiry or takeover; removing that one would hand a third contender the
+ * authority to mutate a lock it does not own.
+ *
+ * Best effort: a failed unlink only delays the next contender until the mutex
+ * lease expires. Stale mutexes are recovered.
  */
-async function leaveMutex(context: LockContext): Promise<void> {
+async function leaveMutex(context: LockContext, generation: MutexGeneration): Promise<void> {
     try {
+        if (!(await mutexStillOwnedBy(context, generation))) {
+            return
+        }
         await context.fileSystem.unlink(context.mutexPath)
     } catch {
         // Never mask the compression result because the mutex file vanished.
@@ -527,7 +577,8 @@ async function reclaimStale(
     context: LockContext,
     owner: OobLockMetadata,
 ): Promise<"removed" | "gone" | "busy"> {
-    if (!(await enterMutex(context, owner))) {
+    const generation = await enterMutex(context, owner)
+    if (!generation) {
         return "busy"
     }
     try {
@@ -564,7 +615,7 @@ async function reclaimStale(
             throw error
         }
     } finally {
-        await leaveMutex(context)
+        await leaveMutex(context, generation)
     }
 }
 
@@ -576,7 +627,7 @@ async function reclaimStale(
 async function withMutex<T>(
     context: LockContext,
     owner: OobLockMetadata,
-    action: () => Promise<T>,
+    action: (generation: MutexGeneration) => Promise<T>,
     attempts = MAX_MUTEX_ATTEMPTS,
     signal?: AbortSignal,
 ): Promise<T | undefined> {
@@ -587,11 +638,12 @@ async function withMutex<T>(
         if (signal?.aborted) {
             return undefined
         }
-        if (await enterMutex(context, owner)) {
+        const generation = await enterMutex(context, owner)
+        if (generation) {
             try {
-                return await action()
+                return await action(generation)
             } finally {
-                await leaveMutex(context)
+                await leaveMutex(context, generation)
             }
         }
         await context.sleep(MUTEX_RETRY_MS)
@@ -628,7 +680,7 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
         return withMutex(
             context,
             metadata,
-            async () => {
+            async (generation) => {
                 const current = await readExisting(fileSystem, lockPath)
                 if (!owns(current)) {
                     held = false
@@ -644,16 +696,26 @@ function createHandle(context: LockContext, metadata: OobLockMetadata): OobLockH
                     }
                 }
                 await fileSystem.writeFile(temp, JSON.stringify(next))
-                // The mutex is the authority for this rename. A caller that
-                // abandoned the refresh, a mutex that expired or was taken
-                // over, and a lock that now names another run all mean this
-                // process must discard its staged bytes instead of publishing
-                // them over the newer owner's lock.
-                if (
-                    signal?.aborted ||
-                    !(await mutexStillOwnedBy(context, metadata)) ||
-                    !owns(await readExisting(fileSystem, lockPath))
-                ) {
+                // Read the lock one last time under the mutex. The read is not
+                // atomic with the ownership check: it can capture our bytes and
+                // then stall while a successor takes the mutex and lock over.
+                if (!owns(await readExisting(fileSystem, lockPath))) {
+                    held = false
+                    await discardStaged()
+                    return false
+                }
+                // The caller may have abandoned the refresh while those reads
+                // were in flight; publishing now would extend a lock everyone
+                // else already treats as timed out.
+                if (signal?.aborted) {
+                    await discardStaged()
+                    return false
+                }
+                // The mutex generation is the final authority for this rename.
+                // A mutex that expired, was rewritten, or was taken over after
+                // acquisition must discard the staged bytes instead of
+                // publishing them over the newer owner's lock.
+                if (!(await mutexStillOwnedBy(context, generation))) {
                     await discardStaged()
                     return false
                 }

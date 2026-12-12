@@ -732,6 +732,195 @@ test("renew discards a staged heartbeat when the mutex stat disappears", async (
     assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
 })
 
+test("renew never publishes after another run reclaims the mutex and lock during the final read", async () => {
+    const time = clock(1_000)
+    const { fileSystem, lock, lockPath, mutexPath } = setup({
+        time,
+        leaseMs: 5_000,
+        mutexLeaseMs: 5_000,
+    })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    const storedHeartbeat = handle.metadata.heartbeatAt
+    let renames = 0
+    fileSystem.afterRename = () => {
+        renames += 1
+    }
+    let lockReads = 0
+    let paused = false
+    let resume!: () => void
+    const gate = new Promise<void>((resolve) => {
+        resume = resolve
+    })
+    let successor: Awaited<ReturnType<typeof lock.tryAcquire>> | undefined
+    fileSystem.afterRead = async (path) => {
+        if (path !== lockPath) {
+            return
+        }
+        lockReads += 1
+        if (lockReads !== 2) {
+            return
+        }
+        // The read above has already captured this process's bytes. While it
+        // is stalled, its mutex and lock leases lapse and another run claims
+        // both, then starts.
+        fileSystem.files.delete(mutexPath)
+        fileSystem.mtimes.delete(mutexPath)
+        fileSystem.files.delete(lockPath)
+        fileSystem.mtimes.delete(lockPath)
+        successor = await lock.tryAcquire("ses_a", "run-b")
+        paused = true
+        await gate
+    }
+
+    const renewal = handle.renew(1)
+    while (!paused) {
+        await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.ok(successor?.isHeld(), "the successor owns the reclaimed lock")
+    const successorLock = fileSystem.files.get(lockPath)
+    const successorMutex = fileSystem.files.get(mutexPath)
+    resume()
+
+    const admitted = await renewal
+    assert.equal(admitted, false, "a displaced renewer is not admitted, so no runner starts")
+    assert.equal(renames, 0, "the displaced renewer must not rename over the successor")
+    assert.equal(fileSystem.files.get(lockPath), successorLock, "the successor's lock is intact")
+    assert.equal(fileSystem.files.get(mutexPath), successorMutex, "the successor's mutex is intact")
+    assert.equal(fileSystem.files.has(temp), false, "the staged heartbeat is discarded")
+    assert.equal(handle.metadata.heartbeatAt, storedHeartbeat)
+})
+
+test("renew never publishes when only the mutex owner id changes", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    const storedLock = fileSystem.files.get(lockPath)
+    let renames = 0
+    fileSystem.afterRename = () => {
+        renames += 1
+    }
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            // The lock still names this run; only the mutex generation moved.
+            fileSystem.setFile(mutexPath, JSON.stringify(metadata({ runId: "run-b", pid: 2 })))
+        }
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(renames, 0)
+    assert.equal(fileSystem.files.get(lockPath), storedLock)
+    assert.equal(fileSystem.files.has(`${lockPath}.heartbeat.run-a`), false)
+    assert.equal(
+        (JSON.parse(fileSystem.files.get(mutexPath)!) as OobLockMetadata).runId,
+        "run-b",
+        "a mutex this process no longer owns is left in place",
+    )
+})
+
+test("renew never publishes when the mutex bytes change under the same owner id", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    const storedLock = fileSystem.files.get(lockPath)
+    let renames = 0
+    fileSystem.afterRename = () => {
+        renames += 1
+    }
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            fileSystem.setFile(
+                mutexPath,
+                JSON.stringify(metadata({ runId: "run-a", heartbeatAt: 999 })),
+            )
+        }
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(renames, 0)
+    assert.equal(fileSystem.files.get(lockPath), storedLock)
+    assert.equal(fileSystem.files.has(temp), false)
+})
+
+test("renew never publishes when the mutex mtime changes under identical bytes", async () => {
+    const time = clock(1_000)
+    const { fileSystem, lock, lockPath, mutexPath } = setup({ time })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    const storedLock = fileSystem.files.get(lockPath)
+    const storedMutex = fileSystem.files.get(mutexPath)!
+    let renames = 0
+    fileSystem.afterRename = () => {
+        renames += 1
+    }
+    fileSystem.afterWrite = (path) => {
+        if (path === temp) {
+            fileSystem.setFile(mutexPath, storedMutex, time.now() + 1)
+        }
+    }
+
+    assert.equal(await handle.renew(1), false)
+    assert.equal(renames, 0)
+    assert.equal(fileSystem.files.get(lockPath), storedLock)
+    assert.equal(fileSystem.files.has(temp), false)
+})
+
+test("renew discards the staged heartbeat when the caller aborts during the final read", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+    const storedLock = fileSystem.files.get(lockPath)
+    const controller = new AbortController()
+    let lockReads = 0
+    let renames = 0
+    let mutexReleases = 0
+    const unlink = fileSystem.unlink.bind(fileSystem)
+    fileSystem.unlink = async (path) => {
+        if (path === mutexPath) {
+            mutexReleases += 1
+        }
+        return unlink(path)
+    }
+    fileSystem.afterRename = () => {
+        renames += 1
+    }
+    fileSystem.afterRead = (path) => {
+        if (path !== lockPath) {
+            return
+        }
+        lockReads += 1
+        if (lockReads === 2) {
+            // The ownership read already captured our bytes; the timeout lands
+            // only after both async reads completed.
+            controller.abort()
+        }
+    }
+
+    assert.equal(await handle.renew(1, controller.signal), false)
+    assert.equal(renames, 0, "an aborted refresh must not publish")
+    assert.equal(fileSystem.files.get(lockPath), storedLock, "the lock is not mutated")
+    assert.equal(fileSystem.files.has(temp), false)
+    assert.equal(mutexReleases, 1, "the mutex is released exactly once")
+})
+
+test("retries acquisition when the claimed mutex vanishes after its create", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({ fileSystem, isProcessAlive: () => false })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    let first = true
+    fileSystem.afterWrite = (path, options) => {
+        if (path === mutexPath && options?.flag === "wx" && first) {
+            first = false
+            fileSystem.files.delete(mutexPath)
+            fileSystem.mtimes.delete(mutexPath)
+        }
+    }
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    assert.equal(fileSystem.files.has(mutexPath), false)
+})
+
 test("default retry delay is used when the mutex stays busy", async () => {
     const fileSystem = new FakeFileSystem()
     const warnings: string[] = []
