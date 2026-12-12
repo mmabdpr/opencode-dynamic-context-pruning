@@ -882,13 +882,24 @@ test("a post-lock plan rejection before the deadline still fails as runFailed", 
 
 test("the write-capable load's storage fence rejects a load that crosses the deadline", async () => {
     let clock = 0
+    let writes = 0
     const h = harness({
         now: () => clock,
         load: async (_sessionID, loadOptions) => {
             // The loader calls the handler fence only after the clock moved, so
-            // the fence, not the pre-load stage check, must stop the run.
+            // the fence, not the pre-load stage check, must stop the run. The
+            // callback is required: an optional no-op callback would let this
+            // test pass on the handler's later deadline check alone.
+            assert.equal(
+                typeof loadOptions.assertOwnership,
+                "function",
+                "the handler must supply a storage fence to the write-capable load",
+            )
             clock = 120_000
-            loadOptions.assertOwnership?.()
+            loadOptions.assertOwnership!()
+            // A fake write immediately after the fence. It may only commit if
+            // the fence allowed the load to continue.
+            writes += 1
             return { state: h.state, messages: [] }
         },
     })
@@ -898,6 +909,7 @@ test("the write-capable load's storage fence rejects a load that crosses the dea
     assert.equal(output.before, output.after)
     assert.equal(h.calls.load, 1)
     assert.equal(h.calls.run, 0)
+    assert.equal(writes, 0, "the rejected fence must stop the write that follows it")
     assert.equal(h.lockCalls.release, 1)
 })
 
@@ -2231,7 +2243,10 @@ function lateTargetHarness(options: {
     subagentAt?: number
     /** Reports a parentID only at this exact read so a later read can clear it. */
     subagentOnlyAt?: number
-}): ReturnType<typeof pluginHarness> & { attempts: number[] } {
+}): ReturnType<typeof pluginHarness> & {
+    attempts: number[]
+    lookups: Array<{ attempt: number; lockReleased: boolean }>
+} {
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
     const record: FakeSessionInfo = {
         id: options.sessionID,
@@ -2241,6 +2256,9 @@ function lateTargetHarness(options: {
         permissions: [],
     }
     const attempts: number[] = []
+    // Record the lock state observed at every target lookup, not just an
+    // ordinal, so an early release cannot be hidden by later identical reads.
+    const lookups: Array<{ attempt: number; lockReleased: boolean }> = []
     const h = pluginHarness({
         directory,
         workspaceID: "ws-1",
@@ -2258,6 +2276,7 @@ function lateTargetHarness(options: {
                 }
             }
             attempts.push(attempt)
+            lookups.push({ attempt, lockReleased: h.lockCalls.release > 0 })
             if (options.stallAt !== undefined && attempt === options.stallAt) {
                 return new Promise<never>(() => {}) as unknown as FakeSessionInfo
             }
@@ -2294,7 +2313,7 @@ function lateTargetHarness(options: {
             return record
         },
     })
-    return Object.assign(h, { attempts })
+    return Object.assign(h, { attempts, lookups })
 }
 
 test("a target that moves after a worker round fails without saving either state", async () => {
@@ -2384,9 +2403,18 @@ test("a successful run does not reload the target after the lock is released", a
         assert.equal(h.lockCalls.release, 1)
         // The runner performs the single cleanup save after validating the
         // target (attempt 9); there is no handler save and no post-release
-        // projection load (attempt 10).
+        // projection load. Assert the lock state observed at every lookup, not
+        // just an ordinal, so an early release cannot hide behind later reads.
         assert.ok(h.attempts.includes(9))
-        assert.ok(!h.attempts.includes(10), "no load may run after lock release")
+        assert.ok(
+            h.lookups.some((entry) => entry.attempt === 9 && !entry.lockReleased),
+            "the cleanup validation must run under the lock",
+        )
+        assert.equal(
+            h.lookups.filter((entry) => entry.lockReleased).length,
+            0,
+            "no target lookup may run while or after the lock is released",
+        )
         assert.equal(h.memory.writes.length, writesBefore + 1)
         assert.ok(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)))
     } finally {
