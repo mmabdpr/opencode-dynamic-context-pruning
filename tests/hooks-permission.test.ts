@@ -2,6 +2,7 @@
 import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import type { PluginConfig } from "../lib/config"
@@ -818,7 +819,7 @@ test("hooks permission persistence lands inside the isolated test data directory
     await saveManualModeSetting(sessionId, true, logger)
 
     const dataHome = process.env.XDG_DATA_HOME ?? ""
-    assert.equal(dataHome.includes("dcp-test-home-"), true)
+    assert.equal(dataHome.startsWith(tmpdir()), true)
     assert.equal(
         existsSync(join(dataHome, "opencode", "storage", "plugin", "dcp", `${sessionId}.json`)),
         true,
