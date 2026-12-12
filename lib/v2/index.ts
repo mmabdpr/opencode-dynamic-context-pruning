@@ -432,7 +432,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         const { data: agent } = await ctx.agent.get({ agentID: selected })
         const messages = mergeContextMessages(fullContext.get(sessionID), history(entries, session))
         const state = createSessionState("compact")
-        state.sessionId = sessionID
+        // Publish the identity and subagent eligibility of the exact fetched
+        // record, never the request's sessionID. Cleanup validation compares
+        // this state against the target so a record whose id changed (or that
+        // now carries a parentID) can never be persisted.
+        state.sessionId = session.id
+        state.isSubAgent = Boolean(session.parentID)
         const persisted = await loadSessionState(sessionID, logger, options.storage)
         if (persisted) applyPersistedState(state, persisted)
         state.compressPermission = compressPermissionFor(agent, session)

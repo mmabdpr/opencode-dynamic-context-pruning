@@ -889,9 +889,10 @@ test("timeout and budget return partial results instead of errors", async () => 
     assert.equal(sessionCalls.removals, 1, "disposal owns the single interrupt")
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
-    // The verification reload succeeds, so the runner's single cleanup save
-    // publishes the verified partial through the injected adapter.
-    assert.ok(storage.files.size > 0, "the runner cleanup must use the injected storage")
+    // The publication fence forbids any save once the deadline has passed:
+    // the timeout partial is returned without publishing new state.
+    assert.equal(storage.writes.length, 0, "no write may run after the deadline")
+    assert.equal(storage.files.size, 0)
     assert.equal(h.events.at(-1)?.name, "compressResult")
 })
 
@@ -1904,6 +1905,12 @@ function lateTargetHarness(options: {
     failedAt?: number
     stallAt?: number
     denyAt?: number
+    /** Denies only at this exact read so a later read can return allow. */
+    denyOnlyAt?: number
+    /** Returns a record with a different id from this read on. */
+    mismatchAt?: number
+    /** Returns a record with a parentID from this read on. */
+    subagentAt?: number
 }): ReturnType<typeof pluginHarness> & { attempts: number[] } {
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
     const record: FakeSessionInfo = {
@@ -1942,6 +1949,18 @@ function lateTargetHarness(options: {
                     ...record,
                     permissions: [{ action: "compress", resource: "*", effect: "deny" }],
                 }
+            }
+            if (options.denyOnlyAt !== undefined && attempt === options.denyOnlyAt) {
+                return {
+                    ...record,
+                    permissions: [{ action: "compress", resource: "*", effect: "deny" }],
+                }
+            }
+            if (options.mismatchAt !== undefined && attempt >= options.mismatchAt) {
+                return { ...record, id: `${options.sessionID}-moved` }
+            }
+            if (options.subagentAt !== undefined && attempt >= options.subagentAt) {
+                return { ...record, parentID: "ses_parent" }
             }
             if (options.movedAt !== undefined && attempt >= options.movedAt) {
                 return {
@@ -2125,6 +2144,91 @@ test("a permission revocation on a runner reload performs zero writes", async ()
         assert.equal(h.lockCalls.acquire, 1)
         assert.equal(h.lockCalls.release, 1)
         assert.equal(h.memory.writes.length, writesBefore, "no layer may save")
+        assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a denial on a runner reload stays terminal even when cleanup allows", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const sessionID = "ses_rpc_deny_then_allow"
+    // Attempt 8 is the post-round reload; attempt 9 is the cleanup validation.
+    // Only attempt 8 denies, so cleanup reads an `allow` record and must still
+    // never publish.
+    const h = lateTargetHarness({ sessionID, denyOnlyAt: 8 })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const writesBefore = h.memory.writes.length
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.ok(h.attempts.includes(8), "the work reload must observe the denial")
+        assert.ok(h.attempts.includes(9), "cleanup must run against the later allow")
+        assert.equal(output.type, "permissionDenied")
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+        assert.equal(
+            h.memory.writes.length,
+            writesBefore,
+            "a denial is terminal even if a later read allows",
+        )
+        assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("cleanup rejects a record whose id no longer matches the target", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const sessionID = "ses_rpc_cleanup_id_mismatch"
+    // Attempt 9 is the cleanup validation. The fetched record now has a
+    // different id, which the runner must detect instead of assigning the
+    // requested sessionID.
+    const h = lateTargetHarness({ sessionID, mismatchAt: 9 })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const writesBefore = h.memory.writes.length
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.ok(h.attempts.includes(9), "cleanup must fetch the exact record")
+        assert.equal(output.type, "runFailed")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+        assert.equal(h.memory.writes.length, writesBefore, "a mismatched record must not save")
+        assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("cleanup rejects a record that now carries a parentID", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const sessionID = "ses_rpc_cleanup_became_subagent"
+    const h = lateTargetHarness({ sessionID, subagentAt: 9 })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const writesBefore = h.memory.writes.length
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.ok(h.attempts.includes(9), "cleanup must fetch the exact record")
+        assert.equal(output.type, "permissionDenied")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.subagentDenied)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+        assert.equal(h.memory.writes.length, writesBefore, "a subagent record must not save")
         assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
     } finally {
         await cleanup?.()

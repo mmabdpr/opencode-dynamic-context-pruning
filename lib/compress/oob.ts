@@ -252,6 +252,8 @@ export interface OobRun {
     maxWrites: number
     maxReadTokens: number
     lastProjectedTokens: number
+    /** Active block count at the latest successful write. */
+    lastActiveBlocks: number
     /**
      * Cumulative net token reduction used for projections. Starts with prior
      * rounds' total, then successful writes add to it.
@@ -1668,6 +1670,7 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 run.reclaimedTokens,
             )
             run.lastProjectedTokens = projection.projectedContextTokens
+            run.lastActiveBlocks = afterLoad.state.prune.messages.activeBlockIds.size
             run.revision = targetRevision(afterLoad.state, afterLoad.messages)
             if (reclaimedTokens <= 0) {
                 run.consecutiveNoProgress++
@@ -1743,8 +1746,13 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     const now = input.now ?? (() => performance.now())
     const deadline = input.deadlineAt ?? now() + wallMs
     const cleanupBoundMs = Math.max(1, input.cleanupTimeoutMs ?? OOB_CLEANUP_TIMEOUT_MS)
+    /**
+     * Remaining work budget. The value is intentionally not floored at 1ms:
+     * callers must treat a non-positive value as already expired instead of
+     * letting a fast operation win a race it no longer owns.
+     */
     function remainingMs(): number {
-        return Math.max(1, deadline - now())
+        return deadline - now()
     }
     /** Race a promise against an explicit bound without rejecting on timeout. */
     function bounded<T>(
@@ -1811,8 +1819,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
      * here nor the caller's persist may write it.
      */
     let targetMoved = false
-    /** The cleanup validation observed revoked permission on the target. */
+    /** The cleanup validation observed revoked permission or a subagent. */
     let permissionRevoked = false
+    let permissionRevokedReason: "permission" | "subagent" = "permission"
+    /** A child creation was still unresolved at the cleanup bound. */
+    let lateChildUnconfirmed = false
     /** Cleanup could not validate the target; no layer may publish. */
     let publicationBlocked: "validation-timeout" | "validation-failed" | undefined
     /** The single final-publication outcome for this run. */
@@ -1855,6 +1866,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         if (lockLost) {
             throw new OobWriteRevokedError()
         }
+        // A write-capable reload that started before the deadline but returns
+        // after it must not commit. Throwing the load-timeout sentinel makes
+        // the outer catch report a timeout partial instead of a generic failure.
+        if (now() >= deadline) {
+            throw LOAD_TIMEOUT
+        }
     }
 
     async function removeChildSession(childID: string): Promise<void> {
@@ -1873,9 +1890,13 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         | { kind: "error"; error: unknown }
         | { kind: "timeout" }
     > {
+        const remaining = remainingMs()
+        if (remaining <= 0) {
+            return { kind: "timeout" }
+        }
         return bounded(
             host.loadTarget(sessionID, { ...options, signal: options.signal ?? runAbort.signal }),
-            remainingMs(),
+            remaining,
         )
     }
 
@@ -2103,6 +2124,14 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 errorText = stopDetail
                 break
             }
+            // The reload above can finish after the monotonic deadline. Do not
+            // let a fast reload start a child the deadline no longer allows.
+            if (now() >= deadline) {
+                stopped = "timeout"
+                stopDetail = "wall-clock limit reached before starting a worker"
+                errorText = stopDetail
+                break
+            }
             const roundId = `oob-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
             // The deadline covers worker startup too: a stalled create must not
@@ -2114,8 +2143,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             })
             roundTimer?.unref?.()
             let disposeLateChild = false
-            let lateChildDisposed = false
-            let lateChildSettled = false
             // Both the proactive continuation and the continuation the runner
             // awaits share this one promise. Otherwise the first starts the
             // disposal, sets a "done" flag, and the awaited one returns before a
@@ -2125,13 +2152,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 lateChildDisposal ??= (async () => {
                     const lateSessionID = (created as any)?.id ?? (created as any)?.data?.id
                     if (typeof lateSessionID !== "string" || lateSessionID.length === 0) {
-                        lateChildSettled = true
                         return
                     }
                     host.runtime.revoke(lateSessionID, "timeout")
                     try {
                         await removeChildSession(lateSessionID)
-                        lateChildDisposed = true
                     } catch (error) {
                         disposalFailure ??= new OobChildDisposalError()
                         logger.warn("Failed to dispose a late out-of-band child session", {
@@ -2139,8 +2164,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                             childSessionID: lateSessionID,
                             error: String(error),
                         })
-                    } finally {
-                        lateChildSettled = true
                     }
                     input.onChildSessionRemoved?.(lateSessionID)
                 })()
@@ -2176,10 +2199,22 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 () => {},
             )
             async function settleLateChild(): Promise<void> {
-                await settleWithinBound(createPromise.then(disposeLateCreated, () => {}))
-                if (lateChildDisposal && !lateChildSettled) {
-                    // The child was created but disposal did not settle inside
-                    // the cleanup bound. Fail closed instead of hoping a late
+                const created = await bounded(createPromise)
+                if (created.kind !== "value") {
+                    // The create never resolved inside the cleanup bound, so we
+                    // cannot confirm that no child exists. Block publication
+                    // (fail closed) while the proactive continuation above
+                    // still disposes a child that appears later.
+                    lateChildUnconfirmed = true
+                    logger.warn("Child creation did not settle inside the cleanup bound", {
+                        sessionID,
+                    })
+                    return
+                }
+                const disposal = await bounded(disposeLateCreated(created.value))
+                if (disposal.kind !== "value") {
+                    // The child exists but disposal did not settle inside the
+                    // cleanup bound. Fail closed instead of hoping a late
                     // interrupt failure is observed before the result.
                     disposalFailure ??= new OobChildDisposalError()
                     logger.warn("Timed out disposing a late out-of-band child session", {
@@ -2232,7 +2267,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 // Worker tools compare `expiresAt` against wall clock time, so
                 // convert the remaining monotonic budget once; the run itself
                 // uses the monotonic `deadline` for every decision.
-                expiresAt: Date.now() + remainingMs(),
+                expiresAt: Date.now() + Math.max(0, remainingMs()),
                 agent: childAgent,
                 directory: input.directory,
                 instruction,
@@ -2243,6 +2278,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 maxWrites: roundMaxWrites,
                 maxReadTokens: roundMaxRead,
                 lastProjectedTokens: projected,
+                lastActiveBlocks: current.state.prune.messages.activeBlockIds.size,
                 reclaimedTokens: totalReclaimed,
                 consecutiveNoProgress: 0,
                 status: "running",
@@ -2341,7 +2377,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                             session.context({ sessionID: childSessionID }),
                             session.get({ sessionID: childSessionID }),
                         ]),
-                        Math.max(1, remainingMs()),
+                        Math.max(0, remainingMs()),
                     )
                     if (reportOutcome.kind === "value") {
                         const [entries, childSession] = reportOutcome.value
@@ -2388,6 +2424,14 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 if (run.persistenceError !== undefined) {
                     persistenceFailure ??= run.persistenceError
                 }
+                if (run.writes > 0) {
+                    // A successful write already recorded its verified
+                    // projection and block count. Report those consistently if
+                    // the post-round projection later times out or fails, so a
+                    // new chunk count never pairs with pre-round metrics.
+                    after = run.lastProjectedTokens
+                    blocks = run.lastActiveBlocks
+                }
                 await disposeActiveWorker(run.status)
             }
 
@@ -2398,6 +2442,13 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 stopped = "failed"
                 stopDetail = "an out-of-band child session could not be disposed"
                 errorText = stopDetail
+                break
+            }
+
+            if (roundTimedOut) {
+                stopped = "timeout"
+                stopDetail =
+                    "wall-clock limit reached; the active worker was revoked and interrupted"
                 break
             }
 
@@ -2419,10 +2470,14 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 ).projectedContextTokens
                 blocks = verified.state.prune.messages.activeBlockIds.size
             } catch (verifyError: any) {
-                // A target that left this workspace now belongs to another
-                // plugin process. Rethrow so the outer catch marks it moved
-                // and cleanup neither saves here nor lets the caller persist.
-                if (verifyError instanceof OobTargetLocationError) {
+                // A target that left this workspace belongs to another plugin
+                // process, and a target that revoked permission or became a
+                // subagent must never be published. Rethrow both so the outer
+                // catch preserves the typed terminal outcome.
+                if (
+                    verifyError instanceof OobTargetLocationError ||
+                    verifyError instanceof OobPermissionDeniedError
+                ) {
                     throw verifyError
                 }
                 errorText = verifyError?.message ?? String(verifyError)
@@ -2432,13 +2487,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 })
                 stopped = "failed"
                 stopDetail = "the target state could not be verified"
-                break
-            }
-
-            if (roundTimedOut) {
-                stopped = "timeout"
-                stopDetail =
-                    "wall-clock limit reached; the active worker was revoked and interrupted"
                 break
             }
 
@@ -2489,6 +2537,18 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             stopped = "timeout"
             stopDetail = "wall-clock limit reached while loading the target"
             errorText = stopDetail
+        } else if (error instanceof OobPermissionDeniedError) {
+            // A denial observed during any work reload is terminal for this
+            // run. Cleanup must never turn a later `allow` read into a save.
+            permissionRevoked = true
+            permissionRevokedReason = error.reason
+            errorText = error.message
+            logger.warn("Out-of-band target is no longer eligible", {
+                sessionID,
+                reason: error.reason,
+            })
+            stopped = "failed"
+            stopDetail = "the target is no longer eligible for out-of-band compression"
         } else {
             // A target that left this workspace belongs to another plugin
             // process now, so neither this cleanup save nor the caller may
@@ -2510,12 +2570,16 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             // The runner is the only layer allowed to publish the final state.
             // A failed, timed-out, denied, revoked, or unfenced cleanup
             // validation must structurally prevent that save.
+            const expiredBeforeCleanup = now() >= deadline
             let skipCleanupSave =
                 targetMoved ||
                 lockLost ||
                 loadTimedOut ||
+                stopped === "timeout" ||
                 persistenceFailure !== undefined ||
-                disposalFailure !== undefined
+                disposalFailure !== undefined ||
+                lateChildUnconfirmed ||
+                expiredBeforeCleanup
             if (!skipCleanupSave) {
                 const validation = await bounded(host.loadTarget(sessionID, { readOnly: true }))
                 if (validation.kind === "value") {
@@ -2530,8 +2594,18 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                         // Permission was revoked after the round. The exact
                         // record that would be published no longer permits it.
                         permissionRevoked = true
+                        permissionRevokedReason = "permission"
                         skipCleanupSave = true
                         logger.warn("Out-of-band target permission was revoked during cleanup", {
+                            sessionID,
+                        })
+                    } else if (record.state.isSubAgent && !config.experimental.allowSubAgents) {
+                        // The exact record now identifies a disallowed
+                        // subagent; the parentID is resolved by the loader.
+                        permissionRevoked = true
+                        permissionRevokedReason = "subagent"
+                        skipCleanupSave = true
+                        logger.warn("Out-of-band target became a subagent before cleanup", {
                             sessionID,
                         })
                     }
@@ -2556,6 +2630,20 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                         sessionID,
                     })
                 }
+            }
+            // Publication is only allowed while the monotonic deadline has not
+            // passed. If expiry is observed here (including after validation),
+            // return the timeout partial with the last verified metrics.
+            if (now() >= deadline) {
+                if (stopped !== "failed" && stopped !== "timeout") {
+                    stopped = "timeout"
+                    stopDetail = "wall-clock limit reached before publishing the compressed state"
+                    errorText = stopDetail
+                }
+                skipCleanupSave = true
+            }
+            if (permissionRevoked) {
+                skipCleanupSave = true
             }
             const restoreState = loaded?.state ?? input.state
             if (restoreState !== input.state) {
@@ -2613,7 +2701,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         throw new OobTargetLocationError()
     }
     if (permissionRevoked) {
-        throw new OobPermissionDeniedError("permission")
+        throw new OobPermissionDeniedError(permissionRevokedReason)
     }
     if (publicationBlocked !== undefined) {
         throw new OobPublicationBlockedError(publicationBlocked)

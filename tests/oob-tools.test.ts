@@ -296,6 +296,7 @@ function createHarness(
             maxWrites: options.maxWrites ?? 3,
             maxReadTokens: 2_000_000,
             lastProjectedTokens: 0,
+            lastActiveBlocks: target.state.prune.messages.activeBlockIds.size,
             reclaimedTokens: 0,
             consecutiveNoProgress: 0,
             status: "running",

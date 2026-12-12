@@ -1144,7 +1144,7 @@ test("a stalled prompt is bounded by the wall clock and releases the lock", asyn
     assert.equal(result.rounds, 1)
     assert.equal(calls.prompts, 1)
     assert.equal(calls.interrupts, 1)
-    assert.equal(calls.writes, 1, "cleanup must save through the injected storage")
+    assert.equal(calls.writes, 0, "a timed-out prompt must not publish a cleanup save")
     assert.equal(calls.releases, 1, "the runner must release its lock")
 })
 
@@ -2191,6 +2191,7 @@ test("a stalled child creation is bounded by the deadline and releases the lock"
             calls.prompts += 1
         },
     })
+    const storage = memoryStorage()
 
     const result = await runOutOfBandAgent({
         session: session as any,
@@ -2200,7 +2201,12 @@ test("a stalled child creation is bounded by the deadline and releases the lock"
         sessionID,
         directory: "/tmp/project",
         instruction: "compress",
-        timeoutMs: 15,
+        // Freeze the monotonic clock so the create-bound timeout fires while
+        // the publication fence has not expired yet. Only the unresolved
+        // create may block the save here.
+        deadlineAt: 50,
+        now: () => 0,
+        timeoutMs: 50,
         cleanupTimeoutMs: 10,
         lock: scriptedLock(
             async () => true,
@@ -2208,7 +2214,7 @@ test("a stalled child creation is bounded by the deadline and releases the lock"
                 calls.releases += 1
             },
         ),
-        storage: memoryStorage().storage,
+        storage: storage.storage,
         suppressSyntheticNotice: true,
     })
 
@@ -2216,6 +2222,49 @@ test("a stalled child creation is bounded by the deadline and releases the lock"
     assert.equal(result.rounds, 0)
     assert.equal(calls.prompts, 0)
     assert.equal(calls.releases, 1, "the lock must be released after the bounded create")
+    assert.equal(storage.writes.length, 0, "an unresolved create must not publish")
+})
+
+test("an unresolved child creation at the cleanup bound blocks publication", async () => {
+    const sessionID = "ses_oob_unresolved_create_bound"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const storage = memoryStorage()
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        create() {
+            return new Promise(() => {})
+        },
+    })
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        // The clock never advances, so publication is not blocked by the
+        // deadline fence; only the unresolved create may stop the save.
+        deadlineAt: 50,
+        now: () => 0,
+        timeoutMs: 50,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(storage.writes.length, 0, "an unconfirmed child must block publication")
 })
 
 test("a child created after the deadline is disposed", async () => {
@@ -2881,28 +2930,33 @@ test("a pre-round reload that revokes permission fails the run", async () => {
     const denyState = createSessionState("compact")
     denyState.sessionId = target.sessionID
     denyState.compressPermission = "deny"
+    const storage = memoryStorage()
     let loads = 0
     target.host.loadTarget = async () => {
         loads += 1
         return { state: loads === 2 ? denyState : target.state, messages: [] }
     }
 
-    const result = await runOutOfBandAgent({
-        session: target.session as any,
-        host: target.host,
-        state: target.state,
-        messages: [],
-        sessionID: target.sessionID,
-        directory: "/tmp/project",
-        instruction: "compress",
-        cleanupTimeoutMs: 10,
-        lock: scriptedLock(async () => true),
-        storage: memoryStorage().storage,
-        suppressSyntheticNotice: true,
-    })
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: target.session as any,
+            host: target.host,
+            state: target.state,
+            messages: [],
+            sessionID: target.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            cleanupTimeoutMs: 10,
+            lock: scriptedLock(async () => true),
+            storage: storage.storage,
+            suppressSyntheticNotice: true,
+        }),
+        (error: unknown) =>
+            error instanceof OobPermissionDeniedError && error.reason === "permission",
+    )
 
-    assert.equal(result.stopped, "failed")
     assert.equal(loads, 3, "pre-round reload plus the read-only cleanup validation")
+    assert.equal(storage.writes.length, 0, "a denial observed by the run must never save")
 })
 
 test("a lock takeover during the cleanup save fence prevents the commit", async () => {
@@ -3014,6 +3068,120 @@ test("a stalled verification reload after a round returns a timeout partial with
     assert.equal(result.after, result.before, "the last verified projection must be reported")
 })
 
+test("a successful write followed by a stalled projection reports committed metrics", async () => {
+    const sessionID = "ses_oob_write_then_stalled_projection"
+    const { state, messages } = buildActiveBlockState("old summary ".repeat(60))
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    state.modelContextLimit = 100_000
+    const storage = memoryStorage()
+    const runtime = createOutOfBandRuntime()
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 10 }),
+        logger: logger(),
+        runtime,
+        storage: storage.storage,
+        loadTarget: async (_sessionID, options) => {
+            if (options?.readOnly && sawWrite) {
+                // The post-round projection stalls until the deadline.
+                return new Promise(() => {}) as any
+            }
+            assignMessageRefs(state, messages)
+            return { state, messages }
+        },
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const tools = createOutOfBandTools(host)
+    const read = tools.find((entry) => entry.name === "dcp_oob_read")!.definition
+    const compress = tools.find((entry) => entry.name === "dcp_oob_compress")!.definition
+    let sawWrite = false
+    let registered: any
+    let committed: { after: number; blocks: number } | undefined
+    let writesAfterWrite = 0
+    const originalRegister = runtime.register.bind(runtime)
+    runtime.register = (run) => {
+        originalRegister(run)
+        registered = run
+    }
+    const session = {
+        async create() {
+            return { id: "child-write-projection" }
+        },
+        async prompt({ sessionID: childSessionID }: { sessionID: string }) {
+            const toolCtx = {
+                sessionID: childSessionID,
+                messageID: "m2",
+                id: "call-write",
+            } as any
+            await read.execute({ startRef: "@b1@" }, toolCtx)
+            await compress.execute(
+                {
+                    topic: "replacement",
+                    startId: "@b1@",
+                    endId: "@b1@",
+                    summary: "[Compressed conversation section]\nshort",
+                },
+                toolCtx,
+            )
+            sawWrite = true
+            writesAfterWrite = storage.writes.length
+            committed = {
+                after: registered.lastProjectedTokens,
+                blocks: registered.lastActiveBlocks,
+            }
+        },
+        async wait() {},
+        async context() {
+            return [
+                {
+                    id: "report-write-projection",
+                    type: "assistant",
+                    agent: "build",
+                    time: { created: 9 },
+                    content: [{ type: "text", text: "done\nDCP-OOB: DONE" }],
+                },
+            ]
+        },
+        async get() {
+            return {
+                id: "child-write-projection",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+    const baseline = projectContextTokens(state, messages, 0).projectedContextTokens
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 60,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.chunks, 1, "the successful write is counted")
+    assert.ok(committed)
+    assert.ok(committed!.after < baseline, "the write reduced the projection")
+    assert.equal(result.after, committed!.after, "the committed projection is reported")
+    assert.equal(result.blocks, committed!.blocks, "the committed block count is reported")
+    assert.equal(
+        storage.writes.length,
+        writesAfterWrite,
+        "the deadlined projection must not add a cleanup save",
+    )
+})
+
 test("an initial projection timeout reports the caller's verified baseline, not zero", async () => {
     const sessionID = "ses_oob_initial_projection_timeout"
     const state = createSessionState("compact")
@@ -3090,7 +3258,7 @@ test("one injected monotonic deadline governs an already-expired run", async () 
     })
 
     assert.equal(result.stopped, "timeout")
-    assert.equal(loads, 1, "the expired deadline must stop the initial load")
+    assert.equal(loads, 0, "an expired deadline must not start a work load")
 })
 
 test("a deadline reached after the initial load starts no worker", async () => {
@@ -3125,7 +3293,176 @@ test("a deadline reached after the initial load starts no worker", async () => {
 
     assert.equal(result.stopped, "timeout")
     assert.equal(result.rounds, 0)
-    assert.equal(loads, 2, "initial load plus cleanup validation only")
+    assert.equal(loads, 1, "an expired deadline must not start a cleanup validation")
+})
+
+test("a fast reload after the deadline starts no worker and saves nothing", async () => {
+    const sessionID = "ses_oob_fast_reload_after_deadline"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    let clock = 0
+    let loads = 0
+    let creates = 0
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({ state, messages: [] }))
+    target.host.loadTarget = async () => {
+        loads += 1
+        // The pre-round reload returns immediately but the clock jumps past
+        // the deadline. Without the recheck the 1ms-floored create race could
+        // start a worker after expiry.
+        if (loads === 2) clock = 600
+        return { state, messages: [] }
+    }
+    target.session.create = (async () => {
+        creates += 1
+        return { id: "child-fast-reload" }
+    }) as any
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 500,
+        now: () => clock,
+        timeoutMs: 500,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(loads, 2, "initial and pre-round loads only")
+    assert.equal(creates, 0, "the expired deadline must not start a child")
+    assert.equal(storage.writes.length, 0)
+})
+
+test("a write-capable load that returns after the deadline is a timeout partial", async () => {
+    const sessionID = "ses_oob_write_fence_deadline"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    let clock = 0
+    let loads = 0
+    let creates = 0
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({ state, messages: [] }))
+    target.host.loadTarget = async (_sessionID, options) => {
+        loads += 1
+        if (loads === 2)
+            clock = 600
+            // The ownership fence must reject an expired write-capable load.
+        ;(options as { assertOwnership?: () => void })?.assertOwnership?.()
+        return { state, messages: [] }
+    }
+    target.session.create = (async () => {
+        creates += 1
+        return { id: "child-write-fence" }
+    }) as any
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 500,
+        now: () => clock,
+        timeoutMs: 500,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(loads, 2)
+    assert.equal(creates, 0)
+    assert.equal(storage.writes.length, 0)
+})
+
+test("an expired deadline keeps a failed outcome failed and saves nothing", async () => {
+    const sessionID = "ses_oob_expired_failed_outcome"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    let clock = 0
+    let loads = 0
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({ state, messages: [] }))
+    target.host.loadTarget = async () => {
+        loads += 1
+        clock = 600
+        throw new Error("load failed after the deadline")
+    }
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 500,
+        now: () => clock,
+        timeoutMs: 500,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(loads, 1)
+    assert.equal(storage.writes.length, 0)
+})
+
+test("an expired deadline before publication reports a timeout partial without saving", async () => {
+    const sessionID = "ses_oob_expired_before_publication"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    let clock = 0
+    let loads = 0
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({ state, messages: [] }))
+    target.host.loadTarget = async () => {
+        loads += 1
+        // The completed round's cleanup validation is the fourth load. It
+        // returns immediately but the clock crosses the publication deadline.
+        if (loads === 4) clock = 600
+        return { state, messages: [] }
+    }
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 500,
+        now: () => clock,
+        timeoutMs: 500,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.rounds, 1)
+    assert.equal(loads, 4, "the cleanup validation still ran before the fence")
+    assert.equal(storage.writes.length, 0, "a completed run past the deadline must not publish")
 })
 
 test("a generic verification failure keeps the partial result and saves cleanup state", async () => {
