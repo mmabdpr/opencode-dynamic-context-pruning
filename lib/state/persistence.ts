@@ -127,9 +127,18 @@ export async function saveSessionState(
             return
         }
 
+        // The in-memory "compress-pending" marker is an internal bypass, not a
+        // user toggle. Persist only the user's real choice: when the marker is
+        // active keep whatever manual mode was already stored instead of
+        // turning the temporary bypass into "manual on".
+        const persistedManualMode =
+            sessionState.manualMode === "compress-pending"
+                ? await loadManualModeSetting(sessionState.sessionId, logger, options)
+                : undefined
+
         const state: PersistedSessionState = {
             sessionName: sessionName,
-            manualMode: !!sessionState.manualMode,
+            manualMode: persistedManualMode ?? (sessionState.manualMode === "active"),
             prune: {
                 tools: Object.fromEntries(sessionState.prune.tools),
                 messages: serializePruneMessagesState(sessionState.prune.messages),

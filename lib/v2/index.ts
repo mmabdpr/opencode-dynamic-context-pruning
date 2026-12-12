@@ -163,6 +163,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     }
     const oobLock = options.lock ?? createOobSessionLock()
     const oobRuntime = createOutOfBandRuntime()
+    // Worker writes must save through the plugin's injected adapter and a
+    // failed save must surface instead of being swallowed.
+    const oobWriteStorage: StorageOptions = { ...options.storage, throwOnError: true }
 
     async function isOutOfBandSession(sessionID: string): Promise<boolean> {
         if (oobSessions.has(sessionID)) {
@@ -233,7 +236,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
 
     type SessionRecord = Awaited<ReturnType<typeof ctx.session.get>>
 
-    async function load(sessionID: string, agentID?: string, knownSession?: SessionRecord) {
+    async function load(
+        sessionID: string,
+        agentID?: string,
+        knownSession?: SessionRecord,
+        reload = false,
+    ) {
         const [session, entries] = knownSession
             ? [knownSession, await ctx.session.context({ sessionID })]
             : await Promise.all([
@@ -260,6 +268,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             messages,
             config.manualMode.enabled,
             options.storage,
+            reload,
         )
         await checkSession(
             client,
@@ -280,10 +289,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
      * the window where a target moves between the preflight verify and load.
      * Snapshot and manual keep using the shared loader unchanged.
      */
-    async function loadCompressionTarget(sessionID: string, agentID?: string) {
+    async function loadCompressionTarget(sessionID: string, agentID?: string, reload = false) {
         const session = await ctx.session.get({ sessionID })
         assertTargetLocation(session)
-        return load(sessionID, agentID, session)
+        return load(sessionID, agentID, session, reload)
     }
 
     function compressPermissionFor(
@@ -335,6 +344,19 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         const session = await ctx.session.get({ sessionID })
         assertTargetLocation(session)
         return session
+    }
+
+    /**
+     * Fetch the messages a write will consume and validate the exact session
+     * record they came from. The legacy range tool re-fetches the session, so
+     * this closes the window where a target moves between the run's load and
+     * the write's own read.
+     */
+    async function fetchValidatedTargetMessages(sessionID: string): Promise<WithParts[]> {
+        const session = await ctx.session.get({ sessionID })
+        assertTargetLocation(session)
+        const entries = await ctx.session.context({ sessionID })
+        return mergeContextMessages(fullContext.get(sessionID), history(entries, session))
     }
 
     /**
@@ -524,6 +546,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         logger,
         runtime: oobRuntime,
         lock: oobLock,
+        storage: oobWriteStorage,
         loadTarget: async (sessionID) => {
             const loaded = await loadCompressionTarget(sessionID)
             const params = getCurrentParams(loaded.state, loaded.messages, logger)
@@ -543,7 +566,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 : recentContextMessages(loaded.state, loaded.messages)
             return { state: loaded.state, messages, allMessages: loaded.messages }
         },
-        legacyFor: (state: SessionState) =>
+        legacyFor: (state: SessionState, hooks) =>
             createCompressRangeTool({
                 client,
                 state,
@@ -553,6 +576,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 activeMessageIds: state.sessionId
                     ? activeContextIds.get(state.sessionId)
                     : undefined,
+                storage: oobWriteStorage,
+                fetchSessionMessages: fetchValidatedTargetMessages,
+                validateTarget: async (sessionID: string) => {
+                    await verifyCompressTarget(sessionID)
+                },
+                onPersistenceError: hooks?.onPersistenceError,
             }) as any,
     }
     const oobToolDefinitions = createOutOfBandTools(oobHost)
@@ -814,7 +843,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         config,
         verifyTarget: verifyCompressTarget,
         load: async (sessionID) => {
-            const { state, messages } = await loadCompressionTarget(sessionID)
+            // Reload persisted state under the acquired lock so a later holder
+            // never overwrites what a previous process already saved.
+            const { state, messages } = await loadCompressionTarget(sessionID, undefined, true)
             return { state, messages }
         },
         loadPlan,
@@ -833,7 +864,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             host: oobHost,
             runtime: oobRuntime,
             directory: ctx.location.directory,
-            storage: options.storage,
+            storage: oobWriteStorage,
         }),
     })
     const registration = await ctx.rpc.register(rpc, {

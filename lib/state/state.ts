@@ -146,8 +146,9 @@ export async function ensureSessionInitialized(
     messages: WithParts[],
     manualModeEnabled: boolean,
     options?: StorageOptions,
+    reload = false,
 ): Promise<void> {
-    if (state.sessionId === sessionId) {
+    if (state.sessionId === sessionId && !reload) {
         return
     }
 

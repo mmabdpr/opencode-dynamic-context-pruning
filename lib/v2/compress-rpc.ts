@@ -3,6 +3,7 @@ import { compressPermission } from "../compress-permission"
 import {
     OOB_DEFAULT_INSTRUCTION,
     OOB_WALL_CLOCK_MS,
+    OobPersistenceError,
     OobTargetLocationError,
     projectContextTokens,
     type OutOfBandAgentInput,
@@ -274,9 +275,11 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             )
         }
 
-        let loaded: { state: SessionState; messages: WithParts[] }
+        // Preflight is read-only: validate permission and subagent eligibility
+        // from the planner load, which never initializes or persists state.
+        let planned: { state: SessionState; messages: WithParts[] }
         try {
-            loaded = input.dryRun ? await deps.loadPlan(sessionID) : await deps.load(sessionID)
+            planned = await deps.loadPlan(sessionID)
         } catch {
             return reportFailure(
                 deps.emit,
@@ -287,9 +290,12 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 "runFailed",
             )
         }
-        const { state, messages } = loaded
-        const permission = compressPermission(state, deps.config)
-        const before = projectContextTokens(state, messages, 0).projectedContextTokens
+        const permission = compressPermission(planned.state, deps.config)
+        const before = projectContextTokens(
+            planned.state,
+            planned.messages,
+            0,
+        ).projectedContextTokens
         const plan: CompressPlan = {
             sessionID,
             instruction,
@@ -374,13 +380,41 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 phase: "locked",
                 message: "Lock acquired; starting the out-of-band compression agent.",
             })
+            // Load the current persisted state only now that the lock is held.
+            // A contender must never migrate, reset, or save prune state before
+            // learning the lock is already running.
+            let current: { state: SessionState; messages: WithParts[] }
+            try {
+                current = await deps.load(sessionID)
+            } catch {
+                return reportFailure(
+                    deps.emit,
+                    fail,
+                    sessionID,
+                    "run-failed",
+                    COMPRESS_PUBLIC_ERRORS.loadFailed,
+                    "runFailed",
+                )
+            }
+            const lockedPermission = compressPermission(current.state, deps.config)
+            if (lockedPermission !== "allow") {
+                const message = `Out-of-band compression requires the "allow" compress permission for this session (current: ${lockedPermission}).`
+                return reportFailure(
+                    deps.emit,
+                    fail,
+                    sessionID,
+                    "permission-denied",
+                    message,
+                    "permissionDenied",
+                )
+            }
             let round = 0
             let result: OutOfBandResult
             try {
                 result = await deps.run({
                     sessionID,
-                    state,
-                    messages,
+                    state: current.state,
+                    messages: current.messages,
                     instruction,
                     timeoutMs: timeoutMinutes * 60_000,
                     lock: createHeldLock(deps.lock.directory, held),
@@ -421,6 +455,17 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                         "runFailed",
                     )
                 }
+                if (error instanceof OobPersistenceError) {
+                    // A worker write failed to persist. Never report success.
+                    return reportFailure(
+                        deps.emit,
+                        fail,
+                        sessionID,
+                        "run-failed",
+                        COMPRESS_PUBLIC_ERRORS.persistFailed,
+                        "runFailed",
+                    )
+                }
                 return reportFailure(
                     deps.emit,
                     fail,
@@ -437,7 +482,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 message: "Persisting the compressed session state.",
             })
             try {
-                await deps.persist(state)
+                await deps.persist(current.state)
             } catch {
                 return reportFailure(
                     deps.emit,

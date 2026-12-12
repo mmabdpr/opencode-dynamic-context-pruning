@@ -57,7 +57,9 @@ export async function prepareSession(
 
     toolCtx.metadata({ title })
 
-    const rawMessages = await fetchSessionMessages(ctx.client, toolCtx.sessionID)
+    const rawMessages = ctx.fetchSessionMessages
+        ? await ctx.fetchSessionMessages(toolCtx.sessionID)
+        : await fetchSessionMessages(ctx.client, toolCtx.sessionID)
 
     await ensureSessionInitialized(
         ctx.client,
@@ -66,6 +68,7 @@ export async function prepareSession(
         ctx.logger,
         rawMessages,
         ctx.config.manualMode.enabled,
+        ctx.storage,
     )
 
     assignMessageRefs(ctx.state, rawMessages)
@@ -95,10 +98,22 @@ export async function finalizeSession(
             toolCtx.sessionID,
             ctx.logger,
             ctx.config.manualMode.enabled,
+            ctx.storage,
         )
     }
+    // Validate the exact target again before the legacy writer persists. A
+    // target that left this workspace belongs to another process, so this
+    // process must not save over it.
+    if (ctx.validateTarget) {
+        await ctx.validateTarget(toolCtx.sessionID)
+    }
     applyPendingCompressionDurations(ctx.state)
-    await saveSessionState(ctx.state, ctx.logger)
+    try {
+        await saveSessionState(ctx.state, ctx.logger, undefined, ctx.storage)
+    } catch (error) {
+        ctx.onPersistenceError?.(error)
+        throw error
+    }
 
     const params = getCurrentParams(ctx.state, rawMessages, ctx.logger)
     const sessionMessageIds = rawMessages

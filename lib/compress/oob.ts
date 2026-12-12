@@ -46,7 +46,12 @@ export interface LegacyRangeExecutor {
     execute(args: CompressRangeToolArgs, toolCtx: any): Promise<string>
 }
 
-export type LegacyFor = (state: SessionState) => LegacyRangeExecutor
+export interface LegacyRangeHooks {
+    /** Carries a worker-write persistence failure back to the run. */
+    onPersistenceError?: (error: unknown) => void
+}
+
+export type LegacyFor = (state: SessionState, hooks?: LegacyRangeHooks) => LegacyRangeExecutor
 
 export type OutOfBandStopReason = "completed" | "timeout" | "budget" | "no-progress" | "failed"
 
@@ -59,6 +64,17 @@ export class OobTargetLocationError extends Error {
     constructor(message = "The target session moved out of this plugin's workspace.") {
         super(message)
         this.name = "OobTargetLocationError"
+    }
+}
+
+/**
+ * A worker write could not be persisted with the plugin's storage adapter.
+ * The RPC layer must report a typed failure instead of a successful run.
+ */
+export class OobPersistenceError extends Error {
+    constructor(message = "The compressed session state could not be saved.") {
+        super(message)
+        this.name = "OobPersistenceError"
     }
 }
 
@@ -92,6 +108,8 @@ export const OOB_TOOL_NAMES = ["dcp_oob_overview", "dcp_oob_read", "dcp_oob_comp
 export const OOB_DEFAULT_INSTRUCTION =
     "Reduce the context as much as safely possible without losing information needed to continue the work."
 export const OOB_WALL_CLOCK_MS = 30 * 60 * 1000
+/** Bound for post-timeout cleanup (interrupt, child removal, validation, save). */
+export const OOB_CLEANUP_TIMEOUT_MS = 5_000
 /** Global read-token budget across all worker rounds. */
 export const OOB_READ_TOKEN_BUDGET = 8_000_000
 /** Per-worker read-token budget, so one child cannot fill its own context. */
@@ -156,6 +174,8 @@ export interface OobRun {
     blockReads: Map<number, string>
     /** Raw transcripts that the child has read to completion, keyed by start:end ref. */
     rangeReads: Map<string, string>
+    /** First worker-write persistence failure observed in this run. */
+    persistenceError?: unknown
 }
 
 export interface OutOfBandRuntime {
@@ -171,6 +191,8 @@ export interface OutOfBandToolHost {
     runtime: OutOfBandRuntime
     loadTarget: LoadTarget
     legacyFor: LegacyFor
+    /** Persistence seam for worker writes; defaults to the real filesystem. */
+    storage?: StorageOptions
     /** Cross-process per-session lock shared by every OOB entry point. */
     lock?: OobSessionLock
 }
@@ -194,6 +216,8 @@ export interface OutOfBandAgentInput {
     suppressSyntheticNotice?: boolean
     /** Test-only override for the wall-clock watchdog. */
     timeoutMs?: number
+    /** Test-only bound for post-timeout cleanup (interrupt/remove/validation). */
+    cleanupTimeoutMs?: number
     /** Test-only override for the per-round write budget. */
     roundWriteBudget?: number
     /** Test-only override for the per-round read-token budget. */
@@ -703,6 +727,10 @@ export interface RecompressedBlockInput {
     compressCallId?: string
     /** When set, reject if the block changed since this exact summary was read. */
     expectedSummary?: string
+    /** Persistence seam for the replacement save. */
+    storage?: StorageOptions
+    /** Notified when the replacement save fails, before the error is rethrown. */
+    onPersistenceError?: (error: unknown) => void
 }
 
 export interface RecompressedBlockResult {
@@ -820,7 +848,12 @@ export async function applyRecompressedBlock(
     if (created) {
         created.durationMs = Date.now() - started
     }
-    await saveSessionState(state, input.logger)
+    try {
+        await saveSessionState(state, input.logger, undefined, input.storage)
+    } catch (error) {
+        input.onPersistenceError?.(error)
+        throw error
+    }
 
     return {
         blockId,
@@ -1363,6 +1396,10 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                     topic: args.topic,
                     compressCallId: callId,
                     expectedSummary: readSummary,
+                    storage: host.storage,
+                    onPersistenceError: (error) => {
+                        run.persistenceError ??= error
+                    },
                 })
                 run.blockReads.delete(block.blockId)
                 blockRef = formatBlockRef(replaced.blockId, loaded.state.idFormat)
@@ -1427,29 +1464,35 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                     loaded.state.manualMode = "compress-pending"
                 }
                 try {
-                    await host.legacyFor(loaded.state).execute(
-                        {
-                            topic: args.topic.slice(0, 80),
-                            content: [
-                                {
-                                    startId: start.ref,
-                                    endId: end.ref,
-                                    summary: args.summary,
-                                },
-                            ],
-                        },
-                        {
-                            sessionID: run.targetSessionID,
-                            messageID,
-                            callID: callId,
-                            agent: run.agent ?? "build",
-                            directory: run.directory,
-                            worktree: run.directory,
-                            abort: new AbortController().signal,
-                            ask: async () => {},
-                            metadata: () => {},
-                        },
-                    )
+                    await host
+                        .legacyFor(loaded.state, {
+                            onPersistenceError: (error) => {
+                                run.persistenceError ??= error
+                            },
+                        })
+                        .execute(
+                            {
+                                topic: args.topic.slice(0, 80),
+                                content: [
+                                    {
+                                        startId: start.ref,
+                                        endId: end.ref,
+                                        summary: args.summary,
+                                    },
+                                ],
+                            },
+                            {
+                                sessionID: run.targetSessionID,
+                                messageID,
+                                callID: callId,
+                                agent: run.agent ?? "build",
+                                directory: run.directory,
+                                worktree: run.directory,
+                                abort: new AbortController().signal,
+                                ask: async () => {},
+                                metadata: () => {},
+                            },
+                        )
                 } finally {
                     if (
                         manualModeBeforeWrite !== "compress-pending" &&
@@ -1561,6 +1604,37 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         input.instruction && input.instruction.trim() ? input.instruction : OOB_DEFAULT_INSTRUCTION
     const wallMs = Math.max(1, input.timeoutMs ?? OOB_WALL_CLOCK_MS)
     const deadline = Date.now() + wallMs
+    const cleanupBoundMs = Math.max(1, input.cleanupTimeoutMs ?? OOB_CLEANUP_TIMEOUT_MS)
+    function remainingMs(): number {
+        return Math.max(1, deadline - Date.now())
+    }
+    /** Race a promise against an explicit bound without rejecting on timeout. */
+    function bounded<T>(
+        promise: Promise<T>,
+        ms = cleanupBoundMs,
+    ): Promise<
+        { kind: "value"; value: T } | { kind: "error"; error: unknown } | { kind: "timeout" }
+    > {
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => resolve({ kind: "timeout" }), ms)
+            timer.unref?.()
+            promise.then(
+                (value) => {
+                    clearTimeout(timer)
+                    resolve({ kind: "value", value })
+                },
+                (error) => {
+                    clearTimeout(timer)
+                    resolve({ kind: "error", error })
+                },
+            )
+        })
+    }
+    /** Bound a cleanup await; a stall must never strand the caller or the lock. */
+    async function settleWithinBound(promise: Promise<unknown> | undefined): Promise<void> {
+        if (!promise) return
+        await bounded(promise)
+    }
     const globalMaxWrites = Math.max(
         1,
         Number.isInteger(config.compress.outOfBandMaxChunks)
@@ -1600,6 +1674,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
      * here nor the caller's persist may write it.
      */
     let targetMoved = false
+    /** First worker-write persistence failure; surfaces as a typed failure. */
+    let persistenceFailure: unknown
 
     let activeChildID: string | undefined
     let activeRun: OobRun | undefined
@@ -1618,7 +1694,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         activeChildID = undefined
         activeRun = undefined
         try {
-            await session.remove?.({ sessionID: childID })
+            await settleWithinBound(session.remove?.({ sessionID: childID }))
         } catch {
             // Child sessions are disposable; failing to remove one must not fail compression.
         }
@@ -1680,16 +1756,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         }
         signalLockLost?.()
         if (childID) {
-            void Promise.resolve(session.interrupt?.({ sessionID: childID })).catch(
-                (error: any) => {
-                    logger.debug(
-                        "Failed to interrupt the out-of-band child after losing the lock",
-                        {
-                            error: error?.message ?? String(error),
-                        },
-                    )
-                },
-            )
+            void settleWithinBound(session.interrupt?.({ sessionID: childID }))
         }
     }
 
@@ -1792,6 +1859,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
 
             const roundNumber = roundsStarted + 1
+            let roundTimedOut = false
             lastReport = undefined
             const remainingWrites = globalMaxWrites - totalWrites
             const remainingRead = globalReadBudget - totalReadTokens
@@ -1812,12 +1880,26 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
             const roundId = `oob-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
-            // Do not set parentID here. OpenCode treats a parentID child as a
-            // task subagent: it wakes the target and injects a <subagent>
-            // report after every completed round, which races these writes and
-            // pollutes the target transcript. Metadata keeps the worker
-            // isolated while still giving it a fresh context.
-            const created = await session.create({
+            // The deadline covers worker startup too: a stalled create must not
+            // strand the RPC or the lock. If the child appears after the
+            // deadline, the late-resolution handler below disposes it.
+            const roundRemainingMs = remainingMs()
+            const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
+                roundTimer = setTimeout(() => resolve({ kind: "timeout" }), roundRemainingMs)
+            })
+            roundTimer?.unref?.()
+            let disposeLateChild = false
+            let lateChildDisposed = false
+            async function disposeLateCreated(created: unknown): Promise<void> {
+                if (lateChildDisposed) return
+                const lateSessionID = (created as any)?.id ?? (created as any)?.data?.id
+                if (typeof lateSessionID !== "string" || lateSessionID.length === 0) return
+                lateChildDisposed = true
+                host.runtime.revoke(lateSessionID, "timeout")
+                await settleWithinBound(session.remove?.({ sessionID: lateSessionID }))
+                input.onChildSessionRemoved?.(lateSessionID)
+            }
+            const createPromise = session.create({
                 title: `DCP out-of-band compression (round ${roundNumber})`,
                 ...(childAgent ? { agent: childAgent } : {}),
                 ...(model ? { model } : {}),
@@ -1839,6 +1921,43 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     { action: "dcp_oob_compress", resource: "*", effect: "allow" },
                 ],
             })
+            void Promise.resolve(createPromise).then(
+                (created) => {
+                    if (!disposeLateChild) return
+                    void disposeLateCreated(created)
+                },
+                () => {},
+            )
+            const createOutcome = await Promise.race([
+                createPromise.then((created) => ({ kind: "created" as const, created })),
+                timeoutPromise,
+                lockLostSignal,
+            ])
+            if (createOutcome.kind === "timeout") {
+                disposeLateChild = true
+                await settleWithinBound(createPromise.then(disposeLateCreated, () => {}))
+                roundTimedOut = true
+                stopped = "timeout"
+                stopDetail = "wall-clock limit reached while starting a worker"
+                if (roundTimer) {
+                    clearTimeout(roundTimer)
+                    roundTimer = undefined
+                }
+                break
+            }
+            if (createOutcome.kind === "lock-lost") {
+                disposeLateChild = true
+                await settleWithinBound(createPromise.then(disposeLateCreated, () => {}))
+                stopped = "failed"
+                stopDetail = "the out-of-band compression lock was taken over by another process"
+                errorText = stopDetail
+                if (roundTimer) {
+                    clearTimeout(roundTimer)
+                    roundTimer = undefined
+                }
+                break
+            }
+            const created = createOutcome.created
             const childSessionID = (created as any)?.id ?? (created as any)?.data?.id
             if (typeof childSessionID !== "string" || childSessionID.length === 0) {
                 throw new Error("Out-of-band child session was not created.")
@@ -1883,7 +2002,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             activeRun = run
             const roundStartReclaimed = totalReclaimed
             let roundReport: string | undefined
-            let roundTimedOut = false
             let roundFailed = false
 
             try {
@@ -1892,10 +2010,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 lastRunId = roundId
                 lastChildSessionID = childSessionID
 
-                const remainingMs = Math.max(1, deadline - Date.now())
-                const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
-                    roundTimer = setTimeout(() => resolve({ kind: "timeout" }), remainingMs)
-                })
                 // Prompt submission is unbounded too, so it must sit under the
                 // same deadline race; otherwise a stalled request strands the
                 // caller and the lock until the process dies.
@@ -1953,7 +2067,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     // Revoke first so no tool call can write while we interrupt.
                     host.runtime.revoke(childSessionID, "timeout")
                     try {
-                        await session.interrupt?.({ sessionID: childSessionID })
+                        await settleWithinBound(session.interrupt?.({ sessionID: childSessionID }))
                     } catch (interruptError: any) {
                         logger.debug("Failed to interrupt timed-out out-of-band child", {
                             error: interruptError?.message ?? String(interruptError),
@@ -1995,6 +2109,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 totalReadTokens += run.readTokens
                 totalToolCalls += run.toolCalls
                 totalReclaimed = run.reclaimedTokens
+                if (run.persistenceError !== undefined) {
+                    persistenceFailure ??= run.persistenceError
+                }
                 await disposeActiveWorker(run.status)
             }
 
@@ -2099,27 +2216,29 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
             await disposeActiveWorker(activeRun?.status)
             // Validate the target location one last time before the cleanup
-            // save. A move between the last worker reload and this point must
-            // not be persisted by this process; the typed error also tells the
-            // caller not to persist its own state.
+            // save. A target that moved, or that could not be validated at all,
+            // must not be persisted by this process: fail closed instead.
             if (!targetMoved) {
-                try {
-                    await host.loadTarget(sessionID)
-                } catch (validationError: any) {
-                    if (validationError instanceof OobTargetLocationError) {
-                        targetMoved = true
+                const validation = await bounded(host.loadTarget(sessionID))
+                if (validation.kind === "value") {
+                    // Validated; the cleanup save below may proceed.
+                } else if (validation.kind === "error") {
+                    targetMoved = true
+                    if (validation.error instanceof OobTargetLocationError) {
                         logger.warn("Out-of-band target left this workspace during cleanup", {
                             sessionID,
                         })
                     } else {
-                        logger.debug(
-                            "Failed to re-validate the out-of-band target before cleanup",
-                            {
-                                sessionID,
-                                error: String(validationError),
-                            },
-                        )
+                        logger.warn("Failed to re-validate the out-of-band target before cleanup", {
+                            sessionID,
+                            error: String(validation.error),
+                        })
                     }
+                } else {
+                    targetMoved = true
+                    logger.warn("Timed out re-validating the out-of-band target before cleanup", {
+                        sessionID,
+                    })
                 }
             }
             const restoreState = loaded?.state ?? input.state
@@ -2136,11 +2255,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     sessionID,
                 })
             } else {
-                try {
-                    await saveSessionState(restoreState, logger, undefined, input.storage)
-                } catch (error: any) {
+                const saveOutcome = await bounded(
+                    saveSessionState(restoreState, logger, undefined, input.storage),
+                )
+                if (saveOutcome.kind === "error") {
                     logger.debug("Failed to persist restored manual mode", {
-                        error: String(error),
+                        error: String(saveOutcome.error),
                     })
                 }
             }
@@ -2153,9 +2273,19 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     if (targetMoved) {
         throw new OobTargetLocationError()
     }
+    if (persistenceFailure !== undefined) {
+        throw new OobPersistenceError()
+    }
 
     try {
-        const finalTarget = await host.loadTarget(sessionID)
+        const finalOutcome = await bounded(host.loadTarget(sessionID))
+        if (finalOutcome.kind === "timeout") {
+            throw new OobTargetLocationError()
+        }
+        if (finalOutcome.kind === "error") {
+            throw finalOutcome.error
+        }
+        const finalTarget = finalOutcome.value
         if (finalTarget.state.sessionId === sessionID) {
             const allMessages = finalTarget.allMessages ?? finalTarget.messages
             assignMessageRefs(finalTarget.state, allMessages)
