@@ -15,7 +15,7 @@ import { formatPrunedItemsList } from "../ui/utils"
 import { getCurrentParams, getTotalToolTokens } from "../token-utils"
 import { isIgnoredUserMessage } from "../messages/query"
 import { buildToolIdList } from "../messages/utils"
-import { saveSessionState } from "../state/persistence"
+import { saveSessionState, type StorageOptions } from "../state/persistence"
 import { isMessageCompacted } from "../state/utils"
 import { isToolProtected } from "../protected-patterns"
 import { syncToolCache } from "../state/tool-cache"
@@ -29,6 +29,8 @@ export interface SweepCommandContext {
     messages: WithParts[]
     args: string[]
     workingDirectory: string
+    /** Storage seam for unit tests; defaults to the real filesystem. */
+    storage?: StorageOptions
 }
 
 function findLastUserMessageIndex(messages: WithParts[]): number {
@@ -123,7 +125,8 @@ function formatSweepMessage(
 }
 
 export async function handleSweepCommand(ctx: SweepCommandContext): Promise<void> {
-    const { client, state, config, logger, sessionId, messages, args, workingDirectory } = ctx
+    const { client, state, config, logger, sessionId, messages, args, workingDirectory, storage } =
+        ctx
 
     const params = getCurrentParams(state, messages, logger)
     const protectedTools = config.commands.protectedTools
@@ -238,9 +241,7 @@ export async function handleSweepCommand(ctx: SweepCommandContext): Promise<void
     }
 
     // Persist state
-    saveSessionState(state, logger).catch((err) =>
-        logger.error("Failed to persist state after sweep", { error: err.message }),
-    )
+    await saveSessionState(state, logger, undefined, storage)
 
     const message = formatSweepMessage(
         newToolIds.length,

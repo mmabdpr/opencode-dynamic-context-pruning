@@ -7,7 +7,11 @@ import type { Logger } from "../logger"
 import type { SessionState, WithParts } from "../state"
 import { sendIgnoredMessage } from "../ui/notification"
 import { formatTokenCount } from "../ui/utils"
-import { loadAllSessionStats, type AggregatedStats } from "../state/persistence"
+import {
+    loadAllSessionStats,
+    type AggregatedStats,
+    type StorageOptions,
+} from "../state/persistence"
 import { getCurrentParams } from "../token-utils"
 import { getActiveCompressionTargets } from "./compression-targets"
 
@@ -17,6 +21,8 @@ export interface StatsCommandContext {
     logger: Logger
     sessionId: string
     messages: WithParts[]
+    /** Storage seam for unit tests; defaults to the real filesystem. */
+    storage?: StorageOptions
 }
 
 export function formatStatsMessage(
@@ -90,9 +96,9 @@ function formatCompressionTime(ms: number): string {
 }
 
 export async function handleStatsCommand(ctx: StatsCommandContext): Promise<void> {
-    const { client, state, logger, sessionId, messages } = ctx
+    const { client, state, logger, sessionId, messages, storage } = ctx
 
-    const report = await buildStatsReport(state, logger)
+    const report = await buildStatsReport(state, logger, storage)
     const message = formatStatsMessage(
         report.sessionTokens,
         report.sessionSummaryTokens,
@@ -117,7 +123,11 @@ export async function handleStatsCommand(ctx: StatsCommandContext): Promise<void
     })
 }
 
-export async function buildStatsReport(state: SessionState, logger: Logger) {
+export async function buildStatsReport(
+    state: SessionState,
+    logger: Logger,
+    storage?: StorageOptions,
+) {
     const sessionTokens = state.stats.totalPruneTokens
     const sessionSummaryTokens = Array.from(state.prune.messages.blocksById.values()).reduce(
         (total, block) => (block.active ? total + block.summaryTokens : total),
@@ -146,7 +156,7 @@ export async function buildStatsReport(state: SessionState, logger: Logger) {
     }
 
     // All-time stats from storage files
-    const allTime = await loadAllSessionStats(logger)
+    const allTime = await loadAllSessionStats(logger, storage)
 
     return {
         sessionTokens,

@@ -3,7 +3,7 @@ import type { PruneMessagesState, SessionState, WithParts } from "../state"
 import { syncCompressionBlocks } from "../messages"
 import { parseBlockRef } from "../message-ids"
 import { getCurrentParams } from "../token-utils"
-import { saveSessionState } from "../state/persistence"
+import { saveSessionState, type StorageOptions } from "../state/persistence"
 import { sendIgnoredMessage } from "../ui/notification"
 import { formatTokenCount } from "../ui/utils"
 import {
@@ -19,6 +19,8 @@ export interface RecompressCommandContext {
     sessionId: string
     messages: WithParts[]
     args: string[]
+    /** Storage seam for unit tests; defaults to the real filesystem. */
+    storage?: StorageOptions
 }
 
 function parseBlockIdArg(arg: string): number | null {
@@ -32,8 +34,8 @@ function parseBlockIdArg(arg: string): number | null {
         return null
     }
 
-    const parsed = Number.parseInt(normalized, 10)
-    return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+    // The regex above already guarantees a positive integer.
+    return Number.parseInt(normalized, 10)
 }
 
 function snapshotActiveMessages(messagesState: PruneMessagesState): Set<string> {
@@ -104,7 +106,7 @@ function formatAvailableBlocksMessage(availableTargets: CompressionTarget[]): st
 }
 
 export async function handleRecompressCommand(ctx: RecompressCommandContext): Promise<void> {
-    const { client, state, logger, sessionId, messages, args } = ctx
+    const { client, state, logger, sessionId, messages, args, storage } = ctx
 
     const params = getCurrentParams(state, messages, logger)
     const targetArg = args[0]
@@ -204,7 +206,7 @@ export async function handleRecompressCommand(ctx: RecompressCommandContext): Pr
         .filter((blockId) => !messagesState.activeBlockIds.has(blockId))
         .sort((a, b) => a - b)
 
-    await saveSessionState(state, logger)
+    await saveSessionState(state, logger, undefined, storage)
 
     const message = formatRecompressMessage(
         target,

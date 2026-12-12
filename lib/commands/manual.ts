@@ -11,7 +11,7 @@ import type { Logger } from "../logger"
 import type { SessionState, WithParts } from "../state"
 import type { PluginConfig } from "../config"
 import { sendIgnoredMessage } from "../ui/notification"
-import { saveManualModeSetting } from "../state/persistence"
+import { saveManualModeSetting, type StorageOptions } from "../state/persistence"
 import { getCurrentParams } from "../token-utils"
 import { buildCompressedBlockGuidance } from "../prompts/extensions/nudge"
 import { isIgnoredUserMessage } from "../messages/query"
@@ -53,13 +53,15 @@ export interface ManualCommandContext {
     logger: Logger
     sessionId: string
     messages: WithParts[]
+    /** Storage seam for unit tests; defaults to the real filesystem. */
+    storage?: StorageOptions
 }
 
 export async function handleManualToggleCommand(
     ctx: ManualCommandContext,
     modeArg?: string,
 ): Promise<void> {
-    const { client, state, logger, sessionId, messages } = ctx
+    const { client, state, logger, sessionId, messages, storage } = ctx
 
     if (modeArg === "on") {
         state.manualMode = "active"
@@ -77,7 +79,7 @@ export async function handleManualToggleCommand(
         params,
         logger,
     )
-    await saveManualModeSetting(sessionId, !!state.manualMode, logger)
+    await saveManualModeSetting(sessionId, !!state.manualMode, logger, storage)
 
     logger.info("Manual mode toggled", { manualMode: state.manualMode })
 }

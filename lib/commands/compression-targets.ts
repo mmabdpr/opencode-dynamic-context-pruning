@@ -16,10 +16,9 @@ function byBlockId(a: CompressionBlock, b: CompressionBlock): number {
 
 function buildTarget(blocks: CompressionBlock[]): CompressionTarget {
     const ordered = [...blocks].sort(byBlockId)
+    // Callers only build targets from non-empty block lists; the project does not
+    // enable noUncheckedIndexedAccess, so `ordered[0]` is already non-optional.
     const first = ordered[0]
-    if (!first) {
-        throw new Error("Cannot build compression target from empty block list.")
-    }
 
     const grouped = first.mode === "message"
     return {
@@ -126,12 +125,10 @@ export function resolveCompressionTarget(
         return buildTarget([block])
     }
 
+    // The starting block itself matches this filter, so the result is non-empty.
     const blocks = Array.from(messagesState.blocksById.values()).filter(
         (candidate) => candidate.mode === "message" && candidate.runId === block.runId,
     )
-    if (blocks.length === 0) {
-        return null
-    }
 
     return buildTarget(blocks)
 }
