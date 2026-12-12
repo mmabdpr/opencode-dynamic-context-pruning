@@ -5349,96 +5349,118 @@ test("setup constructs its default shared lock when the host injects none", asyn
 })
 
 test("a stalled cleanup queue admission is bounded by the operator deadline", async () => {
-    const sessionID = "ses_oob_serialize_deadline"
-    const state = createSessionState("compact")
-    state.sessionId = sessionID
-    state.compressPermission = "allow"
-    state.modelContextLimit = 100_000
-    const messages = [message("m1", "user", 1, "hello")]
-    assignMessageRefs(state, messages)
-    const storage = memoryStorage()
-    let loads = 0
-    let queued: (() => Promise<void>) | undefined
-    let releases = 0
-    const host: OutOfBandToolHost = {
-        config: config({ outOfBandMaxChunks: 1 }),
-        logger: logger(),
-        runtime: createOutOfBandRuntime(),
-        storage: storage.storage,
-        loadTarget: async () => {
-            loads += 1
-            assignMessageRefs(state, messages)
-            return { state, messages }
-        },
-        legacyFor: () => ({ execute: async () => "compressed" }),
-    }
-    const session = {
-        async create() {
-            return { id: "child-serialize-deadline" }
-        },
-        async prompt() {
-            throw new Error("worker failed")
-        },
-        async wait() {},
-        async context() {
-            return []
-        },
-        async get() {
-            return {
-                id: "child-serialize-deadline",
-                agent: "build",
-                outcome: "succeeded",
-                model: { providerID: "provider", id: "model" },
-            }
-        },
-        async synthetic() {},
-        async interrupt() {},
-    }
+    // The admission bound fires both for a completed round (downgraded to a
+    // timeout partial) and for a failed round (failure is preserved), and in
+    // both cases the queued callback must never run.
+    const scenarios = [
+        { suffix: "completed", failPrompt: false, expected: "timeout" },
+        { suffix: "failed", failPrompt: true, expected: "failed" },
+    ] as const
 
-    const started = Date.now()
-    const clock = 1_000
-    const result = await runOutOfBandAgent({
-        session: session as any,
-        host,
-        state,
-        messages,
-        sessionID,
-        directory: "/tmp/project",
-        instruction: "compress",
-        timeoutMs: 120,
-        cleanupTimeoutMs: 20,
-        // Pin the wall clock before the deadline so the only thing that can
-        // stop the queued callback is the admission bound itself, not a later
-        // validation-time expiry check.
-        now: () => clock,
-        storage: storage.storage,
-        suppressSyntheticNotice: true,
-        serialize: async (_sessionID, operation) => {
-            queued = operation
-            // The predecessor in the session queue never settles.
-            return new Promise<never>(() => {})
-        },
-        lock: scriptedLock(
-            async () => true,
-            () => {
-                releases += 1
+    for (const scenario of scenarios) {
+        const sessionID = `ses_oob_serialize_deadline_${scenario.suffix}`
+        const childSessionID = `child-serialize-deadline-${scenario.suffix}`
+        const state = createSessionState("compact")
+        state.sessionId = sessionID
+        state.compressPermission = "allow"
+        state.modelContextLimit = 100_000
+        const messages = [message("m1", "user", 1, "hello")]
+        assignMessageRefs(state, messages)
+        const storage = memoryStorage()
+        let loads = 0
+        let queued: (() => Promise<void>) | undefined
+        let releases = 0
+        const host: OutOfBandToolHost = {
+            config: config({ outOfBandMaxChunks: 1 }),
+            logger: logger(),
+            runtime: createOutOfBandRuntime(),
+            storage: storage.storage,
+            loadTarget: async () => {
+                loads += 1
+                assignMessageRefs(state, messages)
+                return { state, messages }
             },
-        ),
-    })
-    const elapsed = Date.now() - started
+            legacyFor: () => ({ execute: async () => "compressed" }),
+        }
+        const session = {
+            async create() {
+                return { id: childSessionID }
+            },
+            async prompt() {
+                if (scenario.failPrompt) throw new Error("worker failed")
+            },
+            async wait() {},
+            async context() {
+                return []
+            },
+            async get() {
+                return {
+                    id: childSessionID,
+                    agent: "build",
+                    outcome: "succeeded",
+                    model: { providerID: "provider", id: "model" },
+                }
+            },
+            async synthetic() {},
+            async interrupt() {},
+        }
 
-    assert.equal(result.stopped, "failed")
-    assert.ok(elapsed < 1_000, `the deadline must bound queue admission (took ${elapsed}ms)`)
-    assert.equal(result.chunks, 0)
-    assert.equal(result.after, result.before)
-    assert.equal(releases, 1, "the lock must be released exactly once")
-    assert.deepEqual(storage.writes, [], "an expired admission must not write")
+        const started = Date.now()
+        const clock = 1_000
+        const result = await runOutOfBandAgent({
+            session: session as any,
+            host,
+            state,
+            messages,
+            sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            timeoutMs: 120,
+            cleanupTimeoutMs: 20,
+            // Pin the wall clock before the deadline so the only thing that can
+            // stop the queued callback is the admission bound itself, not a
+            // later validation-time expiry check.
+            now: () => clock,
+            storage: storage.storage,
+            suppressSyntheticNotice: true,
+            serialize: async (_sessionID, operation) => {
+                queued = operation
+                // The predecessor in the session queue never settles.
+                return new Promise<never>(() => {})
+            },
+            lock: scriptedLock(
+                async () => true,
+                () => {
+                    releases += 1
+                },
+            ),
+        })
+        const elapsed = Date.now() - started
 
-    const loadsAtReturn = loads
-    assert.ok(queued, "the run must have joined the cleanup queue")
-    await queued()
-    assert.equal(loads, loadsAtReturn, "an expired admission must not read the target")
-    assert.deepEqual(storage.writes, [], "an expired admission must stay a no-op")
+        assert.equal(result.stopped, scenario.expected)
+        assert.ok(
+            elapsed < 1_000,
+            `${scenario.suffix}: the deadline must bound queue admission (took ${elapsed}ms)`,
+        )
+        assert.equal(result.chunks, 0)
+        assert.equal(result.after, result.before)
+        assert.equal(releases, 1, `${scenario.suffix}: the lock must be released exactly once`)
+        assert.deepEqual(storage.writes, [], `${scenario.suffix}: expired admission must not write`)
+
+        const loadsAtReturn = loads
+        assert.ok(queued, `${scenario.suffix}: the run must have joined the cleanup queue`)
+        await queued()
+        assert.equal(
+            loads,
+            loadsAtReturn,
+            `${scenario.suffix}: an expired admission must not read the target`,
+        )
+        assert.deepEqual(
+            storage.writes,
+            [],
+            `${scenario.suffix}: an expired admission must stay a no-op`,
+        )
+    }
 })
 
 test("a cleanup queue rejection surfaces after the run and releases the lock", async () => {
