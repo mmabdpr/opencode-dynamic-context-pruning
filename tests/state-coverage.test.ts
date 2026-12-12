@@ -361,13 +361,24 @@ test("default storage io persists to a real directory when one is supplied", asy
 test("storage directory resolves from XDG_DATA_HOME when no override is supplied", async () => {
     const memory = memoryIo()
     const previous = process.env.XDG_DATA_HOME
-    process.env.XDG_DATA_HOME = "/virtual/data"
     try {
+        process.env.XDG_DATA_HOME = "/virtual/data"
         const state = createSessionState()
         state.sessionId = "ses_env"
         await saveSessionState(state, logger, undefined, { io: memory.io })
         assert.equal(
             memory.files.has(join("/virtual/data", "opencode/storage/plugin/dcp/ses_env.json")),
+            true,
+        )
+
+        delete process.env.XDG_DATA_HOME
+        const homeState = createSessionState()
+        homeState.sessionId = "ses_home"
+        await saveSessionState(homeState, logger, undefined, { io: memory.io })
+        assert.equal(
+            [...memory.files.keys()].some((file) =>
+                file.endsWith(join("opencode", "storage", "plugin", "dcp", "ses_home.json")),
+            ),
             true,
         )
     } finally {
@@ -377,17 +388,6 @@ test("storage directory resolves from XDG_DATA_HOME when no override is supplied
             process.env.XDG_DATA_HOME = previous
         }
     }
-
-    delete process.env.XDG_DATA_HOME
-    const state = createSessionState()
-    state.sessionId = "ses_home"
-    await saveSessionState(state, logger, undefined, { io: memory.io })
-    assert.equal(
-        [...memory.files.keys()].some((file) =>
-            file.endsWith(join("opencode", "storage", "plugin", "dcp", "ses_home.json")),
-        ),
-        true,
-    )
 })
 
 function message(
@@ -1716,6 +1716,24 @@ test("isEmptyPersistedState treats missing maps as empty", () => {
         } as any),
         false,
     )
+})
+
+test("isEmptyPersistedState treats absent messages as empty", () => {
+    assert.equal(isEmptyPersistedState({ prune: { tools: {} } } as any), true)
+    assert.equal(isEmptyPersistedState({ prune: {} } as any), true)
+    assert.equal(
+        isEmptyPersistedState({
+            prune: { tools: {}, messages: { byMessageId: {}, blocksById: { b: {} } } },
+        } as any),
+        false,
+    )
+    assert.equal(
+        isEmptyPersistedState({
+            prune: { tools: { t: 1 }, messages: { byMessageId: {}, blocksById: {} } },
+        } as any),
+        false,
+    )
+    assert.equal(isEmptyPersistedState({ prune: { tools: { t: 1 } } } as any), false)
 })
 
 test("applyPersistedState merges persisted nudge anchors with collected turn anchors", () => {

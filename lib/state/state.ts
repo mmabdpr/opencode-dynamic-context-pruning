@@ -197,8 +197,8 @@ export async function ensureSessionInitialized(
 
 export function isEmptyPersistedState(persisted: PersistedSessionState): boolean {
     return (
-        Object.keys(persisted.prune.messages!.byMessageId ?? {}).length === 0 &&
-        Object.keys(persisted.prune.messages!.blocksById ?? {}).length === 0 &&
+        Object.keys(persisted.prune.messages?.byMessageId ?? {}).length === 0 &&
+        Object.keys(persisted.prune.messages?.blocksById ?? {}).length === 0 &&
         Object.keys(persisted.prune.tools ?? {}).length === 0
     )
 }
