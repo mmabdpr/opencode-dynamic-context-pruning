@@ -19,7 +19,12 @@ import {
     createOutOfBandRuntime,
     runOutOfBandAgent,
 } from "../lib/compress/oob"
-import { OobLockedError, type OobLockHandle, type OobSessionLock } from "../lib/compress/oob-lock"
+import {
+    OOB_LOCK_LEASE_MS,
+    OobLockedError,
+    type OobLockHandle,
+    type OobSessionLock,
+} from "../lib/compress/oob-lock"
 import {
     checkSession,
     createSessionState,
@@ -4098,16 +4103,18 @@ test("a normal compression command sends its manual trigger prompt", async () =>
     }
 })
 
-test("a native command holds its serial section and lock until the deferred reset settles", async () => {
+test("a native command waits for the deferred reset before starting its runner", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_command_reset_gate"
     const baseEntries = [
-        { id: "u-1", type: "user", text: "Investigate the cache", time: { created: 1 } },
+        { id: "m1", type: "user", text: "Investigate the cache", time: { created: 1 } },
         {
-            id: "a-1",
+            id: "m2",
             type: "assistant",
-            content: [{ type: "text", text: "The cache is keyed by session id." }],
+            agent: "build",
             time: { created: 2 },
+            content: [{ type: "text", text: "The cache is keyed by session id." }],
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         },
     ]
     let currentEntries: unknown[] = baseEntries
@@ -4147,7 +4154,7 @@ test("a native command holds its serial section and lock until the deferred rese
                 type: "compaction",
                 status: "completed",
                 content: [{ type: "text", text: "Compacted history." }],
-                time: { created: 50 },
+                time: { created: 1 },
             },
         ]
         const statePath = join("/mem/dcp", `${sessionID}.json`)
@@ -4173,6 +4180,28 @@ test("a native command holds its serial section and lock until the deferred rese
             return write(...args)
         }
 
+        // Drive the real registered worker write tools once the runner's wait
+        // runs, so the compressed block proves the run reached publication.
+        h.ctx.session.wait = async () => {
+            const child = h.created.at(-1)!
+            const read = h.tools.get("dcp_oob_read")!
+            const compress = h.tools.get("dcp_oob_compress")!
+            assert.ok(read && compress, "both worker write tools must be registered")
+            await read.execute(
+                { startRef: "@1@", endRef: "@2@" },
+                { sessionID: child, messageID: "m2", id: "call-1", progress: () => {} },
+            )
+            await compress.execute(
+                {
+                    topic: "Cache decision",
+                    startId: "@1@",
+                    endId: "@2@",
+                    summary: "Captured the cache investigation.",
+                },
+                { sessionID: child, messageID: "m2", id: "call-1", progress: () => {} },
+            )
+        }
+
         const command = h.commands.get("dcp")
         assert.ok(command, "the command must be registered")
         const pending = command.execute({
@@ -4181,11 +4210,11 @@ test("a native command holds its serial section and lock until the deferred rese
             delivery: "prompt",
         })
         while (!resetStarted) await nextTick()
-        // The run finishes independently of the deferred reset. Wait for its
-        // worker to be torn down so the section would otherwise resolve.
-        for (let tick = 0; tick < 5_000 && h.removed.length < 1; tick += 1) await nextTick()
-        assert.equal(h.removed.length, 1, "the worker run must finish")
+        // The deferred reset is still blocked, so the runner must not have
+        // started: no child, no worker teardown, no released lock.
         for (let tick = 0; tick < 8; tick += 1) await nextTick()
+        assert.equal(h.created.length, 0, "the worker must not start before the reset settles")
+        assert.equal(h.removed.length, 0, "no worker may be torn down before the reset settles")
         assert.equal(h.lockCalls.release, 0, "the lock must stay held until the reset settles")
 
         let snapshotResolved = false
@@ -4201,7 +4230,200 @@ test("a native command holds its serial section and lock until the deferred rese
         releaseReset()
         await pending
         await snapshot
+        assert.equal(h.created.length, 1, "the runner starts after the reset settles")
+        assert.deepEqual(h.removed, h.created, "the worker is torn down")
         assert.equal(h.lockCalls.release, 1, "the lock is released once after the reset settles")
+        const persisted = JSON.parse(h.memory.files.get(statePath)!) as {
+            prune: { messages: { blocksById: Record<string, unknown> } }
+        }
+        assert.equal(
+            Object.keys(persisted.prune.messages.blocksById).length,
+            1,
+            "the worker's compression block must be persisted",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a native command drops its admission when the queue outlives the lock lease", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_lease_expired"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    let clock = 1_000
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => clock,
+    })
+    try {
+        const statePath = join("/mem/dcp", `${sessionID}.json`)
+        const io = h.memory.storage.io!
+        const write = io.writeFile.bind(io)
+        let releaseManual!: () => void
+        const manualGate = new Promise<void>((resolve) => {
+            releaseManual = resolve
+        })
+        let manualStarted = false
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === statePath && !manualStarted) {
+                manualStarted = true
+                await manualGate
+            }
+            return write(...args)
+        }
+
+        // A predecessor holds the per-session serial queue across the lease.
+        const manual = h.handlers.manual!({ sessionID, enabled: true }, rpcCallContext())
+        while (!manualStarted) await nextTick()
+        const loadsBefore = h.sessionGets()
+
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        const pending = command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        for (let tick = 0; tick < 8 && h.lockCalls.acquire === 0; tick += 1) await nextTick()
+        assert.equal(h.lockCalls.acquire, 1, "the command claims the lock before queueing")
+        // Let the async acquisition settle and the callback queue behind the
+        // predecessor before the lease clock advances.
+        for (let tick = 0; tick < 4; tick += 1) await nextTick()
+        clock += OOB_LOCK_LEASE_MS + 1
+        releaseManual()
+        await manual
+        await pending
+
+        assert.equal(h.created.length, 0, "a stale queue callback must not start a run")
+        assert.equal(h.sessionGets(), loadsBefore, "the expired callback must not load the target")
+        assert.equal(
+            h.memory.writes.filter((path) => path === statePath).length,
+            1,
+            "only the predecessor's save may write",
+        )
+        assert.equal(h.lockCalls.release, 1, "the stale handle is released exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the expired admission must announce the already-running outcome",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a delegated command drops its admission when the queue outlives the lock lease", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_host_lease_expired"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "u1", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    let clock = 1_000
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+        now: () => clock,
+    })
+    try {
+        const statePath = join("/mem/dcp", `${sessionID}.json`)
+        const io = h.memory.storage.io!
+        const write = io.writeFile.bind(io)
+        let releaseManual!: () => void
+        const manualGate = new Promise<void>((resolve) => {
+            releaseManual = resolve
+        })
+        let manualStarted = false
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === statePath && !manualStarted) {
+                manualStarted = true
+                await manualGate
+            }
+            return write(...args)
+        }
+
+        const manual = h.handlers.manual!({ sessionID, enabled: true }, rpcCallContext())
+        while (!manualStarted) await nextTick()
+        const loadsBefore = h.sessionGets()
+
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
+        const pending = host.runOutOfBand({
+            sessionID,
+            instruction: "focus",
+            messages: [],
+        })
+        for (let tick = 0; tick < 8 && h.lockCalls.acquire === 0; tick += 1) await nextTick()
+        assert.equal(
+            h.lockCalls.acquire,
+            1,
+            "the delegated request claims the lock before queueing",
+        )
+        // Let the async acquisition settle and the callback queue behind the
+        // predecessor before the lease clock advances.
+        for (let tick = 0; tick < 4; tick += 1) await nextTick()
+        clock += OOB_LOCK_LEASE_MS + 1
+        releaseManual()
+        await manual
+        await pending
+
+        assert.equal(h.created.length, 0, "a stale delegated callback must not start a run")
+        assert.equal(h.sessionGets(), loadsBefore, "the expired callback must not load the target")
+        assert.equal(
+            h.memory.writes.filter((path) => path === statePath).length,
+            1,
+            "only the predecessor's save may write",
+        )
+        assert.equal(h.lockCalls.release, 1, "the stale handle is released exactly once")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the expired admission must announce the already-running outcome",
+        )
     } finally {
         await cleanup?.()
     }
@@ -4732,7 +4954,7 @@ test("checkSession defers the compaction save to its serial section", async () =
     await checkSession(
         {} as any,
         state,
-        new Logger(false),
+        new Logger(false, memoryLogger()),
         messages,
         false,
         memory.storage,

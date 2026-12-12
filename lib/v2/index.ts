@@ -56,6 +56,7 @@ import {
 } from "../compress/oob"
 import { createOobGate, isCompressionCommand, type OobGateEntry } from "../compress/oob-guard"
 import {
+    OOB_LOCK_LEASE_MS,
     createOobSessionLock,
     notifyIfOobLocked,
     type OobLockHandle,
@@ -124,6 +125,8 @@ export interface SetupOptions {
      * or write the real prompt directories. Production keeps the real adapters.
      */
     prompts?: PromptStoreOptions
+    /** Injects the clock used to detect an expired queued lock admission. */
+    now?: () => number
 }
 
 export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
@@ -176,6 +179,19 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         return [...cached.filter((message) => !historyIds.has(message.info.id)), ...historyMessages]
     }
     const oobLock = options.lock ?? createOobSessionLock()
+    const now = options.now ?? (() => Date.now())
+
+    /**
+     * A command claims the shared lock before it enters the session queue.
+     * Another process cannot reclaim that lock while its heartbeat is fresh,
+     * but heartbeats only start with the runner. If the queue wait outlives
+     * the lease, the handle is stale: another process may already be running.
+     * Recheck on entry and fail closed instead of loading, writing, or starting
+     * a runner on a lock we can no longer prove current.
+     */
+    function admissionLeaseExpired(admittedAt: number): boolean {
+        return now() - admittedAt > OOB_LOCK_LEASE_MS
+    }
     const oobRuntime = createOutOfBandRuntime()
     // Worker writes must save through the plugin's injected adapter and a
     // failed save must surface instead of being swallowed.
@@ -890,8 +906,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 }
                 throw error
             }
+            const admittedAt = now()
             try {
                 const runCommand = withAutomaticSaves(async (saves) => {
+                    if (admissionLeaseExpired(admittedAt)) {
+                        await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
+                        return
+                    }
                     const { state, messages } = await load(
                         sessionID,
                         undefined,
@@ -947,7 +968,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                             // instead of waiting behind a run it can never start.
                             const isCompression = isCompressionCommand(name, invocation.prompt.text)
                             let admitted:
-                                | { entry: OobGateAdmission; lockHandle: OobLockHandle }
+                                | {
+                                      entry: OobGateAdmission
+                                      lockHandle: OobLockHandle
+                                      admittedAt: number
+                                  }
                                 | undefined
                             let realLock: OobLockHandle | undefined
                             if (isCompression) {
@@ -973,6 +998,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                             ...handle,
                                             release: async () => {},
                                         },
+                                        admittedAt: now(),
                                     }
                                 } catch (error) {
                                     entry.release(false)
@@ -989,6 +1015,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 }
                             }
                             const runCommand = withAutomaticSaves(async (saves) => {
+                                if (admitted && admissionLeaseExpired(admitted.admittedAt)) {
+                                    await announceOobGateRejection(invocation.sessionID, {
+                                        ok: false,
+                                        reason: "active",
+                                    })
+                                    return
+                                }
                                 const { state, messages } = await load(
                                     invocation.sessionID,
                                     undefined,
@@ -996,6 +1029,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     undefined,
                                     saves.defer,
                                 )
+                                // Settle the deferred compaction reset before the
+                                // runner loads the target, exactly as the
+                                // delegated host does. A reset that lands after
+                                // the worker's read could erase its new block.
+                                await saves.settled()
                                 const params = getCurrentParams(state, messages, logger)
                                 if (params.providerId && params.modelId) {
                                     const limit = limits.get(
