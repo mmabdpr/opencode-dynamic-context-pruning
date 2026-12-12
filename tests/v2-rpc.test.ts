@@ -1,7 +1,4 @@
-// Must stay first: points persistence at a throwaway XDG data directory.
-import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import type { ConfigOptions, PluginConfig } from "../lib/config"
@@ -4255,7 +4252,7 @@ test("a failed automatic save does not reject the context hook", async () => {
 test("the in-band compress tool publishes only after its automatic saves settle", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_tool_compress"
-    const entries = [
+    const baseEntries = [
         { id: "u-1", type: "user", text: "Investigate the cache", time: { created: 1 } },
         {
             id: "a-1",
@@ -4264,6 +4261,7 @@ test("the in-band compress tool publishes only after its automatic saves settle"
             time: { created: 2 },
         },
     ]
+    let currentEntries: unknown[] = baseEntries
     const h = pluginHarness({
         directory,
         workspaceID: "ws-1",
@@ -4279,7 +4277,7 @@ test("the in-band compress tool publishes only after its automatic saves settle"
                 },
             ],
         ]),
-        entries: (id) => (id === sessionID ? entries : []),
+        entries: (id) => (id === sessionID ? currentEntries : []),
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
         models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
     })
@@ -4291,9 +4289,45 @@ test("the in-band compress tool publishes only after its automatic saves settle"
     })
 
     try {
+        // Prime the cached session state with no compaction, then expose a
+        // newer completed compaction entry. The reset it triggers defers an
+        // automatic save into the tool's serial section, so it can be gated.
+        await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        currentEntries = [
+            ...baseEntries,
+            {
+                id: "cmp-1",
+                type: "compaction",
+                status: "completed",
+                content: [{ type: "text", text: "Compacted history." }],
+                time: { created: 50 },
+            },
+        ]
+        const statePath = join("/mem/dcp", `${sessionID}.json`)
+        const io = h.memory.storage.io!
+        const write = io.writeFile.bind(io)
+        let releaseAutomatic!: () => void
+        const automaticGate = new Promise<void>((resolve) => {
+            releaseAutomatic = resolve
+        })
+        let automaticStarted = false
+        let stateWrites = 0
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === statePath) {
+                stateWrites += 1
+                // The first write is the compression finalize; the second is
+                // the deferred automatic save that precedes the tool save.
+                if (stateWrites === 2) {
+                    automaticStarted = true
+                    await automaticGate
+                }
+            }
+            return write(...args)
+        }
+
         const tool = h.tools.get("compress")
         assert.ok(tool, "the in-band compress tool must be registered")
-        const output = await tool.execute(
+        const pending = tool.execute(
             {
                 topic: "Cache decision",
                 content: [
@@ -4312,17 +4346,24 @@ test("the in-band compress tool publishes only after its automatic saves settle"
                 progress: async () => {},
             },
         )
+        while (!automaticStarted) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        assert.deepEqual(
+            h.memory.writes,
+            [statePath],
+            "the tool save must wait for the automatic save to settle",
+        )
+        releaseAutomatic()
+        const output = await pending
 
         assert.match(output.content, /^Compressed 2 messages/)
-        const persistedPath = join(
-            process.env.XDG_DATA_HOME!,
-            "opencode",
-            "storage",
-            "plugin",
-            "dcp",
-            `${sessionID}.json`,
+        assert.deepEqual(
+            h.memory.writes,
+            [statePath, statePath, statePath],
+            "the tool save must publish after the automatic save",
         )
-        const persisted = JSON.parse(readFileSync(persistedPath, "utf-8")) as {
+        const persisted = JSON.parse(h.memory.files.get(statePath)!) as {
             prune: { messages: { blocksById: Record<string, unknown> } }
         }
         assert.equal(Object.keys(persisted.prune.messages.blocksById).length, 1)

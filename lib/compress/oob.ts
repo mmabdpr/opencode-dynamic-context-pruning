@@ -2388,12 +2388,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             let roundFailed = false
             /** The child record's terminal execution outcome, when readable. */
             let roundTerminalOutcome: string | undefined
-            /**
-             * The post-round projection completed against a fresh record. Its
-             * metrics are the best evidence for a successful round; the
-             * write-time committed snapshot is only a timeout fallback.
-             */
-            let roundVerified = false
 
             try {
                 host.runtime.register(run)
@@ -2570,13 +2564,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 if (run.committed) {
                     // A successful write recorded its verified projection,
                     // block count, and chunk count together before the reload.
-                    // Only a round whose post-round projection timed out or
-                    // failed falls back to that snapshot; a verified round keeps
-                    // the fresher record metrics.
-                    if (!roundVerified) {
-                        after = run.committed.tokens
-                        blocks = run.committed.blocks
-                    }
+                    // A verified round overwrites these with fresher record
+                    // metrics below; only a round whose post-round projection
+                    // timed out or failed keeps the committed snapshot.
+                    after = run.committed.tokens
+                    blocks = run.committed.blocks
                 }
                 await disposeActiveWorker(run.status)
             }
@@ -2625,7 +2617,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     totalReclaimed,
                 ).projectedContextTokens
                 blocks = verified.state.prune.messages.activeBlockIds.size
-                roundVerified = true
             } catch (verifyError: any) {
                 // A target that left this workspace belongs to another plugin
                 // process, and a target that revoked permission or became a
