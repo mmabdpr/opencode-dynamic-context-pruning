@@ -2,6 +2,7 @@
 // module can resolve the real XDG data path.
 import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -377,7 +378,7 @@ test("command execute dispatches every subcommand", async () => {
         ["unknown", "unknown"],
     ]
 
-    const seen = new Map<string, string>()
+    const responses = new Map<string, string>()
 
     for (const [command, args] of cases) {
         const { client, calls } = createClient()
@@ -393,16 +394,31 @@ test("command execute dispatches every subcommand", async () => {
         await handler({ command: "dcp", sessionID: "session-1", arguments: args }, { parts: [] })
 
         assert.equal(calls.prompts.length, 1, `expected one prompt for ${command}`)
-        const text = calls.prompts[0] ?? ""
-        assert.equal(
-            seen.has(text),
-            false,
-            `subcommand ${command || "(empty)"} must produce its own response, not another command's`,
-        )
-        seen.set(text, command)
+        responses.set(command, calls.prompts[0]?.body?.parts?.[0]?.text ?? "")
     }
 
-    assert.equal(seen.size, cases.length)
+    // Help, an empty argument, and an unknown subcommand all render the same
+    // help text; every real subcommand must answer with its own text.
+    const help = responses.get("help") ?? ""
+    assert.ok(help.length > 0)
+    assert.equal(responses.get(""), help)
+    assert.equal(responses.get("unknown"), help)
+
+    const own = cases
+        .map(([command]) => command)
+        .filter((command) => command !== "help" && command !== "" && command !== "unknown")
+    const ownTexts = own.map((command) => responses.get(command) ?? "")
+    for (const text of ownTexts) {
+        assert.ok(text.length > 0, "every subcommand must answer")
+        assert.notEqual(text, help)
+    }
+    assert.equal(new Set(ownTexts).size, ownTexts.length)
+
+    // The manual subcommand persists the toggled mode, so this also proves the
+    // file landed in the isolated temporary data home rather than the user's.
+    const stored = join(process.env.XDG_DATA_HOME!, "opencode", "storage", "plugin", "dcp")
+    assert.equal(existsSync(join(stored, "session-1.json")), true)
+    assert.equal(stored.includes("dcp-test-home-"), true)
 })
 
 test("command execute returns when the effective permission is deny", async () => {
