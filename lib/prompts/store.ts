@@ -58,6 +58,37 @@ export interface RuntimePrompts {
     subagentExtension: string
 }
 
+export interface PromptStoreFileSystem {
+    existsSync(path: string): boolean
+    statSync(path: string): { isDirectory(): boolean }
+    readFileSync(path: string, encoding: "utf-8"): string
+    writeFileSync(path: string, content: string, encoding: "utf-8"): void
+    mkdirSync(path: string, options: { recursive: boolean }): unknown
+}
+
+export interface PromptStoreEnvironment {
+    get(name: "XDG_CONFIG_HOME" | "OPENCODE_CONFIG_DIR"): string | undefined
+    homedir(): string
+}
+
+export interface PromptStoreOptions {
+    fileSystem?: PromptStoreFileSystem
+    environment?: PromptStoreEnvironment
+}
+
+export const defaultPromptStoreFileSystem: PromptStoreFileSystem = {
+    existsSync: (path) => existsSync(path),
+    statSync: (path) => statSync(path),
+    readFileSync: (path, encoding) => readFileSync(path, encoding),
+    writeFileSync: (path, content, encoding) => writeFileSync(path, content, encoding),
+    mkdirSync: (path, options) => mkdirSync(path, options),
+}
+
+export const defaultPromptStoreEnvironment: PromptStoreEnvironment = {
+    get: (name) => process.env[name],
+    homedir: () => homedir(),
+}
+
 const PROMPT_DEFINITIONS: PromptDefinition[] = [
     {
         key: "system",
@@ -148,13 +179,13 @@ function createBundledRuntimePrompts(bundled: Record<EditablePromptField, string
     }
 }
 
-function findOpencodeDir(startDir: string): string | null {
+function findOpencodeDir(startDir: string, fileSystem: PromptStoreFileSystem): string | null {
     let current = startDir
     while (current !== "/") {
         const candidate = join(current, ".opencode")
-        if (existsSync(candidate)) {
+        if (fileSystem.existsSync(candidate)) {
             try {
-                if (statSync(candidate).isDirectory()) {
+                if (fileSystem.statSync(candidate).isDirectory()) {
                     return candidate
                 }
             } catch {
@@ -170,17 +201,22 @@ function findOpencodeDir(startDir: string): string | null {
     return null
 }
 
-function resolvePromptPaths(workingDirectory: string): PromptPaths {
-    const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
+function resolvePromptPaths(
+    workingDirectory: string,
+    environment: PromptStoreEnvironment,
+    fileSystem: PromptStoreFileSystem,
+): PromptPaths {
+    const configHome = environment.get("XDG_CONFIG_HOME") || join(environment.homedir(), ".config")
     const globalRoot = join(configHome, "opencode", "dcp-prompts")
     const defaultsDir = join(globalRoot, "defaults")
     const globalOverridesDir = join(globalRoot, "overrides")
 
-    const configDirOverridesDir = process.env.OPENCODE_CONFIG_DIR
-        ? join(process.env.OPENCODE_CONFIG_DIR, "dcp-prompts", "overrides")
+    const opencodeConfigDir = environment.get("OPENCODE_CONFIG_DIR")
+    const configDirOverridesDir = opencodeConfigDir
+        ? join(opencodeConfigDir, "dcp-prompts", "overrides")
         : null
 
-    const opencodeDir = findOpencodeDir(workingDirectory)
+    const opencodeDir = findOpencodeDir(workingDirectory, fileSystem)
     const projectOverridesDir = opencodeDir ? join(opencodeDir, "dcp-prompts", "overrides") : null
 
     return {
@@ -211,10 +247,6 @@ function unwrapDcpTagIfWrapped(content: string): string {
 
 function normalizeReminderPromptContent(content: string): string {
     const normalized = content.trim()
-
-    if (!normalized) {
-        return ""
-    }
 
     const startsWrapped = /^\s*<dcp-system-reminder\b[^>]*>/i.test(normalized)
     const endsWrapped = /<\/dcp-system-reminder>\s*$/i.test(normalized)
@@ -254,9 +286,6 @@ function toEditablePromptText(definition: PromptDefinition, rawContent: string):
 
 function wrapRuntimePromptContent(definition: PromptDefinition, editableText: string): string {
     const trimmed = editableText.trim()
-    if (!trimmed) {
-        return ""
-    }
 
     if (definition.key === "compress-range" || definition.key === "compress-message") {
         return trimmed
@@ -307,13 +336,13 @@ function buildDefaultsReadmeContent(): string {
     return `${lines.join("\n")}\n`
 }
 
-function readFileIfExists(filePath: string): string | null {
-    if (!existsSync(filePath)) {
+function readFileIfExists(filePath: string, fileSystem: PromptStoreFileSystem): string | null {
+    if (!fileSystem.existsSync(filePath)) {
         return null
     }
 
     try {
-        return readFileSync(filePath, "utf-8")
+        return fileSystem.readFileSync(filePath, "utf-8")
     } catch {
         return null
     }
@@ -325,15 +354,20 @@ export class PromptStore {
     private readonly customPromptsEnabled: boolean
     private runtimePrompts: RuntimePrompts
     private readonly bundled: Record<EditablePromptField, string>
+    private readonly fileSystem: PromptStoreFileSystem
+    private readonly environment: PromptStoreEnvironment
 
     constructor(
         logger: Logger,
         workingDirectory: string,
         customPromptsEnabled = false,
         idFormat: IdFormat = "xml",
+        options: PromptStoreOptions = {},
     ) {
         this.logger = logger
-        this.paths = resolvePromptPaths(workingDirectory)
+        this.fileSystem = options.fileSystem ?? defaultPromptStoreFileSystem
+        this.environment = options.environment ?? defaultPromptStoreEnvironment
+        this.paths = resolvePromptPaths(workingDirectory, this.environment, this.fileSystem)
         this.customPromptsEnabled = customPromptsEnabled
         this.bundled = bundledPrompts(idFormat)
         this.runtimePrompts = createBundledRuntimePrompts(this.bundled)
@@ -360,11 +394,10 @@ export class PromptStore {
             const bundledSource = this.bundled[definition.runtimeField]
             const bundledEditable = toEditablePromptText(definition, bundledSource)
             const bundledRuntime = wrapRuntimePromptContent(definition, bundledEditable)
-            const fallbackValue = bundledRuntime || bundledSource.trim()
-            let effectiveValue = fallbackValue
+            let effectiveValue = bundledRuntime
 
             for (const candidate of this.getOverrideCandidates(definition.fileName)) {
-                const rawOverride = readFileIfExists(candidate.path)
+                const rawOverride = readFileIfExists(candidate.path, this.fileSystem)
                 if (rawOverride === null) {
                     continue
                 }
@@ -379,14 +412,6 @@ export class PromptStore {
                 }
 
                 const wrappedOverride = wrapRuntimePromptContent(definition, editableOverride)
-                if (!wrappedOverride) {
-                    this.logger.warn("Prompt override could not be wrapped for runtime", {
-                        key: definition.key,
-                        path: candidate.path,
-                    })
-                    continue
-                }
-
                 effectiveValue = wrappedOverride
                 break
             }
@@ -421,8 +446,8 @@ export class PromptStore {
 
     private ensureDefaultFiles(): void {
         try {
-            mkdirSync(this.paths.defaultsDir, { recursive: true })
-            mkdirSync(this.paths.globalOverridesDir, { recursive: true })
+            this.fileSystem.mkdirSync(this.paths.defaultsDir, { recursive: true })
+            this.fileSystem.mkdirSync(this.paths.globalOverridesDir, { recursive: true })
         } catch {
             this.logger.warn("Failed to initialize prompt directories", {
                 defaultsDir: this.paths.defaultsDir,
@@ -436,17 +461,15 @@ export class PromptStore {
                 definition,
                 this.bundled[definition.runtimeField],
             )
-            const managedContent = buildDefaultPromptFileContent(
-                bundledEditable || this.bundled[definition.runtimeField],
-            )
+            const managedContent = buildDefaultPromptFileContent(bundledEditable)
             const filePath = join(this.paths.defaultsDir, definition.fileName)
 
             try {
-                const existing = readFileIfExists(filePath)
+                const existing = readFileIfExists(filePath, this.fileSystem)
                 if (existing === managedContent) {
                     continue
                 }
-                writeFileSync(filePath, managedContent, "utf-8")
+                this.fileSystem.writeFileSync(filePath, managedContent, "utf-8")
             } catch {
                 this.logger.warn("Failed to write default prompt file", {
                     key: definition.key,
@@ -459,9 +482,9 @@ export class PromptStore {
         const readmeContent = buildDefaultsReadmeContent()
 
         try {
-            const existing = readFileIfExists(readmePath)
+            const existing = readFileIfExists(readmePath, this.fileSystem)
             if (existing !== readmeContent) {
-                writeFileSync(readmePath, readmeContent, "utf-8")
+                this.fileSystem.writeFileSync(readmePath, readmeContent, "utf-8")
             }
         } catch {
             this.logger.warn("Failed to write defaults README", {
