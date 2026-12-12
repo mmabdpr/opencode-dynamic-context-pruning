@@ -615,12 +615,49 @@ interface RemovalProof {
     /** When set, the moved generation must carry this owner token. */
     expectedRunId?: string
     /**
+     * When set, the moved generation must still carry the mtime this decision
+     * was based on. A retimed same-inode file is a changed generation, not the
+     * one that was inspected.
+     */
+    expectedMtimeMs?: number
+    /**
      * When true, the moved owner's pid must be proven dead (same host, valid
      * pid, ESRCH) both before and immediately before the unlink.
      */
     requireDead: boolean
+    /**
+     * When set, the moved generation must still name the pid that was judged
+     * dead. Without this pin, metadata that swaps to a different dead pid
+     * inherits the original verdict.
+     */
+    expectedPid?: number
+    /** When set, the moved generation must still name the judged hostname. */
+    expectedHostname?: string
     /** Optional extra predicate evaluated on the moved generation. */
     accept?: (moved: ExistingFile) => boolean
+}
+
+/**
+ * Re-prove the exact dead owner the decision was based on. The pid and host
+ * are pinned so a generation whose metadata now names a different dead pid
+ * cannot inherit the original verdict, and the probe always runs against the
+ * judged owner.
+ */
+function proveDeadOwner(
+    context: LockContext,
+    metadata: OobLockMetadata | undefined,
+    proof: RemovalProof,
+): boolean {
+    if (!metadata) {
+        return false
+    }
+    // Both pins are mandatory for a death proof: a caller that omits them
+    // compares against undefined and fails closed instead of skipping the
+    // check.
+    if (metadata.pid !== proof.expectedPid || metadata.hostname !== proof.expectedHostname) {
+        return false
+    }
+    return ownerIsDead(context, metadata)
 }
 
 /**
@@ -642,10 +679,13 @@ async function proveRemovable(
     if (!final || !sameInode(final.stat, proof.expectedStat)) {
         return undefined
     }
-    if (proof.expectedRunId !== undefined && final.metadata?.runId !== proof.expectedRunId) {
+    if (proof.expectedMtimeMs !== undefined && final.stat.mtimeMs !== proof.expectedMtimeMs) {
         return undefined
     }
-    if (proof.requireDead && (!final.metadata || !ownerIsDead(context, final.metadata))) {
+    if (proof.requireDead && !proveDeadOwner(context, final.metadata, proof)) {
+        return undefined
+    }
+    if (proof.expectedRunId !== undefined && final.metadata?.runId !== proof.expectedRunId) {
         return undefined
     }
     return final
@@ -740,27 +780,34 @@ async function removeGeneration(
     const matches =
         moved !== undefined &&
         sameInode(moved.stat, proof.expectedStat) &&
+        (proof.expectedMtimeMs === undefined || moved.stat.mtimeMs === proof.expectedMtimeMs) &&
+        (!proof.requireDead || proveDeadOwner(context, moved.metadata, proof)) &&
         (proof.expectedRunId === undefined || moved.metadata?.runId === proof.expectedRunId) &&
-        (!proof.requireDead ||
-            (moved.metadata !== undefined && ownerIsDead(context, moved.metadata))) &&
         (proof.accept === undefined || proof.accept(moved))
     if (!matches) {
-        // A generation that still names the inspected inode keeps the token and
-        // death requirement it was judged by: a stale-takeover pid that now
-        // probes alive, or metadata that cannot be read, must never be adopted
-        // as removable just because the path was displaced. A true successor
-        // (different inode) is restored under its own token without the
-        // takeover's death requirement.
+        // A generation that still names the inspected inode keeps the token,
+        // mtime, and death requirement it was judged by: a stale-takeover pid
+        // that now probes alive, a retimed guard, or metadata that cannot be
+        // read must never be adopted as removable just because the path was
+        // displaced. A different inode can only be restored under its own
+        // published token; a tokenless successor cannot prove ownership, so the
+        // original proof is kept and restore refrains from dropping the claim.
         const original = moved !== undefined && sameInode(moved.stat, proof.expectedStat)
-        const observed: RemovalProof = moved
-            ? {
-                  expectedStat: moved.stat,
-                  expectedRunId: original
-                      ? proof.expectedRunId
-                      : (moved.metadata?.runId ?? proof.expectedRunId),
-                  requireDead: original ? proof.requireDead : false,
-              }
-            : proof
+        let observed: RemovalProof = proof
+        if (moved) {
+            if (original) {
+                observed = { ...proof, expectedStat: moved.stat }
+            } else if (moved.metadata?.runId !== undefined) {
+                // A true successor (different inode) with its own token is
+                // restored under that token without the takeover's death
+                // requirement.
+                observed = {
+                    expectedStat: moved.stat,
+                    expectedRunId: moved.metadata.runId,
+                    requireDead: false,
+                }
+            }
+        }
         return await restoreClaim(context, claimPath, path, observed)
     }
     // The signal may have fired while the generation was detached and verified;
@@ -778,7 +825,11 @@ async function removeGeneration(
     try {
         await context.fileSystem.unlink(claimPath)
     } catch (error) {
-        if (errorCode(error) !== "ENOENT") throw error
+        // The proof was established, but the claim disappeared before the
+        // unlink. That is not an observed removal: callers must not treat an
+        // unproven exit as success.
+        if (errorCode(error) === "ENOENT") return "missing"
+        throw error
     }
     return "removed"
 }
@@ -865,6 +916,8 @@ async function clearClaims(
                 expectedStat: existing.stat,
                 expectedRunId: existing.metadata.runId,
                 requireDead: true,
+                expectedPid: existing.metadata.pid,
+                expectedHostname: existing.metadata.hostname,
             },
             ownerRunId,
             NEVER_ABORTED,
@@ -971,6 +1024,8 @@ async function enterMutex(
             expectedStat: existing.stat,
             expectedRunId: metadata.runId,
             requireDead: true,
+            expectedPid: metadata.pid,
+            expectedHostname: metadata.hostname,
         },
         owner.runId,
         signal,
@@ -1057,7 +1112,12 @@ async function leaveMutex(
         const outcome = await removeGeneration(
             context,
             context.mutexPath,
-            { expectedStat: generation, expectedRunId: ownerRunId, requireDead: false },
+            {
+                expectedStat: generation,
+                expectedMtimeMs: generation.mtimeMs,
+                expectedRunId: ownerRunId,
+                requireDead: false,
+            },
             ownerRunId,
             NEVER_ABORTED,
         )
@@ -1148,6 +1208,8 @@ async function reclaimStaleUnderMutex(
             expectedStat: verdict.stat,
             expectedRunId: verdict.metadata.runId,
             requireDead: true,
+            expectedPid: verdict.metadata.pid,
+            expectedHostname: verdict.metadata.hostname,
         },
         owner.runId,
         NEVER_ABORTED,
