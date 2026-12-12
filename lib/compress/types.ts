@@ -33,6 +33,12 @@ export interface ToolContext {
      * hand-off must fail before touching the target.
      */
     assertOwnership?: () => void
+    /**
+     * Grants this single authorized write a manual-mode bypass. Kept off
+     * SessionState so an ordinary compress tool sharing the same state can
+     * never observe or inherit it.
+     */
+    manualModeBypass?: boolean
     /** Notified when a worker-write persistence attempt fails. */
     onPersistenceError?: (error: unknown) => void
 }

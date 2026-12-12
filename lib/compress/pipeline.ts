@@ -1,4 +1,4 @@
-import type { WithParts } from "../state"
+import type { SessionState, WithParts } from "../state"
 import { ensureSessionInitialized, refreshManualMode } from "../state"
 import { saveSessionState } from "../state/persistence"
 import { assignMessageRefs } from "../message-ids"
@@ -51,7 +51,7 @@ export async function prepareSession(
     if (
         ctx.state.manualMode &&
         ctx.state.manualMode !== "compress-pending" &&
-        !ctx.state.manualModeBypass
+        !ctx.manualModeBypass
     ) {
         throw new Error(
             "Manual mode: compress blocked. Do not retry until `<compress triggered manually>` appears in user context.",
@@ -100,7 +100,27 @@ export async function finalizeSession(
     rawMessages: WithParts[],
     entries: NotificationEntry[],
     batchTopic: string | undefined,
+    stagedState?: SessionState,
 ): Promise<void> {
+    // A suspended write may resume after the run timed out or the lock moved
+    // to another process. No shared state (including the manual-mode marker)
+    // may change until ownership is proven, and the exact target must still be
+    // this workspace immediately before publication.
+    ctx.assertOwnership?.()
+    if (ctx.validateTarget) {
+        await ctx.validateTarget(toolCtx.sessionID)
+    }
+    ctx.assertOwnership?.()
+    // Out-of-band writers build their changes on a clone and publish them only
+    // here, under the ownership token, so a lost run cannot leak half-applied
+    // state into the shared object an ordinary tool is also using.
+    if (stagedState) {
+        // A user may have toggled manual mode while this write was suspended.
+        // The shared value is authoritative; never restore the clone's older
+        // copy over it.
+        stagedState.manualMode = ctx.state.manualMode
+        Object.assign(ctx.state, stagedState)
+    }
     if (ctx.state.manualMode === "compress-pending") {
         ctx.state.manualMode = false
         await refreshManualMode(
@@ -111,17 +131,18 @@ export async function finalizeSession(
             ctx.storage,
         )
     }
-    // A suspended write may resume after the run timed out or the lock moved
-    // to another process. Re-check ownership before the commit, then validate
-    // the exact target again: a target that left this workspace belongs to
-    // another process, so this process must not save over it.
-    ctx.assertOwnership?.()
-    if (ctx.validateTarget) {
-        await ctx.validateTarget(toolCtx.sessionID)
-    }
     applyPendingCompressionDurations(ctx.state)
+    const storage = ctx.assertOwnership
+        ? {
+              ...ctx.storage,
+              assertOwnership: () => {
+                  ctx.storage?.assertOwnership?.()
+                  ctx.assertOwnership?.()
+              },
+          }
+        : ctx.storage
     try {
-        await saveSessionState(ctx.state, ctx.logger, undefined, ctx.storage)
+        await saveSessionState(ctx.state, ctx.logger, undefined, storage)
     } catch (error) {
         // If the write was cancelled because ownership moved, surface the
         // typed revocation instead of the transport's abort error.

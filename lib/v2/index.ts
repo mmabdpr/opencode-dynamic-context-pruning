@@ -44,6 +44,7 @@ import {
     DCP_NOTICE_PREFIX,
     isolateOutOfBandTools,
     notifyOverLimit as notifyOutOfBandOverLimit,
+    OobPermissionDeniedError,
     OobTargetLocationError,
     removeDcpNotices,
     runOutOfBandAgent,
@@ -253,27 +254,18 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     }
 
     type SessionRecord = Awaited<ReturnType<typeof ctx.session.get>>
+    type AgentRecord = Awaited<ReturnType<typeof ctx.agent.get>>["data"]
+    type ContextEntries = Awaited<ReturnType<typeof ctx.session.context>>
 
-    async function load(
+    async function loadResolved(
         sessionID: string,
-        agentID?: string,
-        knownSession?: SessionRecord,
-        reload = false,
-        storageOverride?: StorageOptions,
+        session: SessionRecord,
+        entries: ContextEntries,
+        agent: AgentRecord,
+        reload: boolean,
+        storageOverride: StorageOptions | undefined,
     ) {
         const storage = storageOverride ?? options.storage
-        const [session, entries] = knownSession
-            ? [knownSession, await ctx.session.context({ sessionID })]
-            : await Promise.all([
-                  ctx.session.get({ sessionID }),
-                  ctx.session.context({ sessionID }),
-              ])
-        const selected =
-            agentID ??
-            session.agent ??
-            entries.findLast((entry) => entry.type === "assistant")?.agent
-        if (!selected) throw new Error("DCP commands require a session with a selected agent")
-        const { data: agent } = await ctx.agent.get({ agentID: selected })
         let state = sessions.get(sessionID)
         if (!state) {
             state = createSessionState("compact")
@@ -295,11 +287,45 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         return { state, entries, session, messages }
     }
 
+    function selectAgent(
+        session: SessionRecord,
+        entries: ContextEntries,
+        agentID?: string,
+    ): string {
+        const selected =
+            agentID ??
+            session.agent ??
+            entries.findLast((entry) => entry.type === "assistant")?.agent
+        if (!selected) throw new Error("DCP commands require a session with a selected agent")
+        return selected
+    }
+
+    async function load(
+        sessionID: string,
+        agentID?: string,
+        reload = false,
+        storageOverride?: StorageOptions,
+    ) {
+        const [session, entries] = await Promise.all([
+            ctx.session.get({ sessionID }),
+            ctx.session.context({ sessionID }),
+        ])
+        const selected = selectAgent(session, entries, agentID)
+        const { data: agent } = await ctx.agent.get({ agentID: selected })
+        return loadResolved(sessionID, session, entries, agent, reload, storageOverride)
+    }
+
+    interface CompressionTargetExpectation {
+        permission: "ask" | "allow" | "deny"
+        allowSubAgents: boolean
+    }
+
     /**
      * Loads a target that this process will compress. The exact session record
-     * is fetched and location-validated before the write-capable loader can
-     * look up an agent or persist migrated/compaction state, which also closes
-     * the window where a target moves between the preflight verify and load.
+     * is fetched, location-validated, and permission/subagent-checked on that
+     * record before the write-capable loader can look up an agent or persist
+     * migrated/compaction state. This closes the window where a target moves or
+     * revokes permission between the preflight plan and the write-capable load.
      * Snapshot and manual keep using the shared loader unchanged.
      */
     async function loadCompressionTarget(
@@ -307,10 +333,22 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         agentID?: string,
         reload = false,
         storageOverride?: StorageOptions,
+        expected?: CompressionTargetExpectation,
     ) {
         const session = await ctx.session.get({ sessionID })
         assertTargetLocation(session)
-        return load(sessionID, agentID, session, reload, storageOverride)
+        const entries = await ctx.session.context({ sessionID })
+        const selected = selectAgent(session, entries, agentID)
+        const { data: agent } = await ctx.agent.get({ agentID: selected })
+        if (expected) {
+            if (compressPermissionFor(agent, session) !== expected.permission) {
+                throw new OobPermissionDeniedError("permission")
+            }
+            if (session.parentID && !expected.allowSubAgents) {
+                throw new OobPermissionDeniedError("subagent")
+            }
+        }
+        return loadResolved(sessionID, session, entries, agent, reload, storageOverride)
     }
 
     function compressPermissionFor(
@@ -390,9 +428,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         const session = await ctx.session.get({ sessionID })
         assertTargetLocation(session)
         const entries = await ctx.session.context({ sessionID })
-        const selected =
-            session.agent ?? entries.findLast((entry) => entry.type === "assistant")?.agent
-        if (!selected) throw new Error("DCP commands require a session with a selected agent")
+        const selected = selectAgent(session, entries)
         const { data: agent } = await ctx.agent.get({ agentID: selected })
         const messages = mergeContextMessages(fullContext.get(sessionID), history(entries, session))
         const state = createSessionState("compact")
@@ -565,8 +601,27 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         runtime: oobRuntime,
         lock: oobLock,
         storage: oobWriteStorage,
-        loadTarget: async (sessionID) => {
-            const loaded = await loadCompressionTarget(sessionID)
+        loadTarget: async (sessionID, loadOptions) => {
+            // Projection/reload loads are read-only: they must never
+            // initialize, migrate, or save state. Write-capable loads carry the
+            // run's ownership token into the storage adapter and re-check the
+            // exact target record's permission/subagent eligibility first.
+            const loaded = loadOptions?.readOnly
+                ? await loadPlan(sessionID)
+                : await loadCompressionTarget(
+                      sessionID,
+                      undefined,
+                      false,
+                      {
+                          ...options.storage,
+                          signal: loadOptions?.signal,
+                          assertOwnership: loadOptions?.assertOwnership,
+                      },
+                      {
+                          permission: "allow",
+                          allowSubAgents: config.experimental.allowSubAgents,
+                      },
+                  )
             const params = getCurrentParams(loaded.state, loaded.messages, logger)
             if (params.providerId && params.modelId) {
                 const limit = limits.get(`${params.providerId}/${params.modelId}`)
@@ -600,6 +655,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     await verifyCompressTarget(sessionID)
                 },
                 assertOwnership: hooks.assertOwnership,
+                manualModeBypass: hooks.manualModeBypass,
                 onPersistenceError: hooks.onPersistenceError,
             }) as any,
     }
@@ -868,10 +924,20 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // never overwrites what a previous process already saved. The
             // signal cancels a stalled loader's writes if the RPC deadline
             // expires before the load returns.
-            const { state, messages } = await loadCompressionTarget(sessionID, undefined, true, {
-                ...options.storage,
-                signal: loadOptions.signal,
-            })
+            const { state, messages } = await loadCompressionTarget(
+                sessionID,
+                undefined,
+                true,
+                {
+                    ...options.storage,
+                    signal: loadOptions.signal,
+                    assertOwnership: loadOptions.assertOwnership,
+                },
+                {
+                    permission: loadOptions.expectedPermission,
+                    allowSubAgents: config.experimental.allowSubAgents,
+                },
+            )
             return { state, messages }
         },
         loadPlan,
@@ -881,6 +947,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 ...options.storage,
                 throwOnError: true,
                 signal: persistOptions?.signal,
+                assertOwnership: persistOptions?.assertOwnership,
             }),
         emit: (name, data) => emitCompressEvent(name, data),
         onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),

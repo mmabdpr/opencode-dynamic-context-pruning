@@ -73,6 +73,13 @@ export interface StorageOptions {
      * `fs.writeFile`; in-memory fakes can reject or skip a cancelled write.
      */
     signal?: AbortSignal
+    /**
+     * Publication fence. Invoked immediately before the authoritative file
+     * write (and before creating the storage directory) so a caller that has
+     * lost ownership can throw instead of committing stale state. Throwing is
+     * a no-write signal; `throwOnError` decides whether the caller observes it.
+     */
+    assertOwnership?: () => void
 }
 
 const nodeStorageIo: StorageIo = {
@@ -116,10 +123,14 @@ async function writePersistedSessionState(
 ): Promise<void> {
     const io = resolveStorageIo(options)
     const dir = resolveStorageDir(options)
+    options?.assertOwnership?.()
     await ensureStorageDir(io, dir)
 
     const filePath = getSessionFilePath(dir, sessionId)
     const content = JSON.stringify(state, null, 2)
+    // Re-check at the commit point: losing ownership between the check above
+    // and this call must never publish state for a lock another run holds.
+    options?.assertOwnership?.()
     await io.writeFile(filePath, content, "utf-8", { signal: options?.signal })
 
     logger.info("Saved session state to disk", {

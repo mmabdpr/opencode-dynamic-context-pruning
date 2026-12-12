@@ -45,8 +45,21 @@ export interface OutOfBandSessionApi {
  */
 export type RemoveChild = (childSessionID: string) => Promise<void>
 
+export interface LoadTargetOptions {
+    /** Cancels a load that outlives the run's absolute deadline. */
+    signal?: AbortSignal
+    /**
+     * Projection/reload path. The loader must not initialize, migrate, or
+     * persist state and must not require write ownership.
+     */
+    readOnly?: boolean
+    /** Publication fence for a write-capable load (run or lock token). */
+    assertOwnership?: () => void
+}
+
 export type LoadTarget = (
     sessionID: string,
+    options?: LoadTargetOptions,
 ) => Promise<{ state: SessionState; messages: WithParts[]; allMessages?: WithParts[] }>
 
 export interface LegacyRangeExecutor {
@@ -60,6 +73,8 @@ export interface LegacyRangeHooks {
     storage?: StorageOptions
     /** Throws a typed error once this run no longer owns the target. */
     assertOwnership?: () => void
+    /** Grants only this authorized invocation a manual-mode bypass. */
+    manualModeBypass?: boolean
 }
 
 export type LegacyFor = (state: SessionState, hooks: LegacyRangeHooks) => LegacyRangeExecutor
@@ -97,6 +112,21 @@ export class OobWriteRevokedError extends Error {
     constructor(message = "The out-of-band run no longer owns the target session.") {
         super(message)
         this.name = "OobWriteRevokedError"
+    }
+}
+
+/**
+ * The exact target record used for initialization no longer permits this
+ * compression (permission revoked or the session became a subagent). The run
+ * must fail before any state is initialized, migrated, or saved.
+ */
+export class OobPermissionDeniedError extends Error {
+    readonly reason: "permission" | "subagent"
+
+    constructor(reason: "permission" | "subagent") {
+        super("The target session is no longer eligible for out-of-band compression.")
+        this.name = "OobPermissionDeniedError"
+        this.reason = reason
     }
 }
 
@@ -1063,8 +1093,20 @@ function assertRunMutable(host: OutOfBandToolHost, run: OobRun): void {
 async function loadRunTarget(
     host: OutOfBandToolHost,
     run: OobRun,
+    writeCapable = false,
 ): Promise<{ state: SessionState; messages: WithParts[] }> {
-    const loaded = await host.loadTarget(run.targetSessionID)
+    // Read-only projections must never initialize, migrate, or save state.
+    // Write-capable loads carry the run's ownership token into the storage
+    // adapter, so a load that resumes after lock hand-off cannot publish.
+    const loaded = await host.loadTarget(
+        run.targetSessionID,
+        writeCapable
+            ? {
+                  signal: run.ownership.controller.signal,
+                  assertOwnership: () => assertRunOwnership(run),
+              }
+            : { readOnly: true },
+    )
     if (loaded.state.sessionId !== run.targetSessionID) {
         throw new Error(
             "DCP out-of-band tool rejected: the loaded session does not match the bound target.",
@@ -1390,7 +1432,7 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 )
             }
 
-            const loaded = await loadRunTarget(host, run)
+            const loaded = await loadRunTarget(host, run, true)
             if (loaded.state.compressPermission !== "allow") {
                 throw new Error(
                     'DCP out-of-band compression requires compress permission "allow" for the target session.',
@@ -1456,7 +1498,11 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                     topic: args.topic,
                     compressCallId: callId,
                     expectedSummary: readSummary,
-                    storage: { ...host.storage, signal: run.ownership.controller.signal },
+                    storage: {
+                        ...host.storage,
+                        signal: run.ownership.controller.signal,
+                        assertOwnership: () => assertRunOwnership(run),
+                    },
                     assertOwnership: () => assertRunOwnership(run),
                     onPersistenceError: (error) => {
                         run.persistenceError ??= error
@@ -1466,7 +1512,7 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 blockRef = formatBlockRef(replaced.blockId, loaded.state.idFormat)
                 summaryTokens = replaced.summaryTokens
                 reclaimedTokens = replaced.reclaimedTokens
-                afterLoad = await loadRunTarget(host, run)
+                afterLoad = await loadRunTarget(host, run, true)
             } else {
                 const startMessageId = loaded.state.messageIds.byRef.get(start.ref)
                 const endMessageId = loaded.state.messageIds.byRef.get(end.ref)
@@ -1517,48 +1563,47 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 assertRunMutable(host, run)
                 // The command host already holds serial(targetSessionID). The
                 // child must apply directly to the target and never re-enter it.
-                // The out-of-band bypass is a separate field, so it grants this
-                // write in-flight access without ever becoming the user's
-                // effective manual-mode value seen by snapshot or persistence.
-                const bypassBeforeWrite = loaded.state.manualModeBypass
-                loaded.state.manualModeBypass = true
-                try {
-                    await host
-                        .legacyFor(loaded.state, {
-                            onPersistenceError: (error) => {
-                                run.persistenceError ??= error
-                            },
-                            storage: { ...host.storage, signal: run.ownership.controller.signal },
+                // The bypass is scoped to this one authorized invocation and
+                // never lives on SessionState, so an ordinary compress tool
+                // sharing the target state can neither see nor inherit it.
+                await host
+                    .legacyFor(loaded.state, {
+                        onPersistenceError: (error) => {
+                            run.persistenceError ??= error
+                        },
+                        storage: {
+                            ...host.storage,
+                            signal: run.ownership.controller.signal,
                             assertOwnership: () => assertRunOwnership(run),
-                        })
-                        .execute(
-                            {
-                                topic: args.topic.slice(0, 80),
-                                content: [
-                                    {
-                                        startId: start.ref,
-                                        endId: end.ref,
-                                        summary: args.summary,
-                                    },
-                                ],
-                            },
-                            {
-                                sessionID: run.targetSessionID,
-                                messageID,
-                                callID: callId,
-                                agent: run.agent ?? "build",
-                                directory: run.directory,
-                                worktree: run.directory,
-                                abort: new AbortController().signal,
-                                ask: async () => {},
-                                metadata: () => {},
-                            },
-                        )
-                } finally {
-                    loaded.state.manualModeBypass = bypassBeforeWrite
-                }
+                        },
+                        assertOwnership: () => assertRunOwnership(run),
+                        manualModeBypass: true,
+                    })
+                    .execute(
+                        {
+                            topic: args.topic.slice(0, 80),
+                            content: [
+                                {
+                                    startId: start.ref,
+                                    endId: end.ref,
+                                    summary: args.summary,
+                                },
+                            ],
+                        },
+                        {
+                            sessionID: run.targetSessionID,
+                            messageID,
+                            callID: callId,
+                            agent: run.agent ?? "build",
+                            directory: run.directory,
+                            worktree: run.directory,
+                            abort: new AbortController().signal,
+                            ask: async () => {},
+                            metadata: () => {},
+                        },
+                    )
 
-                afterLoad = await loadRunTarget(host, run)
+                afterLoad = await loadRunTarget(host, run, true)
                 const created =
                     [...afterLoad.state.prune.messages.blocksById.values()].find(
                         (block) => block.compressCallId === callId,
@@ -1687,8 +1732,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         })
     }
     /** Bound a cleanup await; a stall must never strand the caller or the lock. */
-    async function settleWithinBound(promise: Promise<unknown> | undefined): Promise<void> {
-        if (!promise) return
+    async function settleWithinBound(promise: Promise<unknown>): Promise<void> {
         await bounded(promise)
     }
     const globalMaxWrites = Math.max(
@@ -1735,17 +1779,57 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     const ownershipTokens: OobRunOwnership[] = []
     /** Cancels any cleanup save that outlives the cleanup budget. */
     const cleanupAbort = new AbortController()
+    /** Cancels write-capable target loads when the run loses ownership. */
+    const runAbort = new AbortController()
+    /** Set when any bounded target load hit the absolute deadline. */
+    let loadTimedOut = false
+    /** A unique sentinel so the catch can distinguish a deadline load. */
+    const LOAD_TIMEOUT = Symbol("out-of-band load timeout")
 
     let activeChildID: string | undefined
     let activeRun: OobRun | undefined
 
     const lock = input.lock ?? host.lock ?? createOobSessionLock(input.lockOptions)
 
-    async function removeChildSession(childID: string): Promise<void> {
-        if (!input.removeChild) {
-            throw new OobChildDisposalError("No child disposal adapter is configured.")
+    // Resolve disposal capability before the lock or any child exists. The
+    // pinned SDK exposes interrupt (not remove), so fall back to it; when
+    // neither is available the run fails closed instead of leaking a child.
+    const disposal: RemoveChild | undefined =
+        input.removeChild ??
+        (typeof session.interrupt === "function"
+            ? async (childID: string) => {
+                  await session.interrupt!({ sessionID: childID })
+              }
+            : undefined)
+    if (!disposal) {
+        throw new OobChildDisposalError("No child disposal capability is available.")
+    }
+
+    function assertRunLevelOwnership(): void {
+        if (lockLost) {
+            throw new OobWriteRevokedError()
         }
-        await input.removeChild(childID)
+    }
+
+    async function removeChildSession(childID: string): Promise<void> {
+        await disposal!(childID)
+    }
+
+    /**
+     * One absolute deadline for every target load. A stalled SDK read must
+     * never keep the partial result or the lock hostage.
+     */
+    async function loadTargetWithin(
+        options: LoadTargetOptions,
+    ): Promise<
+        | { kind: "value"; value: Awaited<ReturnType<LoadTarget>> }
+        | { kind: "error"; error: unknown }
+        | { kind: "timeout" }
+    > {
+        return bounded(
+            host.loadTarget(sessionID, { ...options, signal: options.signal ?? runAbort.signal }),
+            Math.max(1, Math.min(cleanupBoundMs, remainingMs())),
+        )
     }
 
     async function disposeActiveWorker(status?: OobRunStatus): Promise<void> {
@@ -1765,6 +1849,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         activeRun = undefined
         const outcome = await bounded(removeChildSession(childID))
         if (outcome.kind !== "value") {
+            // An undisposed active child is a hard failure: it can keep
+            // executing tools against the target after the lock is released.
+            disposalFailure ??= new OobChildDisposalError()
             logger.warn("Failed to dispose an out-of-band child session", {
                 sessionID,
                 childSessionID: childID,
@@ -1774,8 +1861,19 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         input.onChildSessionRemoved?.(childID)
     }
 
-    async function loadReadyTarget(activate: boolean) {
-        const current = await host.loadTarget(sessionID)
+    async function loadReadyTarget(
+        readOnly: boolean,
+    ): Promise<{ kind: "value"; current: Awaited<ReturnType<LoadTarget>> } | { kind: "timeout" }> {
+        const outcome = readOnly
+            ? await loadTargetWithin({ readOnly: true })
+            : await loadTargetWithin({ assertOwnership: assertRunLevelOwnership })
+        if (outcome.kind === "timeout") {
+            return { kind: "timeout" }
+        }
+        if (outcome.kind === "error") {
+            throw outcome.error
+        }
+        const current = outcome.value
         if (current.state.sessionId !== sessionID) {
             throw new Error("Loaded session does not match the out-of-band target.")
         }
@@ -1783,17 +1881,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         assignMessageRefs(current.state, allMessages)
         syncCompressionBlocks(current.state, logger, allMessages)
         if (current.state.compressPermission !== "allow") {
-            throw new Error(
-                'DCP out-of-band compression requires compress permission "allow" for the target session.',
-            )
+            throw new OobPermissionDeniedError("permission")
         }
-        if (activate) {
-            // The bypass is separate from the user's manual-mode value. A
-            // toggle made through the manual RPC or the configured default is
-            // therefore never overwritten or restored by this run.
-            current.state.manualModeBypass = true
-        }
-        return current
+        return { kind: "value", current }
     }
 
     // Fail closed before any target work or child creation when another
@@ -1817,6 +1907,10 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         logger.warn("Out-of-band compression lock was taken over; stopping the run", {
             sessionID,
         })
+        // Cancel any in-flight write-capable load or cleanup save; the next
+        // holder may already be publishing to the authoritative file.
+        runAbort.abort()
+        cleanupAbort.abort()
         if (activeRun) {
             activeRun.status = "revoked"
             activeRun.ownership.active = false
@@ -1827,9 +1921,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             host.runtime.revoke(childID, "revoked")
         }
         signalLockLost?.()
-        if (childID) {
-            void settleWithinBound(session.interrupt?.({ sessionID: childID }))
-        }
+        // The round's finally owns disposal. Interrupting here too would double
+        // dispose and could hide a failed disposal behind a successful one.
     }
 
     // Refresh the lease while the run is live. Prompting a child and loading
@@ -1859,18 +1952,24 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     heartbeatTimer.unref()
 
     try {
-        loaded = await host.loadTarget(sessionID)
+        const initialOutcome = await loadTargetWithin({
+            assertOwnership: assertRunLevelOwnership,
+        })
+        if (initialOutcome.kind === "timeout") {
+            throw LOAD_TIMEOUT
+        }
+        if (initialOutcome.kind === "error") {
+            throw initialOutcome.error
+        }
+        loaded = initialOutcome.value
         if (loaded.state.sessionId !== sessionID) {
             throw new Error("Loaded session does not match the out-of-band target.")
         }
-        loaded.state.manualModeBypass = true
         const allMessages = loaded.allMessages ?? loaded.messages
         assignMessageRefs(loaded.state, allMessages)
         syncCompressionBlocks(loaded.state, logger, allMessages)
         if (loaded.state.compressPermission !== "allow") {
-            throw new Error(
-                'DCP out-of-band compression requires compress permission "allow" for the target session.',
-            )
+            throw new OobPermissionDeniedError("permission")
         }
         before = projectContextTokens(loaded.state, loaded.messages, 0).projectedContextTokens
         after = before
@@ -1902,8 +2001,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 Math.min(roundReadBudget, Math.max(10_000, Math.floor(modelLimit * 0.5))),
             )
         }
-
-        loaded.state.manualModeBypass = true
 
         while (true) {
             if (lockLost) {
@@ -1938,7 +2035,16 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             const roundMaxWrites = Math.min(roundWriteBudget, remainingWrites)
             const roundMaxRead = Math.min(roundReadBudget, remainingRead)
 
-            const current = await loadReadyTarget(true)
+            const currentOutcome = await loadReadyTarget(false)
+            if (currentOutcome.kind === "timeout") {
+                loadTimedOut = true
+                stopped = "timeout"
+                stopDetail = "wall-clock limit reached while reloading the target"
+                errorText = stopDetail
+                break
+            }
+            const current = currentOutcome.current
+            loaded = current
             const projected = projectContextTokens(
                 current.state,
                 current.messages,
@@ -2138,17 +2244,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 if (outcome.kind === "timeout") {
                     roundTimedOut = true
                     run.status = "timeout"
-                    // Revoke first so no tool call can write while we interrupt.
+                    // Revoke first so no tool call can write. Disposal below
+                    // owns the single interrupt/removal, so a failure is seen
+                    // and the run fails closed instead of masking it here.
                     run.ownership.active = false
                     run.ownership.controller.abort()
                     host.runtime.revoke(childSessionID, "timeout")
-                    try {
-                        await settleWithinBound(session.interrupt?.({ sessionID: childSessionID }))
-                    } catch (interruptError: any) {
-                        logger.debug("Failed to interrupt timed-out out-of-band child", {
-                            error: interruptError?.message ?? String(interruptError),
-                        })
-                    }
                 } else if (outcome.kind === "error") {
                     throw outcome.error
                 } else if (run.status === "running") {
@@ -2173,6 +2274,15 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                         )
                         lastReport = roundReport
                     } else {
+                        if (reportOutcome.kind === "timeout") {
+                            // A report we could not read before the deadline
+                            // must never be treated as a completed round.
+                            roundTimedOut = true
+                            run.status = "timeout"
+                            run.ownership.active = false
+                            run.ownership.controller.abort()
+                            host.runtime.revoke(childSessionID, "timeout")
+                        }
                         logger.debug("Failed to read out-of-band worker report", {
                             reason:
                                 reportOutcome.kind === "error"
@@ -2210,7 +2320,16 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
 
             try {
-                const verified = await loadReadyTarget(false)
+                const verifiedOutcome = await loadReadyTarget(true)
+                if (verifiedOutcome.kind === "timeout") {
+                    loadTimedOut = true
+                    stopped = "timeout"
+                    stopDetail = "wall-clock limit reached while verifying the target"
+                    errorText = stopDetail
+                    break
+                }
+                const verified = verifiedOutcome.current
+                loaded = verified
                 after = projectContextTokens(
                     verified.state,
                     verified.messages,
@@ -2286,34 +2405,45 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
         }
     } catch (error: any) {
-        // A target that left this workspace belongs to another plugin process
-        // now, so neither this cleanup save nor the caller may write its state.
-        // The runner can observe the move on its initial load or on any reload.
-        targetMoved = error instanceof OobTargetLocationError
-        errorText = error?.message ?? String(error)
-        logger.warn("Out-of-band compression run failed", { sessionID, error: errorText })
-        if (activeRun) {
-            activeRun.status = "failed"
+        // A load that outlived the absolute deadline is a partial timeout, not
+        // a generic failure: keep whatever was committed and skip persistence.
+        if (error === LOAD_TIMEOUT) {
+            loadTimedOut = true
+            stopped = "timeout"
+            stopDetail = "wall-clock limit reached while loading the target"
+            errorText = stopDetail
+        } else {
+            // A target that left this workspace belongs to another plugin
+            // process now, so neither this cleanup save nor the caller may
+            // write its state. The runner can observe the move on any reload.
+            targetMoved = error instanceof OobTargetLocationError
+            errorText = error?.message ?? String(error)
+            logger.warn("Out-of-band compression run failed", { sessionID, error: errorText })
+            stopped = "failed"
+            stopDetail = targetMoved
+                ? "the target session moved out of this workspace"
+                : "the run failed"
         }
-        stopped = "failed"
-        stopDetail = targetMoved
-            ? "the target session moved out of this workspace"
-            : "the run failed"
     } finally {
         try {
             if (roundTimer) {
                 clearTimeout(roundTimer)
             }
             await disposeActiveWorker(activeRun?.status)
-            // Validate the target location one last time before the cleanup
-            // save. A target that moved, or that could not be validated at all,
-            // must not be persisted by this process: fail closed instead.
-            if (!targetMoved) {
-                const validation = await bounded(host.loadTarget(sessionID))
+            // Never persist after an observed takeover, an unverifiable
+            // target, or a load that already blew the deadline. A read-only
+            // projection is enough to validate location; it must not write.
+            let skipCleanupSave = targetMoved || lockLost || loadTimedOut
+            if (!skipCleanupSave) {
+                const validation = await bounded(host.loadTarget(sessionID, { readOnly: true }))
                 if (validation.kind === "value") {
                     // Validated; the cleanup save below may proceed.
                 } else if (validation.kind === "error") {
+                    // A target that moved, or that cannot be re-validated at
+                    // all, must not be persisted by this process. Rethrow the
+                    // location failure so the caller skips its own persist.
                     targetMoved = true
+                    skipCleanupSave = true
                     if (validation.error instanceof OobTargetLocationError) {
                         logger.warn("Out-of-band target left this workspace during cleanup", {
                             sessionID,
@@ -2325,30 +2455,35 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                         })
                     }
                 } else {
-                    targetMoved = true
+                    loadTimedOut = true
+                    skipCleanupSave = true
                     logger.warn("Timed out re-validating the out-of-band target before cleanup", {
                         sessionID,
                     })
                 }
             }
             const restoreState = loaded?.state ?? input.state
-            // The bypass is internal to this run. The user's manual mode (or
-            // the configured default) is never rewritten by cleanup.
-            restoreState.manualModeBypass = false
-            if (targetMoved) {
-                logger.debug("Skipping state save for a target that left this workspace", {
+            if (skipCleanupSave) {
+                logger.debug("Skipping cleanup state save while the run owns no target", {
                     sessionID,
                 })
             } else {
-                const saveOutcome = await bounded(
-                    saveSessionState(restoreState, logger, undefined, {
-                        ...input.storage,
-                        signal: cleanupAbort.signal,
-                    }),
-                )
+                const savePromise = saveSessionState(restoreState, logger, undefined, {
+                    ...input.storage,
+                    signal: cleanupAbort.signal,
+                    assertOwnership: () => {
+                        if (lockLost) {
+                            throw new OobWriteRevokedError()
+                        }
+                    },
+                })
+                const saveOutcome = await bounded(savePromise)
                 if (saveOutcome.kind === "timeout") {
-                    // Cancel the underlying write rather than merely racing it.
+                    // Cancel the underlying write and wait for it to observe
+                    // cancellation before releasing: a write from this run must
+                    // never commit after the lock moves to another holder.
                     cleanupAbort.abort()
+                    await settleWithinBound(savePromise.catch(() => {}))
                 } else if (saveOutcome.kind === "error") {
                     logger.debug("Failed to persist the restored out-of-band state", {
                         error: String(saveOutcome.error),
@@ -2375,37 +2510,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     }
     if (disposalFailure !== undefined) {
         throw disposalFailure
-    }
-
-    try {
-        const finalOutcome = await bounded(host.loadTarget(sessionID))
-        if (finalOutcome.kind === "timeout") {
-            throw new OobTargetLocationError()
-        }
-        if (finalOutcome.kind === "error") {
-            throw finalOutcome.error
-        }
-        const finalTarget = finalOutcome.value
-        if (finalTarget.state.sessionId === sessionID) {
-            const allMessages = finalTarget.allMessages ?? finalTarget.messages
-            assignMessageRefs(finalTarget.state, allMessages)
-            syncCompressionBlocks(finalTarget.state, logger, allMessages)
-            after = projectContextTokens(
-                finalTarget.state,
-                finalTarget.messages,
-                totalReclaimed,
-            ).projectedContextTokens
-            blocks = finalTarget.state.prune.messages.activeBlockIds.size
-        }
-    } catch (error: any) {
-        // A target that left this workspace after cleanup belongs to another
-        // plugin process. Propagate so the caller skips its own persist.
-        if (error instanceof OobTargetLocationError) {
-            throw error
-        }
-        logger.debug("Failed to compute final out-of-band projection", {
-            error: error?.message ?? String(error),
-        })
     }
 
     const lines = [

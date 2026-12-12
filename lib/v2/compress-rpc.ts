@@ -3,8 +3,10 @@ import { compressPermission } from "../compress-permission"
 import {
     OOB_DEFAULT_INSTRUCTION,
     OOB_WALL_CLOCK_MS,
+    OobPermissionDeniedError,
     OobPersistenceError,
     OobTargetLocationError,
+    OobWriteRevokedError,
     projectContextTokens,
     type OutOfBandAgentInput,
     type OutOfBandResult,
@@ -177,13 +179,29 @@ export interface CompressRpcDeps {
     /** Write-capable loader used by a real run. */
     load: (
         sessionID: string,
-        options: { signal?: AbortSignal },
+        options: {
+            signal?: AbortSignal
+            /**
+             * Publication fence carried into the write-capable loader. It must
+             * fail before any migration/compaction save once the held lock is
+             * no longer owned.
+             */
+            assertOwnership?: () => void
+            /**
+             * Permission resolved on the exact record the loader fetches. The
+             * loader must validate it before initializing or persisting state.
+             */
+            expectedPermission: "ask" | "allow" | "deny"
+        },
     ) => Promise<{ state: SessionState; messages: WithParts[] }>
     /** Read-only loader used by a dry run; must not persist migrated state. */
     loadPlan: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     lock: OobSessionLock
     run: (input: CompressRunInput) => Promise<OutOfBandResult>
-    persist: (state: SessionState, options?: { signal?: AbortSignal }) => Promise<void>
+    persist: (
+        state: SessionState,
+        options?: { signal?: AbortSignal; assertOwnership?: () => void },
+    ) => Promise<void>
     emit: CompressEmit
     onChildSessionCreated: (childSessionID: string) => void
     onChildSessionRemoved: (childSessionID: string) => void
@@ -391,12 +409,27 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         })
 
         let held: OobLockHandle
+        // Keep the acquisition promise so a handle that settles after the
+        // deadline race already returned is released instead of orphaned until
+        // lease recovery.
+        const acquirePromise = Promise.resolve().then(() => deps.lock.tryAcquire(sessionID))
         try {
-            const lockOutcome = await withinDeadline(
-                deps.lock.tryAcquire(sessionID),
-                remainingMs(deadline),
-            )
+            const lockOutcome = await withinDeadline(acquirePromise, remainingMs(deadline))
             if (lockOutcome.kind === "timeout") {
+                // Each acquisition promise has exactly one continuation, so
+                // this releases the late handle once without any shared flag.
+                void acquirePromise.then(
+                    async (late) => {
+                        try {
+                            await late.release()
+                        } catch {
+                            // The late handle may already be gone; nothing to do.
+                        }
+                    },
+                    () => {
+                        // Acquisition failed after the deadline; no handle.
+                    },
+                )
                 throw new Error("lock acquisition timed out")
             }
             if (lockOutcome.kind === "error") {
@@ -423,6 +456,12 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 COMPRESS_PUBLIC_ERRORS.lockFailed,
                 "runFailed",
             )
+        }
+
+        const assertHeld = () => {
+            if (!held.isHeld()) {
+                throw new OobWriteRevokedError()
+            }
         }
 
         try {
@@ -464,9 +503,32 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             let current: { state: SessionState; messages: WithParts[] }
             const loadAbort = new AbortController()
             const loadOutcome = await withinDeadline(
-                deps.load(sessionID, { signal: loadAbort.signal }),
+                deps.load(sessionID, {
+                    signal: loadAbort.signal,
+                    assertOwnership: assertHeld,
+                    expectedPermission: permission,
+                }),
                 remainingMs(deadline),
             )
+            if (
+                loadOutcome.kind === "error" &&
+                loadOutcome.error instanceof OobPermissionDeniedError
+            ) {
+                // The exact record used for initialization revoked permission
+                // (or became a subagent) after the read-only plan. No state was
+                // initialized or saved.
+                const subagent = loadOutcome.error.reason === "subagent"
+                return reportFailure(
+                    deps.emit,
+                    fail,
+                    sessionID,
+                    "permission-denied",
+                    subagent
+                        ? COMPRESS_PUBLIC_ERRORS.subagentDenied
+                        : `Out-of-band compression requires the "allow" compress permission for this session (current: deny).`,
+                    "permissionDenied",
+                )
+            }
             if (loadOutcome.kind !== "value") {
                 // A stalled loader may still save migrated state; cancel it so
                 // nothing commits after the lock is released.
@@ -561,6 +623,19 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 )
             }
 
+            // A failed run (including an observed lock takeover) must never be
+            // persisted by the handler; the runner has already skipped cleanup.
+            if (result.stopped === "failed") {
+                return reportFailure(
+                    deps.emit,
+                    fail,
+                    sessionID,
+                    "run-failed",
+                    COMPRESS_PUBLIC_ERRORS.runFailed,
+                    "runFailed",
+                )
+            }
+
             emitBestEffort(deps.emit, "compressProgress", {
                 sessionID,
                 phase: "persisting",
@@ -568,13 +643,24 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             })
             const persistAbort = new AbortController()
             const persistOutcome = await withinDeadline(
-                deps.persist(current.state, { signal: persistAbort.signal }),
+                deps.persist(current.state, {
+                    signal: persistAbort.signal,
+                    assertOwnership: assertHeld,
+                }),
                 remainingMs(deadline),
             )
             if (persistOutcome.kind !== "value") {
                 // Cancel the underlying write; a bounded await alone would let
                 // a stalled save commit after the lock is released.
                 persistAbort.abort()
+                // A partial timeout/budget result is already computed and
+                // committed by the runner's cleanup save. A final-save timeout
+                // must not replace it with a failure.
+                if (result.stopped !== "completed") {
+                    const partial = resultFor(sessionID, result)
+                    emitBestEffort(deps.emit, "compressResult", partial)
+                    return partial
+                }
                 return reportFailure(
                     deps.emit,
                     fail,

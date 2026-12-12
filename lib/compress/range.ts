@@ -71,12 +71,20 @@ export function createCompressRangeTool(ctx: ToolContext): ReturnType<typeof too
                     ? (toolCtx as unknown as { callID: string }).callID
                     : undefined
 
+            // Out-of-band writers must not touch the shared state object until
+            // the run still owns the lock at commit time. Work against a clone
+            // and publish it only in finalizeSession.
+            ctx.assertOwnership?.()
+            const staged = Boolean(ctx.assertOwnership)
+            const workingState = staged ? structuredClone(ctx.state) : ctx.state
+            const workingCtx: ToolContext = staged ? { ...ctx, state: workingState } : ctx
             const { rawMessages, searchContext } = await prepareSession(
-                ctx,
+                workingCtx,
                 toolCtx,
                 `Compress Range: ${input.topic}`,
             )
-            const resolvedPlans = resolveRanges(input, searchContext, ctx.state)
+            ctx.assertOwnership?.()
+            const resolvedPlans = resolveRanges(input, searchContext, workingState)
             validateNonOverlapping(resolvedPlans)
 
             const notifications: NotificationEntry[] = []
@@ -92,7 +100,7 @@ export function createCompressRangeTool(ctx: ToolContext): ReturnType<typeof too
             for (const plan of resolvedPlans) {
                 const parsedPlaceholders = parseBlockPlaceholders(
                     plan.entry.summary,
-                    ctx.state.idFormat,
+                    workingState.idFormat,
                 )
                 const missingBlockIds = validateSummaryPlaceholders(
                     parsedPlaceholders,
@@ -114,7 +122,7 @@ export function createCompressRangeTool(ctx: ToolContext): ReturnType<typeof too
                     injected.expandedSummary,
                     plan.selection,
                     searchContext,
-                    ctx.state,
+                    workingState,
                     ctx.config.compress.protectUserMessages,
                 )
 
@@ -122,13 +130,13 @@ export function createCompressRangeTool(ctx: ToolContext): ReturnType<typeof too
                     summaryWithUsers,
                     plan.selection,
                     searchContext,
-                    ctx.state,
+                    workingState,
                     ctx.config.compress.protectTags,
                 )
 
                 const summaryWithTools = await appendProtectedTools(
                     ctx.client,
-                    ctx.state,
+                    workingState,
                     ctx.config.experimental.allowSubAgents,
                     summaryWithPromptInfo,
                     plan.selection,
@@ -142,7 +150,7 @@ export function createCompressRangeTool(ctx: ToolContext): ReturnType<typeof too
                     missingBlockIds,
                     searchContext.summaryByBlockId,
                     injected.consumedBlockIds,
-                    ctx.state.idFormat,
+                    workingState.idFormat,
                 )
 
                 preparedPlans.push({
@@ -159,15 +167,17 @@ export function createCompressRangeTool(ctx: ToolContext): ReturnType<typeof too
                     (sum, value) => sum + value,
                     0,
                 )
+                // resolveRanges only requires block IDs present in the search
+                // context, so every required block has a known token count.
                 const blockTokens = preparedPlan.selection.requiredBlockIds.reduce(
                     (sum, blockId) =>
-                        sum + (searchContext.summaryByBlockId.get(blockId)?.summaryTokens ?? 0),
+                        sum + searchContext.summaryByBlockId.get(blockId)!.summaryTokens,
                     0,
                 )
                 const inputTokens = selectedTokens + blockTokens
                 if (inputTokens >= 1000) {
                     const summaryTokens = countTokens(
-                        wrapCompressedSummary(1, preparedPlan.finalSummary, ctx.state.idFormat),
+                        wrapCompressedSummary(1, preparedPlan.finalSummary, workingState.idFormat),
                     )
                     if (summaryTokens >= inputTokens) {
                         throw new Error(
@@ -177,19 +187,19 @@ export function createCompressRangeTool(ctx: ToolContext): ReturnType<typeof too
                 }
             }
 
-            const runId = allocateRunId(ctx.state)
+            const runId = allocateRunId(workingState)
 
             for (const preparedPlan of preparedPlans) {
-                const blockId = allocateBlockId(ctx.state)
+                const blockId = allocateBlockId(workingState)
                 const storedSummary = wrapCompressedSummary(
                     blockId,
                     preparedPlan.finalSummary,
-                    ctx.state.idFormat,
+                    workingState.idFormat,
                 )
                 const summaryTokens = countTokens(storedSummary)
 
                 const applied = applyCompressionState(
-                    ctx.state,
+                    workingState,
                     {
                         topic: input.topic,
                         batchTopic: input.topic,
@@ -218,7 +228,14 @@ export function createCompressRangeTool(ctx: ToolContext): ReturnType<typeof too
                 })
             }
 
-            await finalizeSession(ctx, toolCtx, rawMessages, notifications, input.topic)
+            await finalizeSession(
+                ctx,
+                toolCtx,
+                rawMessages,
+                notifications,
+                input.topic,
+                staged ? workingState : undefined,
+            )
 
             return `Compressed ${totalCompressedMessages} messages into ${COMPRESSED_BLOCK_HEADER}.`
         },

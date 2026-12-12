@@ -1247,7 +1247,7 @@ test("a manual mode toggle while a worker is paused survives the run", async () 
 
     await harness.firstPrompt
     assert.equal(harness.state.manualMode, "active")
-    assert.equal(harness.state.manualModeBypass, true)
+    assert.equal((harness.state as any).manualModeBypass, undefined)
     harness.state.manualMode = false
     harness.resolveWait()
 
@@ -1722,6 +1722,7 @@ test("runOutOfBandAgent refreshes the lock while a run is live", async () => {
 
 test("runOutOfBandAgent stops exactly once when the lock heartbeat reports takeover", async () => {
     const harness = agentLockTarget()
+    const storage = memoryStorage()
     let interrupts = 0
     let releases = 0
     harness.session.interrupt = async () => {
@@ -1762,6 +1763,7 @@ test("runOutOfBandAgent stops exactly once when the lock heartbeat reports takeo
         instruction: "compress",
         lock,
         lockHeartbeatIntervalMs: 1,
+        storage: storage.storage,
     })
 
     assert.equal(result.stopped, "failed")
@@ -1770,6 +1772,7 @@ test("runOutOfBandAgent stops exactly once when the lock heartbeat reports takeo
     assert.equal(harness.counts().prompted, 1)
     assert.equal(interrupts, 1)
     assert.equal(releases, 1)
+    assert.equal(storage.writes.length, 0, "a lost lock must never persist state")
 })
 
 test("keeps the run alive while the lock heartbeat stays held", async () => {
@@ -1805,7 +1808,7 @@ test("keeps the run alive while the lock heartbeat stays held", async () => {
     assert.ok(beats >= 1)
 })
 
-test("stops the run when the lock is lost even if interrupting the child fails", async () => {
+test("fails closed when the lock is lost and the child cannot be disposed", async () => {
     const harness = agentLockTarget()
     let interrupts = 0
     harness.session.interrupt = async () => {
@@ -1814,19 +1817,20 @@ test("stops the run when the lock is lost even if interrupting the child fails",
     }
     const lock = scriptedLock(async () => false)
 
-    const result = await runOutOfBandAgent({
-        session: harness.session as any,
-        host: harness.host,
-        state: harness.state,
-        messages: harness.messages,
-        sessionID: harness.sessionID,
-        directory: "/tmp/project",
-        instruction: "compress",
-        lock,
-        lockHeartbeatIntervalMs: 1,
-    })
-
-    assert.equal(result.stopped, "failed")
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: harness.session as any,
+            host: harness.host,
+            state: harness.state,
+            messages: harness.messages,
+            sessionID: harness.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            lock,
+            lockHeartbeatIntervalMs: 1,
+        }),
+        (error: unknown) => error instanceof OobChildDisposalError,
+    )
     assert.equal(interrupts, 1)
 })
 
@@ -2323,6 +2327,7 @@ test("a timed-out round without an interrupt hook still returns", async () => {
             },
         ),
         storage: memoryStorage().storage,
+        removeChild: async () => {},
         suppressSyntheticNotice: true,
     })
 
@@ -2331,7 +2336,7 @@ test("a timed-out round without an interrupt hook still returns", async () => {
     assert.equal(calls.releases, 1)
 })
 
-test("a stalled interrupt cannot prevent a timed-out round from returning", async () => {
+test("a stalled disposal fails the run closed and still releases the lock", async () => {
     const sessionID = "ses_oob_stalled_interrupt"
     const state = createSessionState("compact")
     state.sessionId = sessionID
@@ -2359,31 +2364,31 @@ test("a stalled interrupt cannot prevent a timed-out round from returning", asyn
         timer = setTimeout(() => reject(new Error("stalled interrupt stranded the run")), 500)
     })
     try {
-        const result = await Promise.race([
-            runOutOfBandAgent({
-                session: session as any,
-                host,
-                state,
-                messages: [],
-                sessionID,
-                directory: "/tmp/project",
-                instruction: "compress",
-                timeoutMs: 15,
-                cleanupTimeoutMs: 10,
-                lock: scriptedLock(
-                    async () => true,
-                    () => {
-                        calls.releases += 1
-                    },
-                ),
-                storage: memoryStorage().storage,
-                suppressSyntheticNotice: true,
-            }),
-            guard,
-        ])
-
-        assert.equal(result.stopped, "timeout")
-        assert.equal(result.rounds, 1)
+        await assert.rejects(
+            Promise.race([
+                runOutOfBandAgent({
+                    session: session as any,
+                    host,
+                    state,
+                    messages: [],
+                    sessionID,
+                    directory: "/tmp/project",
+                    instruction: "compress",
+                    timeoutMs: 15,
+                    cleanupTimeoutMs: 10,
+                    lock: scriptedLock(
+                        async () => true,
+                        () => {
+                            calls.releases += 1
+                        },
+                    ),
+                    storage: memoryStorage().storage,
+                    suppressSyntheticNotice: true,
+                }),
+                guard,
+            ]),
+            (error: unknown) => error instanceof OobChildDisposalError,
+        )
         assert.equal(calls.interrupts, 1)
         assert.equal(calls.releases, 1)
     } finally {
@@ -2391,7 +2396,7 @@ test("a stalled interrupt cannot prevent a timed-out round from returning", asyn
     }
 })
 
-test("a stalled child removal cannot strand a completed run", async () => {
+test("a stalled child removal fails the run closed and releases the lock", async () => {
     const sessionID = "ses_oob_stalled_remove"
     const state = createSessionState("compact")
     state.sessionId = sessionID
@@ -2406,30 +2411,32 @@ test("a stalled child removal cannot strand a completed run", async () => {
     }
     const session = stalledSession()
 
-    const result = await runOutOfBandAgent({
-        session: session as any,
-        host,
-        state,
-        messages: [],
-        sessionID,
-        directory: "/tmp/project",
-        instruction: "compress",
-        cleanupTimeoutMs: 10,
-        lock: scriptedLock(
-            async () => true,
-            () => {
-                calls.releases += 1
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: session as any,
+            host,
+            state,
+            messages: [],
+            sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            cleanupTimeoutMs: 10,
+            lock: scriptedLock(
+                async () => true,
+                () => {
+                    calls.releases += 1
+                },
+            ),
+            storage: memoryStorage().storage,
+            removeChild: () => {
+                calls.removes += 1
+                return new Promise(() => {})
             },
-        ),
-        storage: memoryStorage().storage,
-        removeChild: () => {
-            calls.removes += 1
-            return new Promise(() => {})
-        },
-        suppressSyntheticNotice: true,
-    })
+            suppressSyntheticNotice: true,
+        }),
+        (error: unknown) => error instanceof OobChildDisposalError,
+    )
 
-    assert.equal(result.stopped, "completed")
     assert.equal(calls.removes, 1)
     assert.equal(calls.releases, 1)
 })
@@ -2482,6 +2489,102 @@ test("block replacement and raw-range finalize keep manual mode off", async () =
 
     assert.equal(state.manualMode, false)
     assert.equal(JSON.parse(storage.files.get(stateFile)!).manualMode, false)
+})
+
+test("an ordinary compress stays blocked during and after a suspended authorized write", async () => {
+    const { prepareSession, finalizeSession } = await import("../lib/compress/pipeline")
+    const sessionID = "ses_oob_bypass_scope"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    state.manualMode = "active"
+    const messages = [message("m1", "user", 1, "hello"), message("m2", "assistant", 2, "done")]
+    assignMessageRefs(state, messages)
+    const baseConfig = commandConfig("allow")
+    const config = {
+        ...baseConfig,
+        compress: {
+            ...baseConfig.compress,
+            protectUserMessages: false,
+            protectTags: false,
+            protectedTools: [],
+        },
+        strategies: {
+            deduplication: { enabled: false, protectedTools: [] },
+            purgeErrors: { enabled: false, protectedTools: [] },
+        },
+        experimental: { allowSubAgents: false },
+        protectedFilePatterns: [],
+        manualMode: { enabled: true, automaticStrategies: true },
+        pruneNotification: "off",
+    }
+    const testLogger = logger()
+    const client = {
+        session: { get: async () => ({ data: null }) },
+        tui: { showToast: async () => {} },
+    }
+    const baseCtx = {
+        client,
+        state,
+        logger: testLogger,
+        config,
+        prompts: {
+            reload() {},
+            getRuntimePrompts() {
+                return {}
+            },
+        },
+        storage: memoryStorage().storage,
+    } as any
+    const toolCtx = { sessionID, metadata: () => {}, ask: async () => {} }
+    const ordinary = () => prepareSession(baseCtx, toolCtx, "ordinary compress")
+
+    await assert.rejects(ordinary(), /Manual mode/)
+
+    let releaseWrite: () => void = () => {}
+    const writeGate = new Promise<void>((resolve) => {
+        releaseWrite = resolve
+    })
+    let entered: () => void = () => {}
+    const enteredWrite = new Promise<void>((resolve) => {
+        entered = resolve
+    })
+    const authorized = prepareSession(
+        {
+            ...baseCtx,
+            manualModeBypass: true,
+            fetchSessionMessages: async () => {
+                entered()
+                await writeGate
+                return messages
+            },
+        },
+        toolCtx,
+        "authorized range write",
+    )
+
+    await enteredWrite
+    await assert.rejects(ordinary(), /Manual mode/, "the bypass must not leak to a concurrent tool")
+    releaseWrite()
+    const prepared = await authorized
+    await assert.rejects(ordinary(), /Manual mode/, "the bypass must end with its invocation")
+
+    await assert.rejects(ordinary(), /Manual mode/)
+    assert.equal((state as any).manualModeBypass, undefined)
+    assert.equal(state.manualMode, "active")
+    await finalizeSession(
+        {
+            ...baseCtx,
+            assertOwnership: () => {},
+            validateTarget: async () => {},
+        },
+        toolCtx,
+        prepared.rawMessages,
+        [],
+        "authorized range write",
+    )
+    // Finalizing the authorized write must not re-enable ordinary compression.
+    await assert.rejects(ordinary(), /Manual mode/)
 })
 
 test("a block replacement persistence failure is surfaced", async () => {
@@ -2617,36 +2720,104 @@ test("a stalled cleanup validation fails closed without saving", async () => {
         return { state: target.state, messages: [] }
     }
 
-    await assert.rejects(
-        runOutOfBandAgent({
-            session: target.session as any,
-            host: target.host,
-            state: target.state,
-            messages: [],
-            sessionID: target.sessionID,
-            directory: "/tmp/project",
-            instruction: "compress",
-            cleanupTimeoutMs: 10,
-            lock: scriptedLock(async () => true),
-            storage: storage.storage,
-            suppressSyntheticNotice: true,
-        }),
-        (error: unknown) => error instanceof OobTargetLocationError,
-    )
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+    assert.equal(result.stopped, "completed")
     assert.equal(loads, 4, "cleanup must stop after the bounded validation")
     assert.equal(storage.writes.length, 0, "an unvalidated target must not be saved")
 })
 
-test("a stalled final projection fails closed after the cleanup save", async () => {
+test("a stalled pre-round reload returns a timeout partial without saving", async () => {
     const storage = memoryStorage()
     let loads = 0
     const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
     target.host.loadTarget = async () => {
         loads += 1
-        if (loads === 5) return new Promise(() => {})
+        if (loads === 2) return new Promise(() => {})
         return { state: target.state, messages: [] }
     }
 
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 20,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.rounds, 0)
+    assert.equal(loads, 2)
+    assert.equal(storage.writes.length, 0)
+})
+
+test("a write-capable reload after lock loss is revoked before publishing", async () => {
+    const harness = agentLockTarget()
+    const storage = memoryStorage()
+    let resolveLost: () => void = () => {}
+    const lost = new Promise<void>((resolve) => {
+        resolveLost = resolve
+    })
+    harness.host.loadTarget = async (_sessionID, options) => {
+        await lost
+        // Let the heartbeat's stopForLostLock continuation observe the signal
+        // before the write-capable load checks ownership.
+        await new Promise((resolve) => setImmediate(resolve))
+        options?.assertOwnership?.()
+        return { state: harness.state, messages: harness.messages }
+    }
+    let releases = 0
+    const lock = scriptedLock(
+        async () => {
+            resolveLost()
+            return false
+        },
+        () => {
+            releases += 1
+        },
+    )
+
+    const result = await runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+        storage: storage.storage,
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(releases, 1)
+    assert.equal(storage.writes.length, 0)
+})
+
+test("a non-error target load failure is reported without leaking raw text", async () => {
+    const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
+    target.host.loadTarget = async () => {
+        throw "plain load failure"
+    }
     await assert.rejects(
         runOutOfBandAgent({
             session: target.session as any,
@@ -2658,22 +2829,128 @@ test("a stalled final projection fails closed after the cleanup save", async () 
             instruction: "compress",
             cleanupTimeoutMs: 10,
             lock: scriptedLock(async () => true),
-            storage: storage.storage,
+            storage: memoryStorage().storage,
             suppressSyntheticNotice: true,
         }),
         (error: unknown) => error instanceof OobTargetLocationError,
     )
-    assert.equal(loads, 5)
-    assert.equal(storage.writes.length, 1, "the cleanup save still ran")
 })
 
-test("a generic final projection failure keeps the partial result", async () => {
+test("a pre-round reload that revokes permission fails the run", async () => {
+    const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
+    const denyState = createSessionState("compact")
+    denyState.sessionId = target.sessionID
+    denyState.compressPermission = "deny"
+    let loads = 0
+    target.host.loadTarget = async () => {
+        loads += 1
+        return { state: loads === 2 ? denyState : target.state, messages: [] }
+    }
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: memoryStorage().storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(loads, 3, "pre-round reload plus the read-only cleanup validation")
+})
+
+test("a lock takeover during the cleanup save fence prevents the commit", async () => {
+    const sessionID = "ses_oob_cleanup_fence"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    let resolveDirStarted: () => void = () => {}
+    const dirStarted = new Promise<void>((resolve) => {
+        resolveDirStarted = resolve
+    })
+    let resolveLost: () => void = () => {}
+    const lost = new Promise<void>((resolve) => {
+        resolveLost = resolve
+    })
+    let resolveDirGate: () => void = () => {}
+    const dirGate = new Promise<void>((resolve) => {
+        resolveDirGate = resolve
+    })
+    let writeCalls = 0
+    let releases = 0
+    const storage: StorageOptions = {
+        baseDir: "/mem/fence",
+        throwOnError: true,
+        io: {
+            existsSync: () => false,
+            mkdir: async () => {
+                resolveDirStarted()
+                await dirGate
+            },
+            readFile: async () => "",
+            writeFile: async () => {
+                writeCalls += 1
+            },
+            readdir: async () => [],
+        },
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const lock = scriptedLock(
+        async () => {
+            await dirStarted
+            resolveLost()
+            return false
+        },
+        () => {
+            releases += 1
+        },
+    )
+
+    const run = runOutOfBandAgent({
+        session: stalledSession() as any,
+        host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 200,
+        lock,
+        lockHeartbeatIntervalMs: 1,
+        storage,
+        suppressSyntheticNotice: true,
+    })
+
+    await dirStarted
+    await lost
+    await new Promise((resolve) => setImmediate(resolve))
+    resolveDirGate()
+    const result = await run
+
+    assert.equal(result.stopped, "completed")
+    assert.equal(writeCalls, 0, "the fenced write must never reach the filesystem")
+    assert.equal(releases, 1)
+})
+
+test("a stalled verification reload after a round returns a timeout partial without saving", async () => {
     const storage = memoryStorage()
     let loads = 0
     const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
     target.host.loadTarget = async () => {
         loads += 1
-        if (loads === 5) throw new Error("transient projection read failure")
+        if (loads === 3) return new Promise(() => {})
         return { state: target.state, messages: [] }
     }
 
@@ -2691,8 +2968,37 @@ test("a generic final projection failure keeps the partial result", async () => 
         suppressSyntheticNotice: true,
     })
 
-    assert.equal(result.stopped, "completed")
-    assert.equal(loads, 5)
+    assert.equal(result.stopped, "timeout")
+    assert.equal(loads, 3)
+    assert.equal(storage.writes.length, 0, "a deadlined reload must not be saved")
+})
+
+test("a generic verification failure keeps the partial result and saves cleanup state", async () => {
+    const storage = memoryStorage()
+    let loads = 0
+    const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
+    target.host.loadTarget = async () => {
+        loads += 1
+        if (loads === 3) throw new Error("transient projection read failure")
+        return { state: target.state, messages: [] }
+    }
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(loads, 4, "verification plus the read-only cleanup validation")
     assert.equal(storage.writes.length, 1)
 })
 
@@ -2761,23 +3067,57 @@ test("the block replacement tool records a persistence failure on the run", asyn
     assert.ok(run.persistenceError instanceof Error)
 })
 
-test("a run without a child disposal adapter still completes an active worker", async () => {
+test("a run without any child disposal capability fails closed before creating a child", async () => {
     const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
     target.host.loadTarget = async () => ({ state: target.state, messages: [] })
+    target.session.interrupt = undefined
+    let creates = 0
+    target.session.create = (async () => {
+        creates += 1
+        return { id: "child-should-not-exist" }
+    }) as any
     const storage = memoryStorage()
-    const result = await runOutOfBandAgent({
-        session: target.session as any,
-        host: target.host,
-        state: target.state,
-        messages: [],
-        sessionID: target.sessionID,
-        directory: "/tmp/project",
-        instruction: "compress",
-        lock: scriptedLock(async () => true),
-        storage: storage.storage,
-        suppressSyntheticNotice: true,
-    })
-    assert.equal(result.stopped, "completed")
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: target.session as any,
+            host: target.host,
+            state: target.state,
+            messages: [],
+            sessionID: target.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            lock: scriptedLock(async () => true),
+            storage: storage.storage,
+            suppressSyntheticNotice: true,
+        }),
+        (error: unknown) => error instanceof OobChildDisposalError,
+    )
+    assert.equal(creates, 0, "no child may be created without a disposal capability")
+    assert.equal(storage.writes.length, 0)
+})
+
+test("a failing disposal of an active child fails the run closed", async () => {
+    const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
+    target.host.loadTarget = async () => ({ state: target.state, messages: [] })
+    target.session.interrupt = async () => {
+        throw new Error("cannot dispose")
+    }
+    const storage = memoryStorage()
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: target.session as any,
+            host: target.host,
+            state: target.state,
+            messages: [],
+            sessionID: target.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            lock: scriptedLock(async () => true),
+            storage: storage.storage,
+            suppressSyntheticNotice: true,
+        }),
+        (error: unknown) => error instanceof OobChildDisposalError,
+    )
 })
 
 async function runLateChild(created: unknown, onChildSessionRemoved?: (id: string) => void) {
@@ -2854,6 +3194,66 @@ test("a late child without an id is ignored", async () => {
     const calls = await runLateChild({})
     assert.equal(calls.revokes, 0)
     assert.equal(calls.removes, 0)
+})
+
+test("a late child that cannot be disposed fails the run closed", async () => {
+    const sessionID = "ses_oob_late_disposal_failure"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    let releaseCreate: () => void = () => {}
+    const createGate = new Promise<void>((resolve) => {
+        releaseCreate = resolve
+    })
+    let resolveCreateStarted: () => void = () => {}
+    const createStarted = new Promise<void>((resolve) => {
+        resolveCreateStarted = resolve
+    })
+    let revokes = 0
+    const runtime = createOutOfBandRuntime()
+    const originalRevoke = runtime.revoke.bind(runtime)
+    runtime.revoke = (childSessionID, status) => {
+        revokes += 1
+        originalRevoke(childSessionID, status)
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime,
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        async create() {
+            resolveCreateStarted()
+            await createGate
+            return { id: "child-late-disposal-failure" }
+        },
+    })
+
+    const run = runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 10,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: memoryStorage().storage,
+        removeChild: async () => {
+            throw new Error("cannot dispose late child")
+        },
+        suppressSyntheticNotice: true,
+    })
+
+    await createStarted
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    releaseCreate()
+    await assert.rejects(run, (error: unknown) => error instanceof OobChildDisposalError)
+    assert.equal(revokes, 1)
 })
 
 test("prepareSession blocks a compress while manual mode is active", async () => {
@@ -3070,7 +3470,7 @@ test("a stalled worker report is bounded by the remaining budget", async () => {
             }),
             guard,
         ])
-        assert.equal(result.stopped, "completed")
+        assert.equal(result.stopped, "timeout", "an unread report must not be reported completed")
         assert.equal(calls.reports, 2)
         assert.equal(calls.releases, 1)
     } finally {
@@ -3078,7 +3478,7 @@ test("a stalled worker report is bounded by the remaining budget", async () => {
     }
 })
 
-test("a late child without a disposal adapter fails closed", async () => {
+test("a late child is disposed through the session interrupt fallback", async () => {
     const sessionID = "ses_oob_late_child_no_adapter"
     const state = createSessionState("compact")
     state.sessionId = sessionID
@@ -3098,11 +3498,15 @@ test("a late child without a disposal adapter fails closed", async () => {
         loadTarget: async () => ({ state, messages: [] }),
         legacyFor: () => ({ execute: async () => "" }),
     }
+    let interrupts = 0
     const session = stalledSession({
         async create() {
             resolveCreateStarted()
             await createGate
             return { id: "child-late-no-adapter" }
+        },
+        async interrupt() {
+            interrupts += 1
         },
     })
 
@@ -3124,7 +3528,9 @@ test("a late child without a disposal adapter fails closed", async () => {
     await createStarted
     await new Promise((resolve) => setTimeout(resolve, 20))
     releaseCreate()
-    await assert.rejects(run, (error: unknown) => error instanceof OobChildDisposalError)
+    const result = await run
+    assert.equal(result.stopped, "timeout")
+    assert.equal(interrupts, 1, "the late child must be disposed via interrupt")
 })
 
 test("a stalled cleanup save is cancelled instead of overwriting a later holder", async () => {
@@ -3182,17 +3588,43 @@ test("a stalled cleanup save is cancelled instead of overwriting a later holder"
     assert.equal(cleanupSignal?.aborted, true, "the cleanup write must be cancelled")
 })
 
-test("a suspended write cannot commit after its run loses ownership", async () => {
+test("a gated write cannot commit after a second real acquisition takes the lock", async () => {
     const { state, messages, block } = buildActiveBlockState("old summary ".repeat(60))
     state.sessionId = "ses_oob_ownership"
     state.compressPermission = "allow"
     const stateFile = join("/mem/ownership", "ses_oob_ownership.json")
     const files = new Map<string, string>()
-    const ownership: OobRunOwnership = {
-        runId: "run-ownership",
-        active: true,
-        controller: new AbortController(),
+
+    // A real injected lock: one holder at a time, and the test can drop the
+    // lease to model takeover without calling release on the old handle.
+    let current: object | undefined
+    const lock: OobSessionLock = {
+        directory: "/mem/locks",
+        async tryAcquire(sessionID) {
+            if (current) throw new Error("already held")
+            const token = {}
+            current = token
+            return {
+                sessionID,
+                lockPath: `/mem/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-ownership",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => current === token,
+                heartbeat: async () => current === token,
+                async release() {
+                    if (current === token) current = undefined
+                },
+            }
+        },
     }
+    const handleA = await lock.tryAcquire(state.sessionId)
+    const controllerA = new AbortController()
     let firstWriteStarted: () => void = () => {}
     const started = new Promise<void>((resolve) => {
         firstWriteStarted = resolve
@@ -3201,24 +3633,30 @@ test("a suspended write cannot commit after its run loses ownership", async () =
     const gate = new Promise<void>((resolve) => {
         releaseGate = resolve
     })
+    let writes = 0
     const storage: StorageOptions = {
         baseDir: "/mem/ownership",
         throwOnError: true,
-        signal: ownership.controller.signal,
+        signal: controllerA.signal,
         io: {
             existsSync: (path) => files.has(path),
             mkdir: async () => {},
             readFile: async (path) => files.get(path) ?? "",
             writeFile: async (path, content, _encoding, options) => {
-                firstWriteStarted()
-                await Promise.race([
-                    gate,
-                    new Promise<void>((resolve) => {
-                        options?.signal?.addEventListener("abort", () => resolve(), { once: true })
-                    }),
-                ])
-                if (options?.signal?.aborted) {
-                    throw new Error("write aborted")
+                writes += 1
+                if (writes === 1) {
+                    firstWriteStarted()
+                    await Promise.race([
+                        gate,
+                        new Promise<void>((resolve) => {
+                            options?.signal?.addEventListener("abort", () => resolve(), {
+                                once: true,
+                            })
+                        }),
+                    ])
+                    if (options?.signal?.aborted) {
+                        throw new Error("write aborted")
+                    }
                 }
                 files.set(path, content)
             },
@@ -3234,20 +3672,32 @@ test("a suspended write cannot commit after its run loses ownership", async () =
         expectedSummary: block.summary,
         storage,
         assertOwnership: () => {
-            if (!ownership.active) throw new OobWriteRevokedError()
+            if (!handleA.isHeld()) throw new OobWriteRevokedError()
         },
     })
 
     await started
-    // Simulate the run timing out, its lock moving to a second holder, and the
-    // new holder committing first.
-    ownership.active = false
-    ownership.controller.abort()
-    files.set(stateFile, "second-holder")
-    releaseGate()
+    // The lease is taken over: the second holder acquires through the same
+    // injected lock and commits first while A's write is still suspended.
+    current = undefined
+    const handleB = await lock.tryAcquire(state.sessionId)
+    controllerA.abort()
+    const stateB = structuredClone(state)
+    stateB.prune.messages.blocksById.get(block.blockId)!.summary = "second holder summary"
+    await saveSessionState(stateB, logger(), undefined, {
+        ...storage,
+        signal: undefined,
+        assertOwnership: () => {
+            if (!handleB.isHeld()) throw new OobWriteRevokedError()
+        },
+    })
+    const secondHolderContent = files.get(stateFile)
+    assert.ok(secondHolderContent)
 
+    releaseGate()
     await assert.rejects(write, (error: unknown) => error instanceof OobWriteRevokedError)
-    assert.equal(files.get(stateFile), "second-holder", "the old write must not overwrite")
+    assert.equal(files.get(stateFile), secondHolderContent, "the old write must not overwrite")
+    await handleB.release()
 })
 
 test("persisting the bypass marker preserves a configured manual default", async () => {

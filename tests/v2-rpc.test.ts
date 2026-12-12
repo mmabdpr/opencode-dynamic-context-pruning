@@ -15,7 +15,11 @@ import type {
     OobRun,
     OobRunOwnership,
 } from "../lib/compress/oob"
-import { createOutOfBandRuntime, runOutOfBandAgent } from "../lib/compress/oob"
+import {
+    OobPermissionDeniedError,
+    createOutOfBandRuntime,
+    runOutOfBandAgent,
+} from "../lib/compress/oob"
 import { OobLockedError, type OobLockHandle, type OobSessionLock } from "../lib/compress/oob-lock"
 import {
     createSessionState,
@@ -757,6 +761,75 @@ test("a permission revoked at the write-capable reload is denied defensively", a
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "permission-denied")
 })
 
+test("a lock acquired after the deadline is released exactly once", async () => {
+    const calls: LockCalls = { acquire: 0, release: 0, heartbeat: 0, held: true }
+    const late = lockHandle(calls)
+    let resolveAcquire: (handle: OobLockHandle) => void = () => {}
+    const acquisition = new Promise<OobLockHandle>((resolve) => {
+        resolveAcquire = resolve
+    })
+    const h = harness({ tryAcquire: () => acquisition })
+    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.release, 0, "no handle existed at timeout")
+
+    // The acquisition only settles after the caller already returned.
+    resolveAcquire(late)
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(calls.release, 1, "the late handle must be released exactly once")
+})
+
+test("a late-acquired handle whose release throws is ignored", async () => {
+    let releaseAttempts = 0
+    let resolveAcquire: (handle: OobLockHandle) => void = () => {}
+    const acquisition = new Promise<OobLockHandle>((resolve) => {
+        resolveAcquire = resolve
+    })
+    const h = harness({ tryAcquire: () => acquisition })
+    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
+    assert.equal(failureType(output), "runFailed")
+
+    resolveAcquire({
+        sessionID: SESSION_ID,
+        lockPath: `/locks/${SESSION_ID}.lock`,
+        metadata: {
+            sessionID: SESSION_ID,
+            runId: "late",
+            pid: 1,
+            hostname: "host",
+            startedAt: 1,
+            heartbeatAt: 1,
+        },
+        isHeld: () => true,
+        heartbeat: async () => true,
+        release: async () => {
+            releaseAttempts += 1
+            throw new Error("handle already gone")
+        },
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(releaseAttempts, 1)
+})
+
+test("a late lock acquisition failure after the deadline is ignored", async () => {
+    let rejectAcquire: (error: unknown) => void = () => {}
+    const acquisition = new Promise<OobLockHandle>((_, reject) => {
+        rejectAcquire = reject
+    })
+    const h = harness({ tryAcquire: () => acquisition })
+    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
+    assert.equal(failureType(output), "runFailed")
+
+    rejectAcquire(new Error("acquisition failed late"))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(h.lockCalls.release, 0)
+})
+
 test("an unexpected lock acquisition error fails the request", async () => {
     const h = harness({
         tryAcquire: async () => {
@@ -849,7 +922,7 @@ test("timeout and budget return partial results instead of errors", async () => 
     assert.equal(output.stopped, "timeout")
     assert.equal(output.rounds, 1)
     assert.equal(sessionCalls.prompts, 1)
-    assert.equal(sessionCalls.interrupts, 1)
+    assert.equal(sessionCalls.removals, 1, "disposal owns the single interrupt")
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.calls.persist, 1)
@@ -1818,6 +1891,57 @@ test("a target that moves before the runner reload fails without saving either s
     }
 })
 
+test("a stalled runner target load returns a timeout partial and releases the lock", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_stalled_runner_load"
+    const record = {
+        id: sessionID,
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+        location: { directory, workspaceID: "ws-1" },
+        permissions: [],
+    }
+    let stalled = false
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([[sessionID, record]]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        getSession: (id, attempt) => {
+            if (id !== sessionID) return record
+            // 0-2 are handler plans, 3-4 the handler's write load, 5 the
+            // runner's initial target load, and 6 the first pre-round reload.
+            if (attempt === 6) {
+                stalled = true
+                return new Promise(() => {}) as any
+            }
+            return record
+        },
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const output = (await h.handlers.compress!(
+            { sessionID, timeoutMinutes: 0.001 },
+            rpcCallContext(),
+        )) as CompressResult
+
+        assert.equal(stalled, true, "the runner's pre-round reload must be the stalled read")
+        assert.equal(failureType(output), undefined, JSON.stringify(output))
+        assert.equal(output.stopped, "timeout", "the partial result must survive the stall")
+        assert.equal(h.created.length, 0, "no worker may start before the target loads")
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+    } finally {
+        await cleanup?.()
+    }
+})
+
 /**
  * Runs the registered handler against a real in-memory target whose lookup
  * changes after a fixed number of reads: `movedAt` relocates it out of the
@@ -1921,17 +2045,21 @@ test("a target that moves during cleanup validation fails without saving", async
         assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
         assert.equal(h.lockCalls.acquire, 1)
         assert.equal(h.lockCalls.release, 1)
-        assert.equal(h.memory.writes.length, writesBefore)
+        assert.equal(
+            h.memory.writes.length,
+            writesBefore,
+            JSON.stringify({ attempts: h.attempts, output, writes: h.memory.writes.length }),
+        )
         assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
     } finally {
         await cleanup?.()
     }
 })
 
-test("a target that moves after cleanup persistence fails the request without a second save", async () => {
+test("a successful run does not reload the target after the lock is released", async () => {
     process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
-    const sessionID = "ses_rpc_final_projection_move"
-    const h = lateTargetHarness({ sessionID, movedAt: 10 })
+    const sessionID = "ses_rpc_no_post_release_projection"
+    const h = lateTargetHarness({ sessionID })
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
         lock: h.lock,
@@ -1939,18 +2067,22 @@ test("a target that moves after cleanup persistence fails the request without a 
     })
     try {
         const writesBefore = h.memory.writes.length
-        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+        const output = (await h.handlers.compress!(
+            { sessionID },
+            rpcCallContext(),
+        )) as CompressResult
 
-        assert.ok(h.attempts.includes(10), "the final projection must observe the move")
+        assert.equal(failureType(output), undefined)
+        assert.equal(output.stopped, "completed")
         assert.equal(h.created.length, 1)
         assert.deepEqual(h.removed, h.created)
-        assert.equal(output.type, "runFailed")
-        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
         assert.equal(h.lockCalls.acquire, 1)
         assert.equal(h.lockCalls.release, 1)
-        // Only the runner cleanup save ran; the handler must not persist after
-        // learning the target left the workspace.
-        assert.equal(h.memory.writes.length, writesBefore + 1)
+        // The runner validates once during cleanup (attempt 9) and the handler
+        // saves; there is no post-release projection load (attempt 10).
+        assert.ok(h.attempts.includes(9))
+        assert.ok(!h.attempts.includes(10), "no load may run after lock release")
+        assert.equal(h.memory.writes.length, writesBefore + 2)
         assert.ok(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)))
     } finally {
         await cleanup?.()
@@ -2502,7 +2634,60 @@ test("the registered command dispatch runs OOB through the same session adapter"
     }
 })
 
-test("permission changing between planning and the lock performs zero writes", async () => {
+test("a subagent discovered on the write-capable record is denied without writes", async () => {
+    const h = harness({
+        load: async () => {
+            throw new OobPermissionDeniedError("subagent")
+        },
+    })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "permissionDenied")
+    assert.equal((output as { message: string }).message, COMPRESS_PUBLIC_ERRORS.subagentDenied)
+    assert.equal(h.calls.persist, 0)
+    assert.equal(h.calls.run, 0)
+    assert.equal(h.lockCalls.release, 1)
+})
+
+test("a run that reports failed is not persisted and surfaces runFailed", async () => {
+    const h = harness({ run: async () => result({ stopped: "failed" }) })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal(h.calls.persist, 0, "a failed run must not be persisted")
+    assert.equal(h.lockCalls.release, 1)
+})
+
+test("a lost held lock rejects the final save without reporting success", async () => {
+    const h = harness({
+        persist: async (_state, options) => {
+            options?.assertOwnership?.()
+        },
+    })
+    h.lockCalls.held = false
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal((output as { message: string }).message, COMPRESS_PUBLIC_ERRORS.persistFailed)
+    assert.equal(h.calls.persist, 1)
+    assert.equal(h.lockCalls.release, 1)
+})
+
+test("a final save timeout keeps a timeout partial result", async () => {
+    const h = harness({
+        run: async () => result({ stopped: "timeout", after: 55 }),
+        persist: () => new Promise(() => {}),
+    })
+    const output = (await h.handler(input({ timeoutMinutes: 0.001 }), failWith)) as CompressResult
+
+    assert.equal(failureType(output), undefined)
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.after, 55)
+    assert.equal(h.calls.persist, 1)
+    assert.equal(h.lockCalls.release, 1)
+})
+
+test("permission revoked on the write-capable record performs zero writes", async () => {
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
     const sessionID = "ses_rpc_permission_changed"
     const allow = {
@@ -2523,7 +2708,9 @@ test("permission changing between planning and the lock performs zero writes", a
         entries: () => [],
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
         config: memoryConfig(),
-        getSession: (id, attempt) => (id === sessionID && attempt >= 2 ? deny : allow),
+        // Attempt 0-2 are the preflight/locked plans; attempt 3 is the exact
+        // record the write-capable loader will initialize from.
+        getSession: (id, attempt) => (id === sessionID && attempt >= 3 ? deny : allow),
     })
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
@@ -2535,7 +2722,50 @@ test("permission changing between planning and the lock performs zero writes", a
 
         assert.equal(output.type, "permissionDenied")
         assert.equal(h.created.length, 0, "no worker may start")
-        assert.deepEqual(h.memory.writes, [], "the write-capable loader must never run")
+        assert.deepEqual(
+            h.memory.writes,
+            [],
+            "the exact record's permission must be resolved before any state write",
+        )
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a target that becomes a subagent on the write-capable record is denied before writes", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const sessionID = "ses_rpc_subagent_changed"
+    const allow = {
+        id: sessionID,
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+        location: { directory, workspaceID: "ws-1" },
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    }
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([[sessionID, allow]]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+        getSession: (id, attempt) =>
+            id === sessionID && attempt >= 3 ? { ...allow, parentID: "ses_parent" } : allow,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.equal(output.type, "permissionDenied")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.subagentDenied)
+        assert.equal(h.created.length, 0)
+        assert.deepEqual(h.memory.writes, [], "eligibility must be resolved before any write")
         assert.equal(h.lockCalls.acquire, 1)
         assert.equal(h.lockCalls.release, 1)
     } finally {

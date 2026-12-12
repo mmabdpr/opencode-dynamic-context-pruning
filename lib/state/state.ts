@@ -71,7 +71,6 @@ export function createSessionState(idFormat: IdFormat = "xml"): SessionState {
         sessionId: null,
         isSubAgent: false,
         manualMode: false,
-        manualModeBypass: false,
         compressPermission: undefined,
         pendingManualTrigger: null,
         prune: {
@@ -110,7 +109,6 @@ export function resetSessionState(state: SessionState): void {
     state.sessionId = null
     state.isSubAgent = false
     state.manualMode = false
-    state.manualModeBypass = false
     state.compressPermission = undefined
     state.pendingManualTrigger = null
     state.prune = {
