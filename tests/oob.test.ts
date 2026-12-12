@@ -1316,12 +1316,18 @@ test("stops before the first round when the lock is lost during the initial load
         lockHeartbeatIntervalMs: 1,
     })
 
-    await firstBeat
-    await new Promise((resolve) => setTimeout(resolve, 5))
-    releaseLoad()
-    const result = await run
-    assert.equal(result.stopped, "failed")
-    assert.equal(harness.counts().created, 0)
+    // The production heartbeat timer is unref'd; keep the loop alive like a real run does.
+    const keepAlive = setInterval(() => {}, 5)
+    try {
+        await firstBeat
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        releaseLoad()
+        const result = await run
+        assert.equal(result.stopped, "failed")
+        assert.equal(harness.counts().created, 0)
+    } finally {
+        clearInterval(keepAlive)
+    }
 })
 
 test("stops before starting a round when the lock is lost during the target load", async () => {
@@ -1360,12 +1366,17 @@ test("stops before starting a round when the lock is lost during the target load
         lockHeartbeatIntervalMs: 1,
     })
 
-    await roundStarted
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    releaseRound()
-    const result = await run
-    assert.equal(result.stopped, "failed")
-    assert.equal(harness.counts().created, 0)
+    const keepAlive = setInterval(() => {}, 5)
+    try {
+        await roundStarted
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        releaseRound()
+        const result = await run
+        assert.equal(result.stopped, "failed")
+        assert.equal(harness.counts().created, 0)
+    } finally {
+        clearInterval(keepAlive)
+    }
 })
 
 test("v1 command host reports a clear error when no V2 host is registered", async () => {
