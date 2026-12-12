@@ -23,7 +23,6 @@ import {
 import {
     OOB_LOCK_HEARTBEAT_MS,
     OOB_LOCK_LEASE_MS,
-    OOB_MUTEX_LEASE_MS,
     OobLockedError,
     createOobSessionLock,
     type OobLockFileHandle,
@@ -6215,85 +6214,55 @@ test("a lease that expires during the renewal write starts no runner", async () 
     assert.equal(releases, 1, "the handle is released exactly once")
 })
 
-test("an expired lease on a live owner returns already-running while a dead owner is reclaimed", async () => {
+test("a stale lock file fails closed for a live or a dead recorded owner", async () => {
     const CLOCK = 20_000
     const lockPath = "/mem/locks/ses_rpc_compress.lock"
-    const live = {
+    const stale = {
         sessionID: SESSION_ID,
-        runId: "run-live",
+        runId: "run-stale",
         pid: 42,
         hostname: "host",
         startedAt: 1,
         heartbeatAt: 1,
     }
 
-    const attempt = async (alive: boolean) => {
-        const fileSystem = new MemoryLockFileSystem()
-        // Seed the expired owner one millisecond past the full lease, then
-        // advance the filesystem and lock clocks together so a fresh successor
-        // is not already stale.
-        fileSystem.now = () => CLOCK - OOB_LOCK_LEASE_MS - 1
-        const stored = await fileSystem.open(lockPath)
-        await stored.write(JSON.stringify(live))
-        await stored.close()
-        const seededAt = fileSystem.now()
-        fileSystem.now = () => CLOCK
-        let probes = 0
-        const lock = createOobSessionLock({
-            directory: "/mem/locks",
-            fileSystem,
-            now: () => CLOCK,
-            pid: () => 1,
-            hostname: () => "host",
-            leaseMs: OOB_LOCK_LEASE_MS,
-            mutexLeaseMs: OOB_MUTEX_LEASE_MS,
-            isProcessAlive: () => {
-                probes += 1
-                return alive
-            },
-            sleep: async () => {},
-        })
+    const fileSystem = new MemoryLockFileSystem()
+    // Seed an owner one millisecond past the full lease. The owner-only
+    // protocol never reclaims, so the age and the liveness of the recorded pid
+    // must not matter.
+    fileSystem.now = () => CLOCK - OOB_LOCK_LEASE_MS - 1
+    const stored = await fileSystem.open(lockPath)
+    await stored.write(JSON.stringify(stale))
+    await stored.close()
+    fileSystem.now = () => CLOCK
+    const lock = createOobSessionLock({
+        directory: "/mem/locks",
+        fileSystem,
+        now: () => CLOCK,
+        pid: () => 1,
+        hostname: () => "host",
+        leaseMs: OOB_LOCK_LEASE_MS,
+    })
+
+    for (const attempt of [1, 2]) {
         const h = harness({
-            tryAcquire: async (sessionID) => lock.tryAcquire(sessionID, "run-c"),
+            tryAcquire: async (sessionID) => lock.tryAcquire(sessionID, `run-${attempt}`),
         })
         const output = (await h.handler(input(), failWith)) as CompressResult
-        return { h, output, fileSystem, probes, seededAt }
+        assert.equal(failureType(output), "alreadyRunning")
+        assert.equal(h.calls.run, 0, "a stale lock must never start a runner")
+        assert.equal(fileSystem.paths.has(lockPath), true, "the stale lock file is preserved")
+        assert.equal(
+            (
+                JSON.parse(
+                    fileSystem.inodes.get(fileSystem.paths.get(lockPath)!)!.data,
+                ) as { runId: string }
+            ).runId,
+            "run-stale",
+            "the recorded owner is never replaced",
+        )
     }
-
-    const blocked = await attempt(true)
-    assert.equal(CLOCK - blocked.seededAt, OOB_LOCK_LEASE_MS + 1)
-    assert.equal(
-        CLOCK - blocked.seededAt > OOB_LOCK_LEASE_MS,
-        true,
-        "the seeded owner is strictly older than the lease",
-    )
-    assert.equal(failureType(blocked.output), "alreadyRunning")
-    assert.equal(blocked.h.calls.run, 0, "a live owner blocks even after its lease expires")
-    assert.equal(blocked.probes > 0, true, "the liveness seam is consulted")
-    assert.equal(blocked.fileSystem.paths.has(lockPath), true)
-    assert.equal(
-        (
-            JSON.parse(
-                blocked.fileSystem.inodes.get(blocked.fileSystem.paths.get(lockPath)!)!.data,
-            ) as { runId: string }
-        ).runId,
-        "run-live",
-    )
-
-    const reclaimed = await attempt(false)
-    assert.notEqual(
-        failureType(reclaimed.output),
-        "alreadyRunning",
-        "a fresh successor of a provably dead owner passes admission",
-    )
-    assert.equal(reclaimed.h.calls.run, 1)
-    assert.notEqual(
-        failureType(reclaimed.output),
-        "alreadyRunning",
-        "a fresh successor of a provably dead owner passes admission",
-    )
 })
-
 test("a stalled renewal returns the verified timeout partial within the bound", async () => {
     let releases = 0
     let renewals = 0
