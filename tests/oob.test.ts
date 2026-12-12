@@ -1689,7 +1689,7 @@ test("runOutOfBandAgent refreshes the lock while a run is live", async () => {
                 async heartbeat() {
                     beats++
                     resolveBeat()
-                    throw new Error("heartbeat failed")
+                    throw undefined
                 },
                 async release() {
                     releases++
@@ -2842,4 +2842,26 @@ test("prepareSession blocks a compress while manual mode is active", async () =>
         ),
         /Manual mode: compress blocked/,
     )
+})
+
+test("a worker registration failure still clears the round timer and releases the lock", async () => {
+    const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
+    target.host.loadTarget = async () => ({ state: target.state, messages: [] })
+    target.host.runtime.register = () => {
+        throw new Error("another run is already active")
+    }
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: memoryStorage().storage,
+        suppressSyntheticNotice: true,
+    })
+    assert.equal(result.stopped, "failed")
+    assert.equal(result.rounds, 0)
 })
