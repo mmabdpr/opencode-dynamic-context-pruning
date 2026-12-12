@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import type { ConfigOptions, PluginConfig } from "../lib/config"
+import type { PromptStoreOptions } from "../lib/prompts/store"
 import type {
     OutOfBandAgentInput,
     OutOfBandResult,
@@ -48,6 +49,8 @@ import { getV2CommandHost } from "../lib/v2/command-host"
 import { setup } from "../lib/v2/index"
 
 const SESSION_ID = "ses_rpc_compress"
+/** Fixed fixture path: every registration dependency is injected. */
+const FIXED_RPC_PROJECT = "/mem/project"
 
 function runOwnership(runId: string): OobRunOwnership {
     return { runId, active: true, controller: new AbortController() }
@@ -714,20 +717,26 @@ test("a subagent is allowed when allowSubAgents is true", async () => {
     assert.equal(h.calls.run, 1)
 })
 
-test("a lock acquisition that stalls is bounded and fails with the lock error", async () => {
+test("a lock acquisition that stalls returns the verified timeout partial and starts no run", async () => {
     const h = harness({
         tryAcquire: () => new Promise(() => {}),
     })
-    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
+    const output = (await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)) as CompressResult
 
-    assert.equal(failureType(output), "runFailed")
+    assert.equal(failureType(output), undefined)
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.chunks, 0)
+    assert.equal(output.rounds, 0)
+    assert.equal(output.before, output.after, "the caller's verified baseline is reported")
+    assert.equal(output.blocks, output.blocksBefore)
     assert.equal(h.calls.run, 0)
+    assert.equal(h.calls.load, 0)
+    assert.equal(h.lockCalls.acquire, 1)
+    // The acquisition never settled, so there is no handle to release; the
+    // late-release continuation only runs if a handle eventually arrives.
     assert.equal(h.lockCalls.release, 0)
-    assert.equal((h.events.at(-1)?.data as { code: string }).code, "run-failed")
-    assert.equal(
-        (h.events.at(-1)?.data as { message: string }).message,
-        COMPRESS_PUBLIC_ERRORS.lockFailed,
-    )
+    assert.equal(h.events.at(-1)?.name, "compressResult")
+    assert.equal((h.events.at(-1)?.data as CompressResult).stopped, "timeout")
 })
 
 test("a post-lock plan failure releases the lock and starts no run", async () => {
@@ -973,7 +982,7 @@ test("a permission revoked at the write-capable reload is denied defensively", a
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "permission-denied")
 })
 
-test("a lock acquired after the deadline is released exactly once", async () => {
+test("a lock acquired after the deadline returns the verified timeout partial and releases once", async () => {
     const calls: LockCalls = { acquire: 0, release: 0, heartbeat: 0, held: true }
     const late = lockHandle(calls)
     let resolveAcquire: (handle: OobLockHandle) => void = () => {}
@@ -981,9 +990,17 @@ test("a lock acquired after the deadline is released exactly once", async () => 
         resolveAcquire = resolve
     })
     const h = harness({ tryAcquire: () => acquisition })
-    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
+    const output = (await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)) as CompressResult
 
-    assert.equal(failureType(output), "runFailed")
+    // The preflight verified a baseline before the lock; expiry is a partial
+    // timeout, not a discarded run failure, and starts no load or write.
+    assert.equal(output.stopped, "timeout")
+    assert.equal(output.chunks, 0)
+    assert.equal(output.rounds, 0)
+    assert.equal(output.after, output.before, "the verified baseline is preserved verbatim")
+    assert.equal(output.blocks, output.blocksBefore)
+    assert.equal(h.calls.loadPlan, 1, "only the preflight plan ran")
+    assert.equal(h.calls.load, 0, "no write-capable load ran")
     assert.equal(h.calls.run, 0)
     assert.equal(h.lockCalls.release, 0, "no handle existed at timeout")
 
@@ -1001,8 +1018,8 @@ test("a late-acquired handle whose release throws is ignored", async () => {
         resolveAcquire = resolve
     })
     const h = harness({ tryAcquire: () => acquisition })
-    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
-    assert.equal(failureType(output), "runFailed")
+    const output = (await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)) as CompressResult
+    assert.equal(output.stopped, "timeout")
 
     resolveAcquire({
         sessionID: SESSION_ID,
@@ -1033,8 +1050,8 @@ test("a late lock acquisition failure after the deadline is ignored", async () =
         rejectAcquire = reject
     })
     const h = harness({ tryAcquire: () => acquisition })
-    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
-    assert.equal(failureType(output), "runFailed")
+    const output = (await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)) as CompressResult
+    assert.equal(output.stopped, "timeout")
 
     rejectAcquire(new Error("acquisition failed late"))
     await new Promise((resolve) => setImmediate(resolve))
@@ -1397,6 +1414,32 @@ function memoryConfig(): MemoryConfig {
     }
 }
 
+function memoryPromptStore(): PromptStoreOptions {
+    const files = new Map<string, string>()
+    const dirs = new Set<string>()
+    return {
+        fileSystem: {
+            existsSync: (path) => files.has(path) || dirs.has(path),
+            statSync: () => ({ isDirectory: () => true }),
+            readFileSync: (path) => {
+                const content = files.get(path)
+                if (content === undefined) throw new Error(`ENOENT: ${path}`)
+                return content
+            },
+            writeFileSync: (path, content) => {
+                files.set(path, content)
+            },
+            mkdirSync: (path) => {
+                dirs.add(path)
+            },
+        },
+        environment: {
+            get: () => undefined,
+            homedir: () => "/mem/home",
+        },
+    }
+}
+
 function pluginHarness(options: {
     directory: string
     workspaceID?: string
@@ -1414,11 +1457,17 @@ function pluginHarness(options: {
     lock?: OobSessionLock
     /** Injects configuration I/O; defaults to an in-memory config home. */
     config?: MemoryConfig
+    /** Injects prompt-store I/O; defaults to an in-memory adapter. */
+    prompts?: PromptStoreOptions
+    /** Models reported by the model registry; populates the context limits. */
+    models?: Array<{ providerID: string; id: string; limit: { context: number } }>
 }) {
     const configIo = options.config ?? memoryConfig()
+    const promptStore = options.prompts ?? memoryPromptStore()
     const handlers: Record<string, (input: any, context: any) => Promise<any>> = {}
     const events: Array<{ name: string; data: any }> = []
     const created: string[] = []
+    const childSessions = new Set<string>()
     const removed: string[] = []
     const synthetics: string[] = []
     const prompts: string[] = []
@@ -1467,7 +1516,7 @@ function pluginHarness(options: {
         },
         model: {
             transform: async (callback: (editor: any) => void) => {
-                callback({ list: () => [] })
+                callback({ list: () => options.models ?? [] })
                 return { dispose: async () => {} }
             },
         },
@@ -1479,13 +1528,27 @@ function pluginHarness(options: {
                 const info = options.getSession
                     ? options.getSession(sessionID, attempt)
                     : options.sessions.get(sessionID)
-                if (!info) throw new Error("unknown session")
+                if (!info) {
+                    // The out-of-band runner reads the child record to learn
+                    // its terminal outcome. Keep the fake as capable as the SDK
+                    // by returning a successful child record for created ids.
+                    if (childSessions.has(sessionID)) {
+                        return {
+                            id: sessionID,
+                            agent: "build",
+                            model: { providerID: "provider", id: "model" },
+                            outcome: "succeeded",
+                        }
+                    }
+                    throw new Error("unknown session")
+                }
                 return info
             },
             context: async ({ sessionID }: { sessionID: string }) => options.entries(sessionID),
             create: async () => {
                 const id = `child-${created.length + 1}`
                 created.push(id)
+                childSessions.add(id)
                 return { id }
             },
             prompt: async (input: any) => {
@@ -1568,6 +1631,7 @@ function pluginHarness(options: {
         removed,
         synthetics,
         prompts,
+        promptStore,
         tools,
         commands,
         storage: options.storage ?? memory.storage,
@@ -2284,6 +2348,7 @@ function lateTargetHarness(options: {
                     model: { providerID: "provider", id: "model" },
                     location: { directory, workspaceID: "ws-1" },
                     permissions: [],
+                    outcome: "succeeded",
                 }
             }
             attempts.push(attempt)
@@ -2700,8 +2765,7 @@ test("a real run falls back to the assistant agent when the session has none", a
 })
 
 test("a target workspace ID is accepted when the plugin has none", async () => {
-    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
-    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_ctx_ws_missing"
     const h = pluginHarness({
         directory,
@@ -2718,7 +2782,11 @@ test("a target workspace ID is accepted when the plugin has none", async () => {
         ]),
         entries: () => [],
     })
-    const cleanup = await setup(h.ctx as any, { storage: h.storage, config: h.config.options })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
         assert.equal(output.dryRun, true)
@@ -2731,8 +2799,7 @@ test("a target workspace ID is accepted when the plugin has none", async () => {
 })
 
 test("both missing workspace IDs are accepted for a local dry run", async () => {
-    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
-    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_no_workspace_pair"
     const h = pluginHarness({
         directory,
@@ -2749,7 +2816,11 @@ test("both missing workspace IDs are accepted for a local dry run", async () => 
         ]),
         entries: () => [],
     })
-    const cleanup = await setup(h.ctx as any, { storage: h.storage, config: h.config.options })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
         assert.equal(output.dryRun, true)
@@ -2766,8 +2837,7 @@ test("both missing workspace IDs are accepted for a local dry run", async () => 
 })
 
 test("a local live run succeeds when no workspace ID is present", async () => {
-    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
-    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_local_live_no_workspace"
     const h = pluginHarness({
         directory,
@@ -2783,13 +2853,18 @@ test("a local live run succeeds when no workspace ID is present", async () => {
                 },
             ],
         ]),
-        entries: () => [],
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "user-limit", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        models: [{ providerID: "provider", id: "model", limit: { context: 54_321 } }],
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
     })
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
+        prompts: h.promptStore,
     })
     try {
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
@@ -2806,8 +2881,7 @@ test("a local live run succeeds when no workspace ID is present", async () => {
 })
 
 test("a genuine workspace mismatch is rejected before planning with zero writes", async () => {
-    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
-    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_workspace_mismatch"
     const h = pluginHarness({
         directory,
@@ -2825,7 +2899,12 @@ test("a genuine workspace mismatch is rejected before planning with zero writes"
         ]),
         entries: () => [],
     })
-    const cleanup = await setup(h.ctx as any, { storage: h.storage, config: h.config.options })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
         assert.equal(output.type, "runFailed")
@@ -2844,8 +2923,7 @@ test("a genuine workspace mismatch is rejected before planning with zero writes"
 })
 
 test("a directory mismatch is rejected before planning with zero writes", async () => {
-    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
-    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const directory = FIXED_RPC_PROJECT
     for (const [sessionID, workspaceID] of [
         ["ses_rpc_dir_mismatch_absent", undefined],
         ["ses_rpc_dir_mismatch_present", "ws-1"],
@@ -2868,7 +2946,9 @@ test("a directory mismatch is rejected before planning with zero writes", async 
         })
         const cleanup = await setup(h.ctx as any, {
             storage: h.storage,
+            lock: h.lock,
             config: h.config.options,
+            prompts: h.promptStore,
         })
         try {
             const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
@@ -2885,9 +2965,58 @@ test("a directory mismatch is rejected before planning with zero writes", async 
 })
 
 test("the /dcp-compress out-of-band path runs for a local session without workspace IDs", async () => {
-    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
-    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_oob_no_workspace"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "user-limit", type: "user", text: "hello", time: { created: 1 } }]
+                : [],
+        models: [{ providerID: "provider", id: "model", limit: { context: 54_321 } }],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
+    try {
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
+
+        const output = await host.runOutOfBand!({ sessionID, instruction: "focus on logs" })
+
+        assert.equal(output?.stopped, "completed")
+        assert.equal(h.created.length, 1)
+        assert.deepEqual(h.removed, h.created)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a second command OOB request fails closed before it can queue behind an active run", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_oob_fail_fast"
+    let releaseWait: () => void = () => {}
+    const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve
+    })
     const h = pluginHarness({
         directory,
         sessions: new Map([
@@ -2905,22 +3034,145 @@ test("the /dcp-compress out-of-band path runs for a local session without worksp
         entries: () => [],
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
     })
+    // Keep the first run active inside its worker round so it still owns the
+    // shared lock when the second request arrives.
+    h.ctx.session.wait = (async () => {
+        await waitGate
+    }) as any
     const cleanup = await setup(h.ctx as any, {
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
+        prompts: h.promptStore,
     })
     try {
         const host = getV2CommandHost(directory)
         assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
 
-        const output = await host.runOutOfBand!({ sessionID, instruction: "focus on logs" })
-
-        assert.equal(output?.stopped, "completed")
-        assert.equal(h.created.length, 1)
-        assert.deepEqual(h.removed, h.created)
+        const runA = host.runOutOfBand!({ sessionID, instruction: "first instruction" })
+        for (let attempt = 0; attempt < 20 && h.created.length === 0; attempt++) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        assert.equal(h.created.length, 1, "run A must be in flight")
         assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 0, "run A still owns the lock")
+        const writesBefore = h.memory.writes.length
+
+        const runB = host.runOutOfBand!({ sessionID, instruction: "different instruction" })
+        const bResult = await Promise.race([
+            runB,
+            new Promise((resolve) => setTimeout(() => resolve("timed-out"), 100)),
+        ])
+
+        assert.notEqual(bResult, "timed-out", "the second request must fail closed, not queue")
+        assert.equal(bResult, undefined)
+        assert.equal(h.created.length, 1, "the second request must not start a run")
+        assert.equal(h.memory.writes.length, writesBefore, "the second request must not write")
+        assert.equal(h.lockCalls.acquire, 1, "the second request must not acquire the lock")
+        assert.equal(h.lockCalls.release, 0, "run A still owns the lock after B returns")
+
+        releaseWait()
+        const aResult = await runA
+        assert.equal(aResult?.stopped, "completed")
         assert.equal(h.lockCalls.release, 1)
+    } finally {
+        releaseWait()
+        await cleanup?.()
+    }
+})
+
+test("a command OOB request whose shared lock is held is ignored without a run", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_cmd_lock_held"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    })
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire() {
+            throw new OobLockedError("held", sessionID, `/locks/${sessionID}.lock`)
+        },
+    }
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
+    try {
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand)
+        const output = await host.runOutOfBand!({ sessionID, instruction: "compress" })
+
+        assert.equal(output, undefined)
+        assert.equal(h.created.length, 0, "a held lock must not start a run")
+        assert.equal(h.memory.writes.length, 0, "a held lock must not write")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("already running")),
+            "the caller must see the already-running notice",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("an unexpected shared-lock failure propagates and starts no run", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_cmd_lock_error"
+    const h = pluginHarness({
+        directory,
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+    })
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire() {
+            throw new Error("lock backend exploded")
+        },
+    }
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
+    try {
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand)
+        await assert.rejects(
+            host.runOutOfBand!({ sessionID, instruction: "compress" }),
+            /lock backend exploded/,
+        )
+
+        assert.equal(h.created.length, 0, "a lock failure must not start a run")
+        assert.equal(h.memory.writes.length, 0, "a lock failure must not write")
+        assert.ok(!h.synthetics.some((notice) => notice.includes("already running")))
     } finally {
         await cleanup?.()
     }
@@ -3182,19 +3434,25 @@ test("a target without a selected agent is rejected before planning", async () =
 })
 
 test("a target without a location is rejected before planning", async () => {
-    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
-    const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
+    const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_no_location"
     const h = pluginHarness({
         directory,
         sessions: new Map([[sessionID, { id: sessionID, agent: "build" }]]),
         entries: () => [],
     })
-    const cleanup = await setup(h.ctx as any, { storage: h.storage, config: h.config.options })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
     try {
         const output = await h.handlers.compress!({ sessionID, dryRun: true }, rpcCallContext())
         assert.equal(output.type, "runFailed")
         assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.deepEqual(h.memory.writes, [], "a missing location must not write")
+        assert.equal(h.lockCalls.acquire, 0)
     } finally {
         await cleanup?.()
     }
@@ -3302,6 +3560,7 @@ test("the registered command dispatch runs OOB through the same session adapter"
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
+        prompts: h.promptStore,
     })
     try {
         const command = h.commands.get("dcp")
@@ -3317,6 +3576,21 @@ test("the registered command dispatch runs OOB through the same session adapter"
             "the command must not fail",
         )
         assert.equal(h.created.length, 1, "the command must start exactly one worker")
+
+        // The same instruction immediately after a completed run is in the
+        // command gate's cooldown, so the delegated entry point must announce
+        // and return without queuing another run.
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        assert.equal(h.created.length, 1, "a cooldown request must not start a run")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("completed recently")),
+            "the cooldown notice must be announced",
+        )
+
         const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
         assert.equal(output.stopped, "completed")
         assert.equal(h.created.length, 2)

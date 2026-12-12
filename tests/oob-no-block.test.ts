@@ -215,6 +215,7 @@ test("a range writer that creates no block fails the round without a reload or c
                 id: childID,
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
@@ -253,7 +254,7 @@ test("a range writer that creates no block fails the round without a reload or c
     assert.equal(host.runtime.runs.size, 0)
     assert.equal(
         storage.writes.length,
-        1,
-        "the cleanup save is observed through the in-memory adapter",
+        0,
+        "a failed round publishes nothing through the in-memory adapter",
     )
 })

@@ -481,7 +481,11 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                         // Acquisition failed after the deadline; no handle.
                     },
                 )
-                throw new Error("lock acquisition timed out")
+                // A verified baseline already exists. The deadline expiring
+                // before the lock was acquired is a timeout partial, not a
+                // generic failure: report the caller's plan metrics and never
+                // start a load, worker, or write.
+                return timeoutPartial()
             }
             if (lockOutcome.kind === "error") {
                 throw lockOutcome.error

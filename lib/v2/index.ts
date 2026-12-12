@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import { tool, type ToolDefinition } from "@opencode-ai/plugin"
 import type { ConfigOptions } from "../config"
 import { Logger } from "../logger"
-import { PromptStore } from "../prompts/store"
+import { PromptStore, type PromptStoreOptions } from "../prompts/store"
 import { createCompressMessageTool, createCompressRangeTool } from "../compress"
 import { attachCompressionDuration } from "../compress/state"
 import { createCommandExecuteHandler, createSystemPromptHandler } from "../hooks"
@@ -53,10 +53,11 @@ import {
     type OutOfBandToolHost,
     type RemoveChild,
 } from "../compress/oob"
-import { createOobGate, isCompressionCommand } from "../compress/oob-guard"
+import { createOobGate, isCompressionCommand, type OobGateEntry } from "../compress/oob-guard"
 import {
     createOobSessionLock,
     notifyIfOobLocked,
+    type OobLockHandle,
     type OobNoticeSession,
     type OobSessionLock,
 } from "../compress/oob-lock"
@@ -115,6 +116,11 @@ export interface SetupOptions {
     lock?: OobSessionLock
     /** Injects configuration I/O so tests never write a real default config. */
     config?: ConfigOptions
+    /**
+     * Injects prompt-store I/O and environment so registration tests never read
+     * or write the real prompt directories. Production keeps the real adapters.
+     */
+    prompts?: PromptStoreOptions
 }
 
 export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
@@ -145,6 +151,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         ctx.location.directory,
         config.experimental.customPrompts,
         "compact",
+        options.prompts,
     )
     const sessions = new Map<string, SessionState>()
     const queues = new Map<string, Promise<unknown>>()
@@ -653,26 +660,33 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     }
     const oobToolDefinitions = createOutOfBandTools(oobHost)
 
-    async function executeOutOfBandCommand(input: {
+    type OobGateAdmission = Extract<OobGateEntry, { ok: true }>
+
+    async function announceOobGateRejection(
+        sessionID: string,
+        entry: Exclude<OobGateEntry, { ok: true }>,
+    ): Promise<void> {
+        const message =
+            entry.reason === "active"
+                ? `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`
+                : `${DCP_NOTICE_PREFIX}compression request ignored: an identical out-of-band compression completed recently; retry in ${Math.max(1, Math.ceil(entry.retryAfterMs / 1000))}s.`
+        await ctx.session.synthetic({
+            sessionID,
+            text: message,
+            description: "DCP command output",
+            resume: false,
+        })
+    }
+
+    async function runAdmittedOutOfBandCommand(input: {
         sessionID: string
         instruction: string
         state: SessionState
         messages: WithParts[]
+        entry: OobGateAdmission
+        /** A no-op-release view; the admission owner releases the real handle. */
+        lockHandle?: OobLockHandle
     }): Promise<OutOfBandResult | undefined> {
-        const entry = compressionGate.enterOob(input.sessionID, input.instruction)
-        if (!entry.ok) {
-            const message =
-                entry.reason === "active"
-                    ? `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`
-                    : `${DCP_NOTICE_PREFIX}compression request ignored: an identical out-of-band compression completed recently; retry in ${Math.max(1, Math.ceil(entry.retryAfterMs / 1000))}s.`
-            await ctx.session.synthetic({
-                sessionID: input.sessionID,
-                text: message,
-                description: "DCP command output",
-                resume: false,
-            })
-            return
-        }
         return runOobCommandWithLockNotice({
             run: () =>
                 runOutOfBandAgent({
@@ -687,10 +701,31 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
                     removeChild: removeOobChild,
                     storage: oobWriteStorage,
+                    lockHandle: input.lockHandle,
                 }),
             session: oobSessionApi,
             sessionID: input.sessionID,
-            onSettled: (completed) => entry.release(completed),
+            onSettled: (completed) => input.entry.release(completed),
+        })
+    }
+
+    async function executeOutOfBandCommand(input: {
+        sessionID: string
+        instruction: string
+        state: SessionState
+        messages: WithParts[]
+    }): Promise<OutOfBandResult | undefined> {
+        const entry = compressionGate.enterOob(input.sessionID, input.instruction)
+        if (!entry.ok) {
+            await announceOobGateRejection(input.sessionID, entry)
+            return
+        }
+        return runAdmittedOutOfBandCommand({
+            sessionID: input.sessionID,
+            instruction: input.instruction,
+            state: input.state,
+            messages: input.messages,
+            entry,
         })
     }
 
@@ -766,23 +801,63 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         }
     })
     registerV2CommandHost(ctx.location.directory, {
-        runOutOfBand: async ({ sessionID, instruction }) =>
-            serial(sessionID, async () => {
-                const { state, messages } = await load(sessionID)
-                const params = getCurrentParams(state, messages, logger)
-                if (params.providerId && params.modelId) {
-                    const limit = limits.get(`${params.providerId}/${params.modelId}`)
-                    if (limit) {
-                        state.modelContextLimit = limit
-                    }
+        runOutOfBand: async ({ sessionID, instruction }) => {
+            // Fail-fast admission before entering the per-target serial queue:
+            // a second request must never wait behind a run it can never start
+            // (one out-of-band run per session). The gate and the cross-process
+            // lock are both claimed here, then the run itself stays serialized.
+            const entry = compressionGate.enterOob(sessionID, instruction)
+            if (!entry.ok) {
+                await announceOobGateRejection(sessionID, entry)
+                return
+            }
+            let lockHandle: OobLockHandle
+            try {
+                lockHandle = await oobLock.tryAcquire(sessionID)
+            } catch (error) {
+                entry.release(false)
+                if (await notifyIfOobLocked(error, oobSessionApi, sessionID, DCP_NOTICE_PREFIX)) {
+                    return
                 }
-                return executeOutOfBandCommand({
-                    sessionID,
-                    instruction,
-                    state,
-                    messages,
+                throw error
+            }
+            try {
+                return await serial(sessionID, async () => {
+                    const { state, messages } = await load(sessionID)
+                    const params = getCurrentParams(state, messages, logger)
+                    if (params.providerId && params.modelId) {
+                        const limit = limits.get(`${params.providerId}/${params.modelId}`)
+                        if (limit) {
+                            state.modelContextLimit = limit
+                        }
+                    }
+                    // The runner must not release the real handle: this frame
+                    // owns exactly-once release in the finally below.
+                    const runnerHandle: OobLockHandle = {
+                        sessionID: lockHandle.sessionID,
+                        lockPath: lockHandle.lockPath,
+                        metadata: lockHandle.metadata,
+                        isHeld: () => lockHandle.isHeld(),
+                        heartbeat: () => lockHandle.heartbeat(),
+                        release: async () => {},
+                    }
+                    return runAdmittedOutOfBandCommand({
+                        sessionID,
+                        instruction,
+                        state,
+                        messages,
+                        entry,
+                        lockHandle: runnerHandle,
+                    })
                 })
-            }),
+            } finally {
+                // The gate release is idempotent: when the admitted command
+                // already settled it is a no-op; a load failure still frees the
+                // admission here.
+                entry.release(false)
+                await lockHandle.release()
+            }
+        },
     })
     if (config.commands.enabled)
         await ctx.command.transform((editor) => {

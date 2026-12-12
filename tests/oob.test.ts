@@ -974,6 +974,7 @@ function agentLockTarget(options: { permission?: string } = {}) {
             return {
                 id: "child-lock-1",
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -1113,6 +1114,7 @@ test("a stalled prompt is bounded by the wall clock and releases the lock", asyn
             return {
                 id: "child-stalled",
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -1194,6 +1196,7 @@ test("a cleanup persistence failure is reported and still releases the lock", as
             return {
                 id: "child-cleaned",
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -1351,6 +1354,7 @@ test("a manual toggle is not lost when a CONTINUE round reinstalls the marker", 
             return {
                 id: `child-manual-${round}`,
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -1441,6 +1445,7 @@ test("the latest manual toggle wins across opposite toggles in two rounds", asyn
             return {
                 id: `child-opposite-${round}`,
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -1581,6 +1586,7 @@ test("a failing range write keeps the latest manual toggle across two rounds", a
             return {
                 id: `child-write-failure-${round}`,
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -2162,6 +2168,7 @@ function stalledSession(overrides: Record<string, any> = {}) {
             return {
                 id: "child-stalled",
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -2722,6 +2729,7 @@ test("the runner surfaces a worker persistence failure as a typed error", async 
             return {
                 id: `child-fail-${round}`,
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -3278,6 +3286,7 @@ test("a successful write followed by a stalled projection reports committed metr
             return {
                 id: "child-write-projection",
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -3377,6 +3386,7 @@ test("a worker persistence fence that expires reports a timeout with zero writes
             return {
                 id: "child-fence-timeout",
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -3564,6 +3574,7 @@ test("a successful write whose first post-write reload stalls reports the commit
             return {
                 id: "child-stalled-reload",
                 agent: "build",
+                outcome: "succeeded",
                 model: { providerID: "provider", id: "model" },
             }
         },
@@ -3879,7 +3890,7 @@ test("an expired deadline before publication reports a timeout partial without s
     assert.equal(storage.writes.length, 0, "a completed run past the deadline must not publish")
 })
 
-test("a generic verification failure keeps the partial result and saves cleanup state", async () => {
+test("a failed verification publishes nothing but keeps the committed partial result", async () => {
     const storage = memoryStorage()
     let loads = 0
     const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
@@ -3887,6 +3898,15 @@ test("a generic verification failure keeps the partial result and saves cleanup 
         loads += 1
         if (loads === 3) throw new Error("transient projection read failure")
         return { state: target.state, messages: [] }
+    }
+    // A worker commit that already landed must survive the failed run; only
+    // the final cleanup publication is suppressed.
+    const register = target.host.runtime.register.bind(target.host.runtime)
+    target.host.runtime.register = (run) => {
+        register(run)
+        run.writes = 1
+        run.committed = { tokens: 4_321, blocks: 2, chunks: 1 }
+        run.reclaimedTokens = 1_000
     }
 
     const result = await runOutOfBandAgent({
@@ -3904,8 +3924,163 @@ test("a generic verification failure keeps the partial result and saves cleanup 
     })
 
     assert.equal(result.stopped, "failed")
-    assert.equal(loads, 4, "verification plus the read-only cleanup validation")
-    assert.equal(storage.writes.length, 1)
+    assert.equal(loads, 4, "the failed run revalidates read-only but never publishes")
+    assert.equal(storage.writes.length, 0, "a failed run must not publish final state")
+    assert.equal(result.chunks, 1, "the committed chunk count survives the failed run")
+    assert.equal(result.after, 4_321, "the committed projection survives the failed run")
+})
+
+test("a child whose idle wait hides a failed terminal outcome fails the run", async () => {
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
+    target.host.loadTarget = async () => ({ state: target.state, messages: [] })
+    target.session.context = (async () => [
+        {
+            id: "report-failed",
+            type: "assistant",
+            agent: "build",
+            time: { created: 5 },
+            content: [{ type: "text", text: "DCP-OOB: DONE" }],
+        },
+    ]) as any
+    target.session.get = (async () => ({
+        id: "child-completing",
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+        outcome: "failed",
+    })) as any
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(
+        result.stopped,
+        "failed",
+        "an idle wait must not hide a failed child terminal outcome",
+    )
+    assert.equal(storage.writes.length, 0, "a failed child must not publish success")
+})
+
+test("a failed child that omits the control line is not reported as completed", async () => {
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
+    target.host.loadTarget = async () => ({ state: target.state, messages: [] })
+    target.session.context = (async () => [
+        {
+            id: "report-no-control-line",
+            type: "assistant",
+            agent: "build",
+            time: { created: 6 },
+            content: [{ type: "text", text: "I finished the work." }],
+        },
+    ]) as any
+    target.session.get = (async () => ({
+        id: "child-completing",
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+        outcome: "interrupted",
+    })) as any
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(
+        result.stopped,
+        "failed",
+        "the missing-control-line fallback must not turn a cancelled child into success",
+    )
+    assert.equal(storage.writes.length, 0)
+})
+
+test("a child record without a terminal outcome fails the run closed", async () => {
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
+    target.host.loadTarget = async () => ({ state: target.state, messages: [] })
+    target.session.context = (async () => [
+        {
+            id: "report-absent-outcome",
+            type: "assistant",
+            agent: "build",
+            time: { created: 7 },
+            content: [{ type: "text", text: "DCP-OOB: DONE" }],
+        },
+    ]) as any
+    target.session.get = (async () => ({
+        id: "child-completing",
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+    })) as any
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "failed", "an absent terminal outcome must fail closed")
+    assert.equal(storage.writes.length, 0)
+})
+
+test("a worker report that cannot be read fails the run closed", async () => {
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
+    target.host.loadTarget = async () => ({ state: target.state, messages: [] })
+    target.session.context = (async () => {
+        throw new Error("report read failed")
+    }) as any
+    target.session.get = (async () => ({
+        id: "child-completing",
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+        outcome: "succeeded",
+    })) as any
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "failed", "a missing report must never be treated as DONE")
+    assert.equal(storage.writes.length, 0)
 })
 
 test("the block replacement tool records a persistence failure on the run", async () => {

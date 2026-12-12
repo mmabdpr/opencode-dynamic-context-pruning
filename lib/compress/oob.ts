@@ -20,6 +20,7 @@ import {
 import {
     createOobSessionLock,
     OOB_LOCK_HEARTBEAT_MS,
+    type OobLockHandle,
     type OobLockOptions,
     type OobSessionLock,
 } from "./oob-lock"
@@ -362,6 +363,11 @@ export interface OutOfBandAgentInput {
     roundToolCallBudget?: number
     /** Cross-process per-session lock; defaults to host.lock. */
     lock?: OobSessionLock
+    /**
+     * A lock already acquired by the caller (the fail-fast admission path).
+     * The runner takes ownership and releases it in its finally block.
+     */
+    lockHandle?: OobLockHandle
     /** Test-only options for the default lock when neither lock is injected. */
     lockOptions?: OobLockOptions
     /** Test-only override for the lock heartbeat cadence. */
@@ -2013,9 +2019,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     }
 
     // Fail closed before any target work or child creation when another
-    // process already holds this session's lock. The lock is released in the
-    // finally below so it covers every success and failure path.
-    const lockHandle = await lock.tryAcquire(sessionID)
+    // process already holds this session's lock. A caller that already admitted
+    // the run (fail-fast command path) hands the held handle in and keeps
+    // ownership here; the lock is released in the finally below so it covers
+    // every success and failure path.
+    const lockHandle = input.lockHandle ?? (await lock.tryAcquire(sessionID))
 
     // If the heartbeat reports the lock was taken over, a suspended process
     // must not resume compressing. Stop through the existing revoke/interrupt
@@ -2360,6 +2368,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             const roundStartReclaimed = totalReclaimed
             let roundReport: string | undefined
             let roundFailed = false
+            /** The child record's terminal execution outcome, when readable. */
+            let roundTerminalOutcome: string | undefined
 
             try {
                 host.runtime.register(run)
@@ -2448,10 +2458,33 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     )
                     if (reportOutcome.kind === "value") {
                         const [entries, childSession] = reportOutcome.value
+                        // `wait` resolves on idle, not on a successful terminal
+                        // transition. Only the child record's outcome can tell
+                        // a failed/cancelled run apart from a successful one, so
+                        // read it before interpreting the report and never let a
+                        // failed child fall through to the DONE fallback.
+                        const terminal = (childSession as { outcome?: string } | undefined)?.outcome
+                        roundTerminalOutcome = terminal
                         roundReport = extractAssistantText(
                             history(entries as any, childSession as any),
                         )
                         lastReport = roundReport
+                        if (terminal !== "succeeded") {
+                            roundFailed = true
+                            run.status = "failed"
+                            stopped = "failed"
+                            stopDetail =
+                                terminal === "interrupted"
+                                    ? "the out-of-band worker run was cancelled"
+                                    : terminal === "failed"
+                                      ? "the out-of-band worker run failed"
+                                      : "the out-of-band worker did not report a successful terminal outcome"
+                            errorText = stopDetail
+                            logger.warn("Out-of-band worker did not finish successfully", {
+                                sessionID,
+                                outcome: terminal ?? "absent",
+                            })
+                        }
                     } else {
                         if (reportOutcome.kind === "timeout") {
                             // A report we could not read before the deadline
@@ -2536,6 +2569,16 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 stopped = "timeout"
                 stopDetail =
                     "wall-clock limit reached; the active worker was revoked and interrupted"
+                break
+            }
+
+            // A round whose report could not be read leaves no terminal outcome
+            // to trust. Fail closed instead of treating the missing report as a
+            // successful DONE.
+            if (roundTerminalOutcome !== "succeeded") {
+                stopped = "failed"
+                stopDetail = "the out-of-band worker did not report a successful terminal outcome"
+                errorText = stopDetail
                 break
             }
 
@@ -2717,6 +2760,13 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                         sessionID,
                     })
                 }
+            }
+            // A failed run must not publish a final state. Worker writes that
+            // already committed stay intact; the cleanup validation above still
+            // runs read-only so each observation keeps its typed classification,
+            // but the final save is structurally suppressed.
+            if (stopped === "failed") {
+                skipCleanupSave = true
             }
             // Publication is only allowed while the monotonic deadline has not
             // passed. If expiry is observed here (including after validation),

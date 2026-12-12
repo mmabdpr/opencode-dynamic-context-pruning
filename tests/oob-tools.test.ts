@@ -831,6 +831,7 @@ test("a worker write fence entered after the deadline writes nothing and the rou
                 id: "child-deadline-write",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
@@ -910,7 +911,12 @@ test("runs an autonomous child that reads, decides, writes, and reports", async 
             return childEntries("Compressed one auth range; nothing else left.")
         },
         async get() {
-            return { id: childID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic(input: any) {
             notices.push(input)
@@ -1024,7 +1030,12 @@ test("starts a fresh worker round when the previous worker reports CONTINUE", as
             return childEntries(reports.get(sessionID)!)
         },
         async get({ sessionID }: any) {
-            return { id: sessionID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic() {},
         async interrupt() {},
@@ -1119,7 +1130,12 @@ test("continues after a worker exhausts its round write budget even if it report
             )
         },
         async get({ sessionID }: any) {
-            return { id: sessionID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic() {},
         async interrupt() {},
@@ -1178,6 +1194,7 @@ test("a worker that requests CONTINUE without net progress stops the loop", asyn
                 id: "child-stalled-1",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
@@ -1228,6 +1245,7 @@ test("global write budget prevents another worker round", async () => {
                 id: "child-global-write-budget",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
@@ -1317,7 +1335,12 @@ test("per-round read budgets refresh while global reads accumulate", async () =>
             )
         },
         async get({ sessionID }: any) {
-            return { id: sessionID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic() {},
         async interrupt() {},
@@ -1378,6 +1401,7 @@ test("global read budget stops before another worker round", async () => {
                 id: "child-read-budget",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
@@ -1426,6 +1450,7 @@ test("default round read budget is capped by the child model limit", async () =>
                 id: "child-read-cap",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
@@ -1465,7 +1490,12 @@ test("timeout revokes the run before interrupting and reports the wall-clock sto
             return []
         },
         async get() {
-            return { id: childID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic(input: any) {
             notices.push(input.text)
@@ -1526,7 +1556,12 @@ test("orchestrator reports budget exhaustion without claiming the target was rea
             return childEntries("Used the available write budget.\nDCP-OOB: CONTINUE")
         },
         async get() {
-            return { id: childID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic(input: any) {
             notices.push(input.text)
@@ -1570,6 +1605,7 @@ test("an empty user instruction falls back to the default agent instruction", as
                 id: "child-default",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
