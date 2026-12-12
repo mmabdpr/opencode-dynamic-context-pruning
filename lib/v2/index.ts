@@ -676,22 +676,29 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // initialize, migrate, or save state. Write-capable loads carry the
             // run's ownership token into the storage adapter and re-check the
             // exact target record's permission/subagent eligibility first.
-            const loaded = loadOptions?.readOnly
-                ? await loadPlan(sessionID)
-                : await loadCompressionTarget(
-                      sessionID,
-                      undefined,
-                      false,
-                      {
-                          ...options.storage,
-                          signal: loadOptions?.signal,
-                          assertOwnership: loadOptions?.assertOwnership,
-                      },
-                      {
-                          permission: "allow",
-                          allowSubAgents: config.experimental.allowSubAgents,
-                      },
-                  )
+            // Automatic saves triggered by the load belong to this section;
+            // settle them before the caller proceeds with the run, even when
+            // the load itself throws.
+            const load = withAutomaticSaves(async (saves) =>
+                loadOptions?.readOnly
+                    ? loadPlan(sessionID)
+                    : loadCompressionTarget(
+                          sessionID,
+                          undefined,
+                          false,
+                          {
+                              ...options.storage,
+                              signal: loadOptions?.signal,
+                              assertOwnership: loadOptions?.assertOwnership,
+                          },
+                          {
+                              permission: "allow",
+                              allowSubAgents: config.experimental.allowSubAgents,
+                          },
+                          saves.defer,
+                      ),
+            )
+            const loaded = await load()
             const params = getCurrentParams(loaded.state, loaded.messages, logger)
             if (params.providerId && params.modelId) {
                 const limit = limits.get(`${params.providerId}/${params.modelId}`)
@@ -1084,27 +1091,28 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // never overwrites what a previous process already saved. The
             // signal cancels a stalled loader's writes if the RPC deadline
             // expires before the load returns.
-            const saves = collectAutomaticSaves()
-            const { state, messages } = await loadCompressionTarget(
-                sessionID,
-                undefined,
-                true,
-                {
-                    ...options.storage,
-                    signal: loadOptions.signal,
-                    assertOwnership: loadOptions.assertOwnership,
-                },
-                {
-                    permission: loadOptions.expectedPermission,
-                    allowSubAgents: config.experimental.allowSubAgents,
-                },
-                saves.defer,
-            )
             // Settle automatic saves before the write-capable load returns so
             // no pending write can land between the runner's final read and
-            // its serialized save.
-            await saves.settled()
-            return { state, messages }
+            // its serialized save, including when the load itself throws.
+            const load = withAutomaticSaves(async (saves) => {
+                const { state, messages } = await loadCompressionTarget(
+                    sessionID,
+                    undefined,
+                    true,
+                    {
+                        ...options.storage,
+                        signal: loadOptions.signal,
+                        assertOwnership: loadOptions.assertOwnership,
+                    },
+                    {
+                        permission: loadOptions.expectedPermission,
+                        allowSubAgents: config.experimental.allowSubAgents,
+                    },
+                    saves.defer,
+                )
+                return { state, messages }
+            })
+            return await load()
         },
         loadPlan,
         lock: oobLock,
