@@ -1402,30 +1402,45 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 assertRunMutable(host, run)
                 // The command host already holds serial(targetSessionID). The
                 // child must apply directly to the target and never re-enter it.
-                loaded.state.manualMode = "compress-pending"
-                await host.legacyFor(loaded.state).execute(
-                    {
-                        topic: args.topic.slice(0, 80),
-                        content: [
-                            {
-                                startId: start.ref,
-                                endId: end.ref,
-                                summary: args.summary,
-                            },
-                        ],
-                    },
-                    {
-                        sessionID: run.targetSessionID,
-                        messageID,
-                        callID: callId,
-                        agent: run.agent ?? "build",
-                        directory: run.directory,
-                        worktree: run.directory,
-                        abort: new AbortController().signal,
-                        ask: async () => {},
-                        metadata: () => {},
-                    },
-                )
+                // The marker grants this write the in-flight bypass; keep any
+                // explicit user choice and put it back if the write fails
+                // before finalize, so cleanup cannot restore an older toggle.
+                const manualModeBeforeWrite = loaded.state.manualMode
+                if (manualModeBeforeWrite !== "compress-pending") {
+                    loaded.state.manualMode = "compress-pending"
+                }
+                try {
+                    await host.legacyFor(loaded.state).execute(
+                        {
+                            topic: args.topic.slice(0, 80),
+                            content: [
+                                {
+                                    startId: start.ref,
+                                    endId: end.ref,
+                                    summary: args.summary,
+                                },
+                            ],
+                        },
+                        {
+                            sessionID: run.targetSessionID,
+                            messageID,
+                            callID: callId,
+                            agent: run.agent ?? "build",
+                            directory: run.directory,
+                            worktree: run.directory,
+                            abort: new AbortController().signal,
+                            ask: async () => {},
+                            metadata: () => {},
+                        },
+                    )
+                } finally {
+                    if (
+                        manualModeBeforeWrite !== "compress-pending" &&
+                        loaded.state.manualMode === "compress-pending"
+                    ) {
+                        loaded.state.manualMode = manualModeBeforeWrite
+                    }
+                }
 
                 afterLoad = await loadRunTarget(host, run)
                 const created =

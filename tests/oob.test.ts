@@ -5,6 +5,7 @@ import {
     buildOutOfBandAgentPrompt,
     buildTranscript,
     createOutOfBandRuntime,
+    createOutOfBandTools,
     extractAssistantText,
     extractProtectedTail,
     isolateOutOfBandTools,
@@ -1280,6 +1281,131 @@ test("the latest manual toggle wins across opposite toggles in two rounds", asyn
 
     assert.equal(result.stopped, "completed")
     assert.equal(result.rounds, 2)
+    assert.equal(state.manualMode, "active")
+})
+
+test("a failing range write keeps the latest manual toggle across two rounds", async () => {
+    const sessionID = `ses_oob_manual_write_failure_${Date.now()}`
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    state.manualMode = false
+    state.modelContextLimit = 100_000
+    const messages = [message("m1", "user", 1, "hello"), message("m2", "assistant", 2, "done")]
+    // Exercise the executor's fallback agent when the target has none.
+    messages[0].info.agent = undefined
+    assignMessageRefs(state, messages)
+
+    let round = 0
+    const reports = [
+        "Found more to compress.\nDCP-OOB: CONTINUE",
+        "Finished compressing.\nDCP-OOB: DONE",
+    ]
+    const runtime = createOutOfBandRuntime()
+    const originalRegister = runtime.register.bind(runtime)
+    runtime.register = (run) => {
+        originalRegister(run)
+        // Simulate a productive worker so the loop accepts the CONTINUE round.
+        run.reclaimedTokens = round * 5000
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 10 }),
+        logger: logger(),
+        runtime,
+        loadTarget: async () => {
+            assignMessageRefs(state, messages)
+            return { state, messages }
+        },
+        // The child write fails before its finalize can restore manual mode.
+        legacyFor: () => ({
+            execute: async () => {
+                throw new Error("simulated range write failure")
+            },
+        }),
+    }
+    const tools = createOutOfBandTools(host)
+
+    const session = {
+        async create() {
+            round += 1
+            return { id: `child-write-failure-${round}` }
+        },
+        async prompt({ sessionID: childSessionID }: { sessionID: string }) {
+            if (round !== 2) {
+                return
+            }
+            // The user enables manual mode after round two's marker is set,
+            // then the worker's raw range write fails.
+            state.manualMode = "active"
+            const read = tools.find((entry) => entry.name === "dcp_oob_read")!.definition
+            const compress = tools.find((entry) => entry.name === "dcp_oob_compress")!.definition
+            const toolCtx = {
+                sessionID: childSessionID,
+                agent: "build",
+                messageID: "m2",
+                id: `call-${childSessionID}`,
+                progress: () => {},
+            } as any
+            await read.execute({ startRef: "@1@", endRef: "@2@" }, toolCtx)
+            await assert.rejects(
+                compress.execute(
+                    {
+                        topic: "manual write failure",
+                        startId: "@1@",
+                        endId: "@2@",
+                        summary: "[Compressed conversation section]\nshort summary",
+                    },
+                    toolCtx,
+                ),
+                /simulated range write failure/,
+            )
+        },
+        async wait() {},
+        async context() {
+            return [
+                {
+                    id: `report-${round}`,
+                    type: "assistant",
+                    agent: "build",
+                    time: { created: 10 + round },
+                    content: [{ type: "text", text: reports[round - 1] }],
+                },
+            ]
+        },
+        async get() {
+            return {
+                id: `child-write-failure-${round}`,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+        async remove() {},
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        suppressSyntheticNotice: true,
+        lockOptions: {
+            directory: "/locks",
+            fileSystem: new MemoryLockFileSystem(),
+            pid: () => 1,
+            hostname: () => "host",
+            isProcessAlive: () => true,
+        },
+    })
+
+    assert.equal(result.stopped, "completed")
+    assert.equal(result.rounds, 2)
+    // The user's newest toggle wins even though the failing write had
+    // installed the compress-pending marker.
     assert.equal(state.manualMode, "active")
 })
 
