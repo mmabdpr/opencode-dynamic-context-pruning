@@ -8,6 +8,7 @@ import { wrapCompressedSummary } from "../lib/compress/state"
 import { createSessionState, type WithParts } from "../lib/state"
 import type { CompressionBlock } from "../lib/state"
 import { countTokens, getCurrentParams, getCurrentTokenUsage } from "../lib/token-utils"
+import { resolveSystemPromptTokens } from "../lib/system-prompt"
 
 function buildConfig(maxContextLimit: number, minContextLimit = 1): PluginConfig {
     return {
@@ -689,4 +690,260 @@ test("getCurrentParams tolerates user messages without model metadata", () => {
         agent: undefined,
         variant: undefined,
     })
+})
+
+function promptMessage(
+    id: string,
+    role: "user" | "assistant",
+    created: number,
+    parts: any[],
+    info: Record<string, unknown> = {},
+): WithParts {
+    return {
+        info: {
+            id,
+            role,
+            sessionID: "ses_system_prompt",
+            time: { created },
+            ...info,
+        } as WithParts["info"],
+        parts,
+    }
+}
+
+const promptText = (id: string, text: string) =>
+    textPart(id, "ses_system_prompt", `${id}-part`, text)
+
+function assistantWithInput(id: string, created: number, tokens: Record<string, unknown>) {
+    return promptMessage(id, "assistant", created, [promptText(id, "reply")], { tokens })
+}
+
+test("resolveSystemPromptTokens prefers a measured state value", () => {
+    const state = createSessionState()
+    state.systemPromptTokens = 0
+    assert.deepEqual(resolveSystemPromptTokens(state, []), {
+        tokens: 0,
+        known: true,
+        source: "state",
+    })
+
+    state.systemPromptTokens = 42
+    assert.deepEqual(resolveSystemPromptTokens(state, []), {
+        tokens: 42,
+        known: true,
+        source: "state",
+    })
+})
+
+test("resolveSystemPromptTokens reports unknown without a usable first assistant", () => {
+    const state = createSessionState()
+
+    assert.deepEqual(resolveSystemPromptTokens(state, []), {
+        tokens: 0,
+        known: false,
+        source: "unknown",
+    })
+
+    assert.deepEqual(
+        resolveSystemPromptTokens(state, [assistantWithInput("a1", 1, { input: 10 })]),
+        { tokens: 0, known: false, source: "unknown" },
+    )
+
+    assert.deepEqual(
+        resolveSystemPromptTokens(state, [
+            promptMessage("u1", "user", 1, [promptText("u1", "hi")]),
+            promptMessage("a1", "assistant", 2, [promptText("a1", "reply")], {
+                tokens: { output: 5 },
+            }),
+        ]),
+        { tokens: 0, known: false, source: "unknown" },
+    )
+
+    assert.deepEqual(
+        resolveSystemPromptTokens(state, [
+            promptMessage("u1", "user", 1, [promptText("u1", "hi")]),
+            promptMessage("a1", "assistant", 2, [promptText("a1", "reply")], {
+                tokens: { input: 0, cache: { read: 0, write: 0 } },
+            }),
+        ]),
+        { tokens: 0, known: false, source: "unknown" },
+    )
+})
+
+test("resolveSystemPromptTokens rejects compaction prefixes", () => {
+    const state = createSessionState()
+    const assistant = assistantWithInput("a1", 3, { input: 100 })
+
+    const prefixes = [
+        promptMessage("u1", "user", 1, [promptText("u1", "hi")], { summary: true }),
+        promptMessage("msg_dcp_summary_1", "user", 1, [promptText("u1", "hi")]),
+        promptMessage("u1", "user", 1, [promptText("u1", "[Compressed conversation section]")]),
+        promptMessage("u1", "user", 1, [promptText("u1", "DCP internal notice: heads up")]),
+    ]
+
+    for (const prefix of prefixes) {
+        assert.deepEqual(resolveSystemPromptTokens(state, [prefix, assistant]), {
+            tokens: 0,
+            known: false,
+            source: "unknown",
+        })
+    }
+})
+
+test("resolveSystemPromptTokens rejects compacted states and ambiguous prefixes", () => {
+    const state = createSessionState()
+    state.lastCompaction = 1
+
+    assert.deepEqual(
+        resolveSystemPromptTokens(state, [
+            promptMessage("u1", "user", 1, [promptText("u1", "hi")]),
+            assistantWithInput("a1", 2, { input: 100 }),
+        ]),
+        { tokens: 0, known: false, source: "unknown" },
+    )
+
+    const freshState = createSessionState()
+    assert.deepEqual(
+        resolveSystemPromptTokens(freshState, [
+            promptMessage("a0", "assistant", 1, []),
+            assistantWithInput("a1", 2, { input: 100 }),
+        ]),
+        { tokens: 0, known: false, source: "unknown" },
+    )
+
+    assert.deepEqual(
+        resolveSystemPromptTokens(freshState, [
+            promptMessage("u1", "user", 1, [promptText("u1", "one")]),
+            promptMessage("u2", "user", 2, [promptText("u2", "two")]),
+            assistantWithInput("a1", 3, { input: 100 }),
+        ]),
+        { tokens: 0, known: false, source: "unknown" },
+    )
+
+    assert.deepEqual(
+        resolveSystemPromptTokens(freshState, [
+            promptMessage("u1", "user", 1, undefined as any),
+            assistantWithInput("a1", 2, { input: 100 }),
+        ]),
+        { tokens: 0, known: false, source: "unknown" },
+    )
+
+    assert.deepEqual(
+        resolveSystemPromptTokens(freshState, [
+            promptMessage("u1", "user", 1, [{ type: "text" } as any]),
+            assistantWithInput("a1", 2, { input: 100 }),
+        ]),
+        { tokens: 0, known: false, source: "unknown" },
+    )
+
+    assert.deepEqual(
+        resolveSystemPromptTokens(freshState, [
+            promptMessage("u1", "user", 1, [
+                promptText("u1", "[Compressed conversation section] rest"),
+            ]),
+            assistantWithInput("a1", 2, { input: 100 }),
+        ]),
+        { tokens: 0, known: false, source: "unknown" },
+    )
+})
+
+test("resolveSystemPromptTokens ignores ignored user messages when counting", () => {
+    const state = createSessionState()
+    const messages = [
+        promptMessage("ignored", "user", 1, []),
+        promptMessage("u1", "user", 2, [promptText("u1", "hi")]),
+        assistantWithInput("a1", 3, { input: 100, cache: { read: 10, write: 5 } }),
+    ]
+
+    assert.deepEqual(resolveSystemPromptTokens(state, messages), {
+        tokens: Math.max(0, 115 - countTokens("hi")),
+        known: true,
+        source: "first-request",
+    })
+})
+
+test("resolveSystemPromptTokens calculates the first-request residual", () => {
+    const state = createSessionState()
+
+    const full = resolveSystemPromptTokens(state, [
+        promptMessage("u1", "user", 1, [promptText("u1", "hello"), promptText("u2", "world")]),
+        assistantWithInput("a1", 2, { input: 200, cache: { read: 20, write: 10 } }),
+    ])
+    assert.deepEqual(full, {
+        tokens: Math.max(0, 230 - countTokens("hello\nworld")),
+        known: true,
+        source: "first-request",
+    })
+
+    const cacheReadOnly = resolveSystemPromptTokens(state, [
+        promptMessage("u1", "user", 1, [promptText("u1", "hi")]),
+        assistantWithInput("a1", 2, { cache: { read: 100 } }),
+    ])
+    assert.deepEqual(cacheReadOnly, {
+        tokens: Math.max(0, 100 - countTokens("hi")),
+        known: true,
+        source: "first-request",
+    })
+
+    const noCache = resolveSystemPromptTokens(state, [
+        promptMessage("u1", "user", 1, [promptText("u1", "hi")]),
+        assistantWithInput("a1", 2, { input: 50, cache: undefined }),
+    ])
+    assert.deepEqual(noCache, {
+        tokens: Math.max(0, 50 - countTokens("hi")),
+        known: true,
+        source: "first-request",
+    })
+
+    const cacheWriteOnly = resolveSystemPromptTokens(state, [
+        promptMessage("u1", "user", 1, [promptText("u1", "hi")]),
+        assistantWithInput("a1", 2, { cache: { write: 100 } }),
+    ])
+    assert.deepEqual(cacheWriteOnly, {
+        tokens: Math.max(0, 100 - countTokens("hi")),
+        known: true,
+        source: "first-request",
+    })
+})
+
+test("getCurrentTokenUsage tolerates partial token reports", () => {
+    const state = createSessionState()
+    const message = {
+        info: {
+            id: "partial-tokens",
+            role: "assistant",
+            sessionID: "ses_partial_tokens",
+            time: { created: 1 },
+            tokens: { output: 5 },
+        },
+        parts: [],
+    } as WithParts
+
+    assert.equal(getCurrentTokenUsage(state, [message]), 5)
+})
+
+test("getCurrentTokenUsage skips assistants without output tokens", () => {
+    const state = createSessionState()
+    const zeroOutput = {
+        info: {
+            id: "zero-output",
+            role: "assistant",
+            sessionID: "ses_zero_output",
+            time: { created: 1 },
+            tokens: { output: 0 },
+        },
+        parts: [],
+    } as WithParts
+    const noTokens = {
+        info: {
+            id: "no-tokens",
+            role: "assistant",
+            sessionID: "ses_no_tokens",
+            time: { created: 2 },
+        },
+        parts: [],
+    } as WithParts
+
+    assert.equal(getCurrentTokenUsage(state, [zeroOutput]), 0)
+    assert.equal(getCurrentTokenUsage(state, [noTokens]), 0)
 })

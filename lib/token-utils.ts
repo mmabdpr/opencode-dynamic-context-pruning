@@ -6,17 +6,34 @@ import {
 } from "./state"
 import { Logger } from "./logger"
 import * as _anthropicTokenizer from "@anthropic-ai/tokenizer"
-const getAnthropicTokenizer = (_anthropicTokenizer.getTokenizer ??
-    (_anthropicTokenizer as any).default?.getTokenizer) as typeof _anthropicTokenizer.getTokenizer
+
+export type AnthropicTokenizer = {
+    encode(text: string, mode: string): number[]
+}
+
+type TokenizerModule = {
+    getTokenizer?: () => AnthropicTokenizer
+    default?: { getTokenizer?: () => AnthropicTokenizer }
+}
+
+export function resolveGetTokenizer(
+    module: TokenizerModule,
+): (() => AnthropicTokenizer) | undefined {
+    return module.getTokenizer ?? module.default?.getTokenizer
+}
+
+const getAnthropicTokenizer = resolveGetTokenizer(
+    _anthropicTokenizer as unknown as TokenizerModule,
+)!
 
 // The package's countTokens() builds a new tokenizer on every call, which is slow.
 // Build one once and reuse it, encoding the same way countTokens() does.
-let anthropicTokenizer: ReturnType<typeof getAnthropicTokenizer> | undefined
-function anthropicCountTokens(text: string): number {
+let anthropicTokenizer: AnthropicTokenizer | undefined
+function getCachedTokenizer(): AnthropicTokenizer {
     if (!anthropicTokenizer) {
         anthropicTokenizer = getAnthropicTokenizer()
     }
-    return anthropicTokenizer.encode(text.normalize("NFKC"), "all").length
+    return anthropicTokenizer
 }
 import { getLastUserMessage } from "./messages/query"
 
@@ -28,7 +45,8 @@ export function getCurrentTokenUsage(state: SessionState, messages: WithParts[])
         }
 
         const assistantInfo = msg.info as AssistantMessageDto
-        if ((assistantInfo.tokens?.output || 0) <= 0) {
+        const output = assistantInfo.tokens?.output || 0
+        if (output <= 0) {
             continue
         }
 
@@ -41,7 +59,6 @@ export function getCurrentTokenUsage(state: SessionState, messages: WithParts[])
         }
 
         const input = assistantInfo.tokens?.input || 0
-        const output = assistantInfo.tokens?.output || 0
         const reasoning = assistantInfo.tokens?.reasoning || 0
         const cacheRead = assistantInfo.tokens?.cache?.read || 0
         const cacheWrite = assistantInfo.tokens?.cache?.write || 0
@@ -80,10 +97,11 @@ export function getCurrentParams(
     return { providerId, modelId, agent, variant }
 }
 
-export function countTokens(text: string): number {
+export function countTokens(text: string, tokenizer?: AnthropicTokenizer): number {
     if (!text) return 0
     try {
-        return anthropicCountTokens(text)
+        const active = tokenizer ?? getCachedTokenizer()
+        return active.encode(text.normalize("NFKC"), "all").length
     } catch {
         return Math.round(text.length / 4)
     }

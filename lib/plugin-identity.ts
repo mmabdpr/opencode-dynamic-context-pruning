@@ -1,5 +1,5 @@
-import { execFileSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { execFileSync as nodeExecFileSync } from "node:child_process"
+import { existsSync as nodeExistsSync, readFileSync as nodeReadFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -8,17 +8,58 @@ export interface PluginIdentity {
     commit: string
 }
 
-const UNKNOWN = "unknown"
-let cached: PluginIdentity | undefined
+export interface PluginIdentityDependencies {
+    existsSync?: (path: string) => boolean
+    readFileSync?: (path: string, encoding: "utf8") => string
+    execFileSync?: (
+        file: string,
+        args: string[],
+        options: { cwd: string; encoding: "utf8"; timeout: number },
+    ) => string
+    moduleUrl?: string
+    packageName?: string
+    cache?: boolean
+    cacheStore?: PluginIdentityCache
+}
 
-function findPackageRoot(): string | undefined {
-    let directory = dirname(fileURLToPath(import.meta.url))
+export interface PluginIdentityCache {
+    value?: PluginIdentity
+}
+
+const DEFAULT_PACKAGE_NAME = "@tarquinen/opencode-dcp"
+const UNKNOWN = "unknown"
+const defaultCache: PluginIdentityCache = {}
+
+type ResolvedDependencies = {
+    existsSync: (path: string) => boolean
+    readFileSync: (path: string, encoding: "utf8") => string
+    execFileSync: (
+        file: string,
+        args: string[],
+        options: { cwd: string; encoding: "utf8"; timeout: number },
+    ) => string
+    moduleUrl: string
+    packageName: string
+}
+
+function resolveDependencies(dependencies: PluginIdentityDependencies): ResolvedDependencies {
+    return {
+        existsSync: dependencies.existsSync ?? nodeExistsSync,
+        readFileSync: dependencies.readFileSync ?? nodeReadFileSync,
+        execFileSync: dependencies.execFileSync ?? nodeExecFileSync,
+        moduleUrl: dependencies.moduleUrl ?? import.meta.url,
+        packageName: dependencies.packageName ?? DEFAULT_PACKAGE_NAME,
+    }
+}
+
+function findPackageRoot(dependencies: ResolvedDependencies): string | undefined {
+    let directory = dirname(fileURLToPath(dependencies.moduleUrl))
     while (true) {
         const packagePath = join(directory, "package.json")
-        if (existsSync(packagePath)) {
+        if (dependencies.existsSync(packagePath)) {
             try {
-                const packageJson = JSON.parse(readFileSync(packagePath, "utf8"))
-                if (packageJson?.name === "@tarquinen/opencode-dcp") {
+                const packageJson = JSON.parse(dependencies.readFileSync(packagePath, "utf8"))
+                if (packageJson?.name === dependencies.packageName) {
                     return directory
                 }
             } catch {
@@ -33,21 +74,25 @@ function findPackageRoot(): string | undefined {
     }
 }
 
-export function getPluginIdentity(): PluginIdentity {
-    if (cached) {
-        return cached
+export function getPluginIdentity(dependencies: PluginIdentityDependencies = {}): PluginIdentity {
+    const useCache = dependencies.cache !== false
+    const cacheStore = dependencies.cacheStore ?? defaultCache
+    if (useCache && cacheStore.value) {
+        return cacheStore.value
     }
 
-    const root = findPackageRoot()
+    const deps = resolveDependencies(dependencies)
+    const root = findPackageRoot(deps)
     if (!root) {
-        cached = { version: UNKNOWN, commit: UNKNOWN }
-        return cached
+        const identity = { version: UNKNOWN, commit: UNKNOWN }
+        if (useCache) cacheStore.value = identity
+        return identity
     }
 
     let version = UNKNOWN
     let commit = UNKNOWN
     try {
-        const packageJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
+        const packageJson = JSON.parse(deps.readFileSync(join(root, "package.json"), "utf8"))
         if (typeof packageJson.version === "string" && packageJson.version.length > 0) {
             version = packageJson.version
         }
@@ -60,11 +105,13 @@ export function getPluginIdentity(): PluginIdentity {
 
     if (commit === UNKNOWN) {
         try {
-            const result = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
-                cwd: root,
-                encoding: "utf8",
-                timeout: 1000,
-            }).trim()
+            const result = deps
+                .execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+                    cwd: root,
+                    encoding: "utf8",
+                    timeout: 1000,
+                })
+                .trim()
             if (result.length > 0) {
                 commit = result
             }
@@ -73,6 +120,7 @@ export function getPluginIdentity(): PluginIdentity {
         }
     }
 
-    cached = { version, commit }
-    return cached
+    const identity = { version, commit }
+    if (useCache) cacheStore.value = identity
+    return identity
 }
