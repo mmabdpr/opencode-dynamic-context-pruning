@@ -602,19 +602,49 @@ interface RemovalProof {
 }
 
 /**
+ * Re-establish the removal proof immediately before an unlink. A read, inode,
+ * owner-token, or dead-pid mismatch leaves the generation unproven, so callers
+ * must keep it and fail closed instead of removing it.
+ */
+async function proveRemovable(
+    context: LockContext,
+    claimPath: string,
+    proof: RemovalProof,
+): Promise<ExistingFile | undefined> {
+    let final: ExistingFile | undefined
+    try {
+        final = await inspectFile(context.fileSystem, claimPath)
+    } catch {
+        return undefined
+    }
+    if (!final || !sameInode(final.stat, proof.expectedStat)) {
+        return undefined
+    }
+    if (proof.expectedRunId !== undefined && final.metadata?.runId !== proof.expectedRunId) {
+        return undefined
+    }
+    if (proof.requireDead && (!final.metadata || !ownerIsDead(context, final.metadata))) {
+        return undefined
+    }
+    return final
+}
+
+/**
  * Re-link a moved generation without ever clobbering the canonical path.
  *
- * A successfully restored generation returns "changed" and only the extra claim
- * name is removed, after re-verifying that the claim and the canonical path
- * still name the same inode. If the canonical path is already occupied the
- * claim is deliberately kept and "blocked" is returned: discarding an
- * unverified displaced generation could hide a live owner and let a new
- * contender acquire through the vacant path.
+ * A successfully restored generation returns "changed" only when the extra
+ * claim name can be proven removable in the same step: the claim still names
+ * the expected inode and owner token (and, for a takeover, a dead same-host
+ * pid). If the canonical path is already occupied or the proof cannot be
+ * established the claim is deliberately kept and "blocked" is returned:
+ * discarding an unverified displaced generation could hide a live owner and
+ * let a new contender acquire through the vacant path.
  */
 async function restoreClaim(
     context: LockContext,
     claimPath: string,
     path: string,
+    proof: RemovalProof,
 ): Promise<RemovalOutcome> {
     try {
         await context.fileSystem.link(claimPath, path)
@@ -624,11 +654,15 @@ async function restoreClaim(
         if (code === "ENOENT") return "missing"
         throw error
     }
-    const claimStat = await statFile(context.fileSystem, claimPath)
+    // The canonical name must still hold the restored inode before the extra
+    // claim name can be dropped: a successor installed after the link wins and
+    // the claim is left for admission to resolve.
     const pathStat = await statFile(context.fileSystem, path)
+    const claimStat = await statFile(context.fileSystem, claimPath)
     if (!claimStat || !pathStat || !sameInode(claimStat, pathStat)) {
-        // The extra name cannot be proven to be the same generation; leave it
-        // for admission to inspect and fail closed.
+        return "blocked"
+    }
+    if (!(await proveRemovable(context, claimPath, proof))) {
         return "blocked"
     }
     try {
@@ -678,7 +712,7 @@ async function removeGeneration(
     } catch (error) {
         // The generation is detached; put it back before surfacing the read
         // failure so a transient filesystem error cannot strand a live file.
-        await restoreClaim(context, claimPath, path)
+        await restoreClaim(context, claimPath, path, proof)
         throw error
     }
     const matches =
@@ -689,31 +723,26 @@ async function removeGeneration(
             (moved.metadata !== undefined && ownerIsDead(context, moved.metadata))) &&
         (proof.accept === undefined || proof.accept(moved))
     if (!matches) {
-        return await restoreClaim(context, claimPath, path)
+        const observed: RemovalProof = moved
+            ? {
+                  expectedStat: moved.stat,
+                  expectedRunId: moved.metadata?.runId,
+                  requireDead: false,
+              }
+            : proof
+        return await restoreClaim(context, claimPath, path, observed)
     }
     // The signal may have fired while the generation was detached and verified;
     // a caller that already gave up must not destroy the file.
     if (signal.aborted) {
-        return await restoreClaim(context, claimPath, path)
+        return await restoreClaim(context, claimPath, path, proof)
     }
     // Final proof in the same step as the unlink.
-    let final: ExistingFile | undefined
-    try {
-        final = await inspectFile(context.fileSystem, claimPath)
-    } catch {
-        return "blocked"
-    }
-    if (!final || !sameInode(final.stat, proof.expectedStat)) {
-        return "blocked"
-    }
-    if (proof.expectedRunId !== undefined && final.metadata?.runId !== proof.expectedRunId) {
-        return "blocked"
-    }
-    if (proof.requireDead && (!final.metadata || !ownerIsDead(context, final.metadata))) {
+    if (!(await proveRemovable(context, claimPath, proof))) {
         return "blocked"
     }
     if (signal.aborted) {
-        return await restoreClaim(context, claimPath, path)
+        return await restoreClaim(context, claimPath, path, proof)
     }
     try {
         await context.fileSystem.unlink(claimPath)
@@ -749,9 +778,17 @@ async function listClaims(context: LockContext, includeLock: boolean): Promise<C
     const claims: ClaimEntry[] = []
     for (const name of names) {
         if (name.startsWith(`${mutexBase}.stale-`)) {
-            claims.push({ path: join(context.directory, name), canonical: context.mutexPath, mutex: true })
+            claims.push({
+                path: join(context.directory, name),
+                canonical: context.mutexPath,
+                mutex: true,
+            })
         } else if (includeLock && name.startsWith(`${lockBase}.stale-`)) {
-            claims.push({ path: join(context.directory, name), canonical: context.lockPath, mutex: false })
+            claims.push({
+                path: join(context.directory, name),
+                canonical: context.lockPath,
+                mutex: false,
+            })
         }
     }
     return claims
@@ -776,18 +813,15 @@ async function clearClaims(
         if (!existing) continue
         if (ownStat && sameInode(existing.stat, ownStat)) {
             // This acquisition's own freshly created generation was displaced by
-            // a detacher. Publish it back without clobbering; if the canonical
-            // path is occupied it can no longer be ours.
-            const restored = await restoreClaim(context, claim.path, claim.canonical)
+            // a detacher. Publish it back without clobbering. If the canonical
+            // path is occupied it can no longer be ours, and an unproven claim
+            // must never be unlinked: admission stays refused while it exists.
+            const restored = await restoreClaim(context, claim.path, claim.canonical, {
+                expectedStat: existing.stat,
+                expectedRunId: ownerRunId,
+                requireDead: false,
+            })
             if (restored === "changed" || restored === "missing") continue
-            await removeGeneration(
-                context,
-                claim.path,
-                { expectedStat: existing.stat, requireDead: false },
-                ownerRunId,
-                NEVER_ABORTED,
-                removalClaimPathFor(claim.path, ownerRunId),
-            )
             return false
         }
         if (!existing.metadata || !ownerIsDead(context, existing.metadata)) {
@@ -868,7 +902,7 @@ async function enterMutex(
             await removeGeneration(
                 context,
                 context.mutexPath,
-                { expectedStat: first.stat, requireDead: false },
+                { expectedStat: first.stat, expectedRunId: owner.runId, requireDead: false },
                 owner.runId,
                 NEVER_ABORTED,
             )
@@ -924,7 +958,7 @@ async function enterMutex(
         await removeGeneration(
             context,
             context.mutexPath,
-            { expectedStat: retry.stat, requireDead: false },
+            { expectedStat: retry.stat, expectedRunId: owner.runId, requireDead: false },
             owner.runId,
             NEVER_ABORTED,
         )
@@ -958,26 +992,33 @@ async function mutexStillOwnedBy(
  * abort signal fired, because leaving it behind would block every other
  * contender until the mutex lease expired. It uses the same detach-and-verify
  * primitive and never removes a successor.
+ *
+ * Returns false when the guard could not be resolved (a detached claim, a
+ * restored generation, or a failed removal). Strict admission treats that as a
+ * failed renewal instead of admitting while an unverifiable guard survives.
  */
 async function leaveMutex(
     context: LockContext,
     generation: OobLockFileStat,
     ownerRunId: string,
-): Promise<void> {
+): Promise<boolean> {
     try {
         const current = await statFile(context.fileSystem, context.mutexPath)
         if (!current || !sameInode(current, generation) || current.mtimeMs !== generation.mtimeMs) {
-            return
+            return true
         }
-        await removeGeneration(
+        const outcome = await removeGeneration(
             context,
             context.mutexPath,
             { expectedStat: generation, expectedRunId: ownerRunId, requireDead: false },
             ownerRunId,
             NEVER_ABORTED,
         )
+        return outcome === "removed"
     } catch {
-        // Never mask the compression result because the mutex file vanished.
+        // A failed cleanup is unresolved; the caller must not treat the
+        // critical section as safely closed.
+        return false
     }
 }
 
@@ -1070,6 +1111,7 @@ async function withMutex<T>(
         }
         const generation = await enterMutex(context, owner, signal)
         if (generation) {
+            let result: { value: T } | undefined
             try {
                 // Recheck after the awaited mutex acquisition: the abort may
                 // have landed while the create or stale recovery was in
@@ -1077,10 +1119,16 @@ async function withMutex<T>(
                 if (signal.aborted) {
                     return undefined
                 }
-                return await action(generation)
+                result = { value: await action(generation) }
             } finally {
-                await leaveMutex(context, generation, owner.runId)
+                // An unresolved guard cleanup invalidates an otherwise
+                // successful action: admission must not claim the section was
+                // closed while an unverifiable guard survives.
+                if (!(await leaveMutex(context, generation, owner.runId))) {
+                    result = undefined
+                }
             }
+            return result?.value
         }
         if (signal.aborted) {
             return undefined
@@ -1345,11 +1393,7 @@ export function createOobSessionLock(options: OobLockOptions = {}): OobSessionLo
                 // still correspond to a live run. Never treat the vacant
                 // canonical path as free until every claim is proven dead.
                 if (!(await clearClaims(context, metadata.runId, true))) {
-                    throw new OobLockedError(
-                        claimBlockedMessage(context),
-                        sessionID,
-                        lockPath,
-                    )
+                    throw new OobLockedError(claimBlockedMessage(context), sessionID, lockPath)
                 }
                 const created = await createExclusive(context, lockPath, JSON.stringify(metadata))
                 if (created.kind === "created") {
@@ -1361,16 +1405,16 @@ export function createOobSessionLock(options: OobLockOptions = {}): OobSessionLo
                         await removeGeneration(
                             context,
                             lockPath,
-                            { expectedStat: created.stat, requireDead: false },
+                            {
+                                expectedStat: created.stat,
+                                expectedRunId: metadata.runId,
+                                requireDead: false,
+                            },
                             metadata.runId,
                             NEVER_ABORTED,
                         )
                         await closeQuietly(created.handle)
-                        throw new OobLockedError(
-                            claimBlockedMessage(context),
-                            sessionID,
-                            lockPath,
-                        )
+                        throw new OobLockedError(claimBlockedMessage(context), sessionID, lockPath)
                     }
                     return createHandle(context, metadata, created.handle, created.stat)
                 }
