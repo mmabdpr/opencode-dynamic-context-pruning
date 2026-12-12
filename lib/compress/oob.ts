@@ -2014,9 +2014,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         stopDetail = "the run failed"
     } finally {
         try {
-            if (roundTimer) {
-                clearTimeout(roundTimer)
-            }
+            // The round loop always clears its timer before it can leave the
+            // try block, so an unconditional clear is a no-op on every path.
+            clearTimeout(roundTimer)
             await disposeActiveWorker(activeRun?.status)
             const restoreState = loaded?.state ?? input.state
             restoreState.manualMode = previousManualMode
