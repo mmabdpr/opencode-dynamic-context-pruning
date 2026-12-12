@@ -23,6 +23,7 @@ import {
 import {
     OOB_LOCK_HEARTBEAT_MS,
     OOB_LOCK_LEASE_MS,
+    OOB_MUTEX_LEASE_MS,
     OobLockedError,
     createOobSessionLock,
     type OobLockFileHandle,
@@ -120,6 +121,21 @@ class MemoryLockFileSystem implements OobLockFileSystem {
         const ino = this.paths.get(path)
         if (ino === undefined) throw this.error("ENOENT")
         return { mtimeMs: this.inodes.get(ino)!.mtimeMs, dev: 1, ino }
+    }
+
+    async rename(from: string, to: string): Promise<void> {
+        const ino = this.paths.get(from)
+        if (ino === undefined) throw this.error("ENOENT")
+        this.paths.delete(to)
+        this.paths.delete(from)
+        this.paths.set(to, ino)
+    }
+
+    async link(from: string, to: string): Promise<void> {
+        const ino = this.paths.get(from)
+        if (ino === undefined) throw this.error("ENOENT")
+        if (this.paths.has(to)) throw this.error("EEXIST")
+        this.paths.set(to, ino)
     }
 }
 
@@ -6188,8 +6204,8 @@ test("a lease that expires during the renewal write starts no runner", async () 
     assert.equal(releases, 1, "the handle is released exactly once")
 })
 
-test("an expired lease on a live owner returns already-running and starts no runner", async () => {
-    const fileSystem = new MemoryLockFileSystem()
+test("an expired lease on a live owner returns already-running while a dead owner is reclaimed", async () => {
+    const CLOCK = 20_000
     const lockPath = "/mem/locks/ses_rpc_compress.lock"
     const live = {
         sessionID: SESSION_ID,
@@ -6199,39 +6215,63 @@ test("an expired lease on a live owner returns already-running and starts no run
         startedAt: 1,
         heartbeatAt: 1,
     }
-    fileSystem.now = () => 0
-    const stored = await fileSystem.open(lockPath)
-    await stored.write(JSON.stringify(live))
-    await stored.close()
-    let probes = 0
-    const lock = createOobSessionLock({
-        directory: "/mem/locks",
-        fileSystem,
-        now: () => 10_000,
-        pid: () => 1,
-        hostname: () => "host",
-        leaseMs: 1_000,
-        mutexLeaseMs: 1_000,
-        isProcessAlive: () => {
-            probes += 1
-            return true
-        },
-        sleep: async () => {},
-    })
-    const h = harness({ tryAcquire: async (sessionID) => lock.tryAcquire(sessionID, "run-c") })
-    const output = (await h.handler(input(), failWith)) as CompressResult
 
-    assert.equal(failureType(output), "alreadyRunning")
-    assert.equal(h.calls.run, 0, "a live owner blocks even after its lease expires")
-    assert.equal(probes > 0, true, "the liveness seam is consulted")
-    assert.equal(fileSystem.paths.has(lockPath), true)
+    const attempt = async (alive: boolean) => {
+        const fileSystem = new MemoryLockFileSystem()
+        // Seed the expired owner, then advance the filesystem and lock clocks
+        // together so a fresh successor is not already stale.
+        fileSystem.now = () => CLOCK - 8_000
+        const stored = await fileSystem.open(lockPath)
+        await stored.write(JSON.stringify(live))
+        await stored.close()
+        fileSystem.now = () => CLOCK
+        let probes = 0
+        const lock = createOobSessionLock({
+            directory: "/mem/locks",
+            fileSystem,
+            now: () => CLOCK,
+            pid: () => 1,
+            hostname: () => "host",
+            leaseMs: OOB_LOCK_LEASE_MS,
+            mutexLeaseMs: OOB_MUTEX_LEASE_MS,
+            isProcessAlive: () => {
+                probes += 1
+                return alive
+            },
+            sleep: async () => {},
+        })
+        const h = harness({
+            tryAcquire: async (sessionID) => lock.tryAcquire(sessionID, "run-c"),
+        })
+        const output = (await h.handler(input(), failWith)) as CompressResult
+        return { h, output, fileSystem, probes }
+    }
+
+    const blocked = await attempt(true)
+    assert.equal(failureType(blocked.output), "alreadyRunning")
+    assert.equal(blocked.h.calls.run, 0, "a live owner blocks even after its lease expires")
+    assert.equal(blocked.probes > 0, true, "the liveness seam is consulted")
+    assert.equal(blocked.fileSystem.paths.has(lockPath), true)
     assert.equal(
         (
-            JSON.parse(fileSystem.inodes.get(fileSystem.paths.get(lockPath)!)!.data) as {
-                runId: string
-            }
+            JSON.parse(
+                blocked.fileSystem.inodes.get(blocked.fileSystem.paths.get(lockPath)!)!.data,
+            ) as { runId: string }
         ).runId,
         "run-live",
+    )
+
+    const reclaimed = await attempt(false)
+    assert.notEqual(
+        failureType(reclaimed.output),
+        "alreadyRunning",
+        "a fresh successor of a provably dead owner passes admission",
+    )
+    assert.equal(reclaimed.h.calls.run, 1)
+    assert.notEqual(
+        failureType(reclaimed.output),
+        "alreadyRunning",
+        "a fresh successor of a provably dead owner passes admission",
     )
 })
 
@@ -6571,16 +6611,12 @@ test("the context hook settles an automatic save inside its serial section", asy
             { sessionID, instruction: "compress", timeoutMinutes: 5 },
             rpcCallContext(),
         )
-        // The child is disposed before cleanup publication; wait for that
-        // milestone so the cleanup attempt is imminent.
-        const deadline = Date.now() + 5_000
-        while (h.removed.length === 0 && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 5))
-        }
-        assert.equal(h.removed.length, 1)
+        // The write-capable RPC load joins the same serial section, so it (and
+        // therefore the worker) waits behind the gated automatic save.
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        assert.equal(h.removed.length, 0, "the RPC load queues behind the gated serial section")
         // While the automatic write is still gated, the cleanup publication
         // must not have written its pre-save snapshot.
-        await new Promise((resolve) => setTimeout(resolve, 20))
         assert.equal(
             memory.writes.filter((path) => path === statePath).length,
             0,
@@ -6602,6 +6638,217 @@ test("the context hook settles an automatic save inside its serial section", asy
             "the cleanup save must include the automatic update, never overwrite it",
         )
     } finally {
+        await cleanup?.()
+    }
+})
+
+test("an RPC load joins the serial section before its automatic save can overwrite an in-band publish", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_rpc_load_serial_${Date.now()}`
+    const statePath = join("/mem/dcp", `${sessionID}.json`)
+    const memory = memoryStorage()
+    // A stale iteration anchor makes the write-capable RPC load defer an
+    // automatic save that rewrites the state it just read.
+    memory.files.set(
+        statePath,
+        JSON.stringify({
+            prune: { tools: {}, messages: { byMessageId: {}, blocksById: {} } },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: ["m2"],
+            },
+        }),
+    )
+    const io = memory.storage.io!
+    const write = io.writeFile.bind(io)
+    let releaseWrite: () => void = () => {}
+    let enteredWrite: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+        releaseWrite = resolve
+    })
+    const entered = new Promise<void>((resolve) => {
+        enteredWrite = resolve
+    })
+    let gated = false
+    io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+        if (args[0] === statePath && !gated) {
+            gated = true
+            enteredWrite()
+            await gate
+        }
+        return write(...args)
+    }
+
+    const hooks = new Map<string, (event: any) => Promise<unknown>>()
+    const entries = [{ id: "m1", type: "user", text: "hello", time: { created: 1 } }]
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: memory.storage,
+        hooks,
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: memory.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+
+    try {
+        const compressPromise = h.handlers.compress!(
+            { sessionID, instruction: "compress", timeoutMinutes: 5 },
+            rpcCallContext(),
+        )
+        await entered
+
+        // The in-band publish requests the same serial section while the
+        // load's automatic save is suspended. It must queue, not land between
+        // the load's read and that deferred write.
+        const manualPromise = h.handlers.manual!({ sessionID, enabled: true }, rpcCallContext())
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        assert.equal(
+            memory.writes.filter((path) => path === statePath).length,
+            0,
+            "the in-band publish must wait for the load's automatic save",
+        )
+
+        releaseWrite()
+        const [output] = await Promise.all([compressPromise, manualPromise])
+        assert.equal(output.stopped, "completed")
+        const persisted = JSON.parse(memory.files.get(statePath)!) as {
+            manualMode: boolean
+        }
+        assert.equal(
+            persisted.manualMode,
+            true,
+            "the load's automatic save must not overwrite the in-band publish",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("an RPC load aborted while queued behind an in-band section never starts", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_rpc_load_abort_${Date.now()}`
+    const statePath = join("/mem/dcp", `${sessionID}.json`)
+    const memory = memoryStorage()
+    memory.files.set(
+        statePath,
+        JSON.stringify({
+            prune: { tools: {}, messages: { byMessageId: {}, blocksById: {} } },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: ["m2"],
+            },
+        }),
+    )
+    const io = memory.storage.io!
+    const write = io.writeFile.bind(io)
+    let releaseWrite: () => void = () => {}
+    let enteredWrite: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+        releaseWrite = resolve
+    })
+    const entered = new Promise<void>((resolve) => {
+        enteredWrite = resolve
+    })
+    let gated = false
+    io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+        if (args[0] === statePath && !gated) {
+            gated = true
+            enteredWrite()
+            await gate
+        }
+        return write(...args)
+    }
+
+    const hooks = new Map<string, (event: any) => Promise<unknown>>()
+    const entries = [{ id: "m1", type: "user", text: "hello", time: { created: 1 } }]
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: memory.storage,
+        hooks,
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: memory.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+
+    try {
+        const hook = hooks.get("context")
+        assert.ok(hook, "the context hook must be registered")
+        const event = {
+            sessionID,
+            agent: "build",
+            tools: {} as Record<string, unknown>,
+            model: { providerID: "provider", id: "model" },
+            system: [{ type: "text", text: "system" }],
+            messages: [{ id: "m1", role: "user", content: [{ type: "text", text: "hello" }] }],
+        }
+        const hookPromise = hook(event)
+        await entered
+
+        // 20 ms of budget: the load queues behind the in-band section and the
+        // deadline aborts the cancellation signal before it can start.
+        const output = (await h.handlers.compress!(
+            { sessionID, instruction: "compress", timeoutMinutes: 0.02 },
+            rpcCallContext(),
+        )) as CompressResult
+        assert.equal(output.stopped, "timeout")
+        assert.equal(h.created.length, 0, "no worker starts for an aborted load")
+
+        releaseWrite()
+        await hookPromise
+        // Let the queued (now aborted) load enter the section and fail closed.
+        await nextTick()
+        await nextTick()
+        assert.equal(
+            memory.writes.filter((path) => path === statePath).length,
+            1,
+            "only the in-band automatic save runs",
+        )
+    } finally {
+        releaseWrite()
         await cleanup?.()
     }
 })

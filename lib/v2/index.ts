@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
+import { AsyncLocalStorage } from "node:async_hooks"
 import type { ConfigOptions, PluginConfig } from "../config"
 import { Logger, type LoggerDependencies } from "../logger"
 import { PromptStore, type PromptStoreOptions } from "../prompts/store"
@@ -46,6 +47,7 @@ import {
     OobPermissionDeniedError,
     OobPublicationBlockedError,
     OobTargetLocationError,
+    OobWriteRevokedError,
     removeDcpNotices,
     runOutOfBandAgent,
     type OutOfBandResult,
@@ -228,6 +230,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     )
     const sessions = new Map<string, SessionState>()
     const queues = new Map<string, Promise<unknown>>()
+    const serialContext = new AsyncLocalStorage<string>()
     const limits = new Map<string, number>()
     const compressionGate = createOobGate()
     const oobSessions = new Set<string>()
@@ -332,8 +335,20 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             if (aliases[name] && !list.includes(aliases[name]!)) list.push(aliases[name]!)
     }
 
+    /**
+     * Per-session critical section. The section is reentrancy-aware: a route
+     * that already holds it (for example a command handler loading the target
+     * before running out-of-band) runs inline instead of queueing behind
+     * itself. Write-capable RPC loads join this same section so their deferred
+     * automatic saves settle before any in-band command can publish.
+     */
     function serial<T>(sessionID: string, operation: () => Promise<T>): Promise<T> {
-        const pending = (queues.get(sessionID) ?? Promise.resolve()).catch(() => {}).then(operation)
+        if (serialContext.getStore() === sessionID) {
+            return operation()
+        }
+        const pending = (queues.get(sessionID) ?? Promise.resolve())
+            .catch(() => {})
+            .then(() => serialContext.run(sessionID, operation))
         queues.set(sessionID, pending)
         void pending
             .finally(() => {
@@ -341,6 +356,21 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             })
             .catch(() => {})
         return pending
+    }
+
+    /**
+     * Entry fence for a write-capable load that is about to join the session's
+     * critical section. Cancellation and deadline/lease revocation are checked
+     * only once the section is actually held, so a load queued behind an
+     * in-band publisher cannot begin writing on stale authorization.
+     */
+    function assertSerialWriteEntry(
+        loadOptions: { signal?: AbortSignal; assertOwnership?: () => void } | undefined,
+    ): void {
+        if (loadOptions?.signal?.aborted) {
+            throw new OobWriteRevokedError()
+        }
+        loadOptions?.assertOwnership?.()
     }
 
     interface PendingAutomaticSaves {
@@ -786,26 +816,32 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // Automatic saves triggered by the load belong to this section;
             // settle them before the caller proceeds with the run, even when
             // the load itself throws.
-            const load = withAutomaticSaves(async (saves) =>
-                loadOptions?.readOnly
-                    ? loadPlan(sessionID)
-                    : loadCompressionTarget(
-                          sessionID,
-                          undefined,
-                          false,
-                          {
-                              ...options.storage,
-                              signal: loadOptions?.signal,
-                              assertOwnership: loadOptions?.assertOwnership,
-                          },
-                          {
-                              permission: "allow",
-                              allowSubAgents: config.experimental.allowSubAgents,
-                          },
-                          saves.defer,
-                      ),
-            )
-            const loaded = await load()
+            const load = withAutomaticSaves(async (saves) => {
+                if (loadOptions?.readOnly) {
+                    return loadPlan(sessionID)
+                }
+                assertSerialWriteEntry(loadOptions)
+                return loadCompressionTarget(
+                    sessionID,
+                    undefined,
+                    false,
+                    {
+                        ...options.storage,
+                        signal: loadOptions?.signal,
+                        assertOwnership: loadOptions?.assertOwnership,
+                    },
+                    {
+                        permission: "allow",
+                        allowSubAgents: config.experimental.allowSubAgents,
+                    },
+                    saves.defer,
+                )
+            })
+            // Write-capable loads and their deferred automatic saves join the
+            // session's critical section, the same one an in-band command
+            // publishes in. Read-only projections stay outside it. A caller
+            // already holding the section (the command path) runs inline.
+            const loaded = loadOptions?.readOnly ? await load() : await serial(sessionID, load)
             const params = getCurrentParams(loaded.state, loaded.messages, logger)
             if (params.providerId && params.modelId) {
                 const limit = limits.get(`${params.providerId}/${params.modelId}`)
@@ -1332,6 +1368,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // no pending write can land between the runner's final read and
             // its serialized save, including when the load itself throws.
             const load = withAutomaticSaves(async (saves) => {
+                assertSerialWriteEntry(loadOptions)
                 const { state, messages } = await loadCompressionTarget(
                     sessionID,
                     undefined,
@@ -1349,7 +1386,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 )
                 return { state, messages }
             })
-            return await load()
+            // The reload and every automatic save it defers run inside the
+            // session's critical section, so an in-band command cannot publish
+            // a newer state between this read and those writes.
+            return await serial(sessionID, load)
         },
         loadPlan,
         lock: oobLock,
