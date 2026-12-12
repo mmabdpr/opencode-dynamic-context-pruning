@@ -3793,6 +3793,62 @@ test("a native command request fails closed while the shared lock is held", asyn
     }
 })
 
+test("a native compression command reports an unexpected lock failure", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_lock_error"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        lock: {
+            directory: "/mem/locks",
+            tryAcquire: async () => {
+                throw new Error("lock backend exploded")
+            },
+        },
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress --oob" },
+            delivery: "prompt",
+        })
+        assert.equal(h.created.length, 0, "an unexpected lock failure must not start a run")
+        assert.equal(h.sessionGets(), 0, "the failure must surface before any load")
+        assert.ok(
+            h.synthetics.some((notice) =>
+                notice.includes("DCP command failed: lock backend exploded"),
+            ),
+            "the unexpected lock failure must be reported",
+        )
+    } finally {
+        await cleanup?.()
+    }
+})
+
 test("two rapid native command requests cannot both queue a run", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_command_rapid"
