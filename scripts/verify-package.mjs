@@ -192,7 +192,11 @@ function validateRuntimeImportGraph() {
                 continue
             }
 
-            if (entry.specifier === "jsonc-parser/lib/esm/main.js") {
+            // jsonc-parser ships only a UMD `main` and an ESM build without
+            // `type: module`, so the ESM subpath cannot be loaded by plain Node
+            // (extensionless relative imports). Import the bare specifier and
+            // let the bundler/named-export interop handle it instead.
+            if (entry.specifier === "jsonc-parser") {
                 continue
             }
 
