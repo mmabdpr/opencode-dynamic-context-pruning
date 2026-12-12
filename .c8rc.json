@@ -1,7 +1,7 @@
 {
     "all": true,
     "src": ["."],
-    "include": ["lib/**/*.ts", "lib/**/*.tsx", "index.ts", "tui.tsx"],
+    "include": ["lib/**/*.ts", "lib/**/*.tsx", "index.ts", "tui.tsx", "cli/**/*.ts"],
     "exclude": [
         "**/types.ts",
         "**/*.d.ts",
