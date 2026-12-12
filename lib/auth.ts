@@ -12,6 +12,8 @@ export function getAuthorizationHeader(): string | undefined {
     return `Basic ${credentials}`
 }
 
+// Legacy V1 entry helper: the V2 setup path never configures client auth, and
+// this is removed with the V1 entry in the next migration slice.
 export function configureClientAuth(client: any): any {
     const authHeader = getAuthorizationHeader()
 

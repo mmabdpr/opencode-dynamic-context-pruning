@@ -1,4 +1,4 @@
-import type { SessionState, WithParts } from "../../state"
+import type { SessionState, UserMessageDto, WithParts } from "../../state"
 import type { PluginConfig } from "../../config"
 import {
     appendGuidanceToDcpTag,
@@ -6,7 +6,6 @@ import {
     renderMessagePriorityGuidance,
 } from "../../prompts/extensions/nudge"
 import type { RuntimePrompts } from "../../prompts/store"
-import type { UserMessage } from "@opencode-ai/sdk/v2"
 import {
     type CompressionPriorityMap,
     type MessagePriority,
@@ -77,7 +76,7 @@ export function getModelInfo(messages: WithParts[]): LastUserModelContext {
         }
     }
 
-    const userInfo = lastUserMessage.info as UserMessage
+    const userInfo = lastUserMessage.info as UserMessageDto
     return {
         providerId: userInfo.model.providerID,
         modelId: userInfo.model.modelID,

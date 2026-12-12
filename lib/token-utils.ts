@@ -1,5 +1,9 @@
-import { SessionState, WithParts } from "./state"
-import { AssistantMessage, UserMessage } from "@opencode-ai/sdk/v2"
+import {
+    type AssistantMessageDto,
+    type SessionState,
+    type UserMessageDto,
+    type WithParts,
+} from "./state"
 import { Logger } from "./logger"
 import * as _anthropicTokenizer from "@anthropic-ai/tokenizer"
 const getAnthropicTokenizer = (_anthropicTokenizer.getTokenizer ??
@@ -23,7 +27,7 @@ export function getCurrentTokenUsage(state: SessionState, messages: WithParts[])
             continue
         }
 
-        const assistantInfo = msg.info as AssistantMessage
+        const assistantInfo = msg.info as AssistantMessageDto
         if ((assistantInfo.tokens?.output || 0) <= 0) {
             continue
         }
@@ -67,7 +71,7 @@ export function getCurrentParams(
             variant: undefined,
         }
     }
-    const userInfo = userMsg.info as UserMessage
+    const userInfo = userMsg.info as UserMessageDto
     const agent: string | undefined = userInfo.agent
     const providerId: string | undefined = userInfo.model?.providerID
     const modelId: string | undefined = userInfo.model?.modelID
