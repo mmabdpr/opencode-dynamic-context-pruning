@@ -1655,7 +1655,7 @@ test("a worker write from an independent context queues and two publications bot
                     compressedTokens: 10,
                     summaryTokens: 5,
                     durationMs: 0,
-                summary: "[Compressed conversation section]\nsummary",
+                    summary: "[Compressed conversation section]\nsummary",
                     topic: String((toolCtx as any).callID ?? "call"),
                     startId: "@1@",
                     endId: "@2@",
@@ -1704,8 +1704,9 @@ test("a worker write from an independent context queues and two publications bot
         ownership: { runId: "run-worker-section", active: true, controller: new AbortController() },
     }
     host.runtime.register(run)
-    const compress = createOutOfBandTools(host).find((entry) => entry.name === "dcp_oob_compress")!
-        .definition
+    const compress = createOutOfBandTools(host).find(
+        (entry) => entry.name === "dcp_oob_compress",
+    )!.definition
     const toolCtx = {
         sessionID: child,
         agent: "build",

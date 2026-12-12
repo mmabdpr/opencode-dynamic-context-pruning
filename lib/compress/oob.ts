@@ -1649,276 +1649,279 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
             // the same queue the command host uses; when no seam is supplied
             // (unit fixtures) the body runs inline.
             const executeWrite = async () => {
-            if (run.status !== "running") {
-                throw new Error(
-                    run.status === "budget-exhausted"
-                        ? "DCP out-of-band write budget is exhausted; stop writing and report."
-                        : `DCP out-of-band run is ${run.status}; no further writes are allowed.`,
-                )
-            }
-
-            const loaded = await loadRunTarget(host, run, true, true)
-            if (loaded.state.compressPermission !== "allow") {
-                throw new Error(
-                    'DCP out-of-band compression requires compress permission "allow" for the target session.',
-                )
-            }
-            const actualRevision = targetRevision(loaded.state, loaded.messages)
-            if (run.revision !== actualRevision) {
-                throw new Error(
-                    "DCP out-of-band write rejected: the target context changed since the last successful write. Call dcp_oob_overview again, re-read the content, and retry.",
-                )
-            }
-            assertRunMutable(host, run)
-
-            const start = parseBoundaryId(args.startId, loaded.state.idFormat)
-            const end = parseBoundaryId(args.endId, loaded.state.idFormat)
-            if (!start || !end) {
-                throw new Error(
-                    "startId and endId must be message refs, or the same active block ref.",
-                )
-            }
-
-            const callId = `oob-${run.runId}-${run.writes + 1}`
-            let blockRef: string
-            let summaryTokens: number
-            let reclaimedTokens: number
-            let afterLoad = loaded
-
-            /**
-             * Record the committed write's metrics before any post-commit
-             * await. The write has already mutated `loaded.state` in place, so
-             * the timeout fallback can read one coherent {tokens, blocks,
-             * chunks} snapshot even when the immediate reload that follows
-             * stalls or fails. Without this, a persistence success followed by
-             * a stalled reload reports the previous projection and omits the
-             * committed chunk.
-             */
-            const recordCommit = (reclaimed: number): void => {
-                run.writes += 1
-                run.reclaimedTokens += reclaimed
-                const projection = projectContextTokens(
-                    loaded.state,
-                    loaded.messages,
-                    run.reclaimedTokens,
-                )
-                run.lastProjectedTokens = projection.projectedContextTokens
-                run.committed = {
-                    tokens: projection.projectedContextTokens,
-                    blocks: loaded.state.prune.messages.activeBlockIds.size,
-                    chunks: run.writes,
-                }
-                run.revision = targetRevision(loaded.state, loaded.messages)
-                if (reclaimed <= 0) {
-                    run.consecutiveNoProgress++
-                } else {
-                    run.consecutiveNoProgress = 0
-                }
-            }
-
-            if (start.kind === "compressed-block" || end.kind === "compressed-block") {
-                if (
-                    start.kind !== "compressed-block" ||
-                    end.kind !== "compressed-block" ||
-                    start.blockId !== end.blockId
-                ) {
+                if (run.status !== "running") {
                     throw new Error(
-                        "Mixed or multi-block ranges are not supported. Compress raw message ranges with message refs, or replace exactly one active block with the same block ref in startId and endId.",
+                        run.status === "budget-exhausted"
+                            ? "DCP out-of-band write budget is exhausted; stop writing and report."
+                            : `DCP out-of-band run is ${run.status}; no further writes are allowed.`,
                     )
                 }
-                const block = loaded.state.prune.messages.blocksById.get(start.blockId)
-                if (!block || !block.active || block.deactivatedByUser) {
+
+                const loaded = await loadRunTarget(host, run, true, true)
+                if (loaded.state.compressPermission !== "allow") {
                     throw new Error(
-                        `Compressed block ${args.startId} is not active. Call dcp_oob_overview again.`,
+                        'DCP out-of-band compression requires compress permission "allow" for the target session.',
                     )
                 }
-                const readSummary = run.blockReads.get(block.blockId)
-                if (readSummary === undefined) {
+                const actualRevision = targetRevision(loaded.state, loaded.messages)
+                if (run.revision !== actualRevision) {
                     throw new Error(
-                        `Read compressed block ${args.startId} to completion with dcp_oob_read before replacing it.`,
-                    )
-                }
-                if (readSummary !== block.summary) {
-                    throw new Error(
-                        `Compressed block ${args.startId} changed since it was read. Read it again before replacing it.`,
+                        "DCP out-of-band write rejected: the target context changed since the last successful write. Call dcp_oob_overview again, re-read the content, and retry.",
                     )
                 }
                 assertRunMutable(host, run)
 
-                const replaced = await applyRecompressedBlock({
-                    state: loaded.state,
-                    messages: loaded.messages,
-                    logger: host.logger,
-                    block,
-                    summary: args.summary,
-                    topic: args.topic,
-                    compressCallId: callId,
-                    expectedSummary: readSummary,
-                    storage: {
-                        ...host.storage,
-                        signal: run.ownership.controller.signal,
-                        assertOwnership: () => assertRunOwnership(run),
-                    },
-                    assertOwnership: () => assertRunOwnership(run),
-                    onPersistenceError: (error) => {
-                        run.persistenceError ??= error
-                    },
-                })
-                run.blockReads.delete(block.blockId)
-                blockRef = formatBlockRef(replaced.blockId, loaded.state.idFormat)
-                summaryTokens = replaced.summaryTokens
-                reclaimedTokens = replaced.reclaimedTokens
-                recordCommit(reclaimedTokens)
-                afterLoad = await loadRunTarget(host, run, true, true)
-            } else {
-                const startMessageId = loaded.state.messageIds.byRef.get(start.ref)
-                const endMessageId = loaded.state.messageIds.byRef.get(end.ref)
-                if (!startMessageId || !endMessageId) {
+                const start = parseBoundaryId(args.startId, loaded.state.idFormat)
+                const end = parseBoundaryId(args.endId, loaded.state.idFormat)
+                if (!start || !end) {
                     throw new Error(
-                        "startId or endId is not mapped to a current message. Call dcp_oob_overview again.",
-                    )
-                }
-                const startIndex = loaded.messages.findIndex(
-                    (message) => message.info.id === startMessageId,
-                )
-                const endIndex = loaded.messages.findIndex(
-                    (message) => message.info.id === endMessageId,
-                )
-                if (startIndex === -1 || endIndex === -1) {
-                    throw new Error(
-                        "startId or endId is no longer in the target context. Call dcp_oob_overview again.",
-                    )
-                }
-                if (startIndex > endIndex) {
-                    throw new Error("startId appears after endId.")
-                }
-                const readText = run.rangeReads.get(`${start.ref}:${end.ref}`)
-                if (readText === undefined) {
-                    throw new Error(
-                        `Read messages ${start.ref}..${end.ref} to completion with dcp_oob_read before compressing this range.`,
-                    )
-                }
-                if (buildTranscript(loaded.messages, startIndex, endIndex) !== readText) {
-                    throw new Error(
-                        "DCP out-of-band write rejected: the raw range changed since it was read. Re-read it and retry.",
+                        "startId and endId must be message refs, or the same active block ref.",
                     )
                 }
 
-                const beforeBlockIds = new Set(loaded.state.prune.messages.blocksById.keys())
-                const messageID =
-                    [...loaded.messages]
-                        .reverse()
-                        .find(
-                            (message) =>
-                                typeof message.info?.id === "string" &&
-                                !isDcpNoticeMessage(message),
-                        )?.info?.id ?? loaded.messages[loaded.messages.length - 1]?.info?.id
-                if (!messageID) {
-                    throw new Error("The target session has no messages to anchor a compression.")
+                const callId = `oob-${run.runId}-${run.writes + 1}`
+                let blockRef: string
+                let summaryTokens: number
+                let reclaimedTokens: number
+                let afterLoad = loaded
+
+                /**
+                 * Record the committed write's metrics before any post-commit
+                 * await. The write has already mutated `loaded.state` in place, so
+                 * the timeout fallback can read one coherent {tokens, blocks,
+                 * chunks} snapshot even when the immediate reload that follows
+                 * stalls or fails. Without this, a persistence success followed by
+                 * a stalled reload reports the previous projection and omits the
+                 * committed chunk.
+                 */
+                const recordCommit = (reclaimed: number): void => {
+                    run.writes += 1
+                    run.reclaimedTokens += reclaimed
+                    const projection = projectContextTokens(
+                        loaded.state,
+                        loaded.messages,
+                        run.reclaimedTokens,
+                    )
+                    run.lastProjectedTokens = projection.projectedContextTokens
+                    run.committed = {
+                        tokens: projection.projectedContextTokens,
+                        blocks: loaded.state.prune.messages.activeBlockIds.size,
+                        chunks: run.writes,
+                    }
+                    run.revision = targetRevision(loaded.state, loaded.messages)
+                    if (reclaimed <= 0) {
+                        run.consecutiveNoProgress++
+                    } else {
+                        run.consecutiveNoProgress = 0
+                    }
                 }
 
-                assertRunMutable(host, run)
-                // The command host already holds serial(targetSessionID). The
-                // child must apply directly to the target and never re-enter it.
-                // The bypass is scoped to this one authorized invocation and
-                // never lives on SessionState, so an ordinary compress tool
-                // sharing the target state can neither see nor inherit it.
-                await host
-                    .legacyFor(loaded.state, {
-                        onPersistenceError: (error) => {
-                            run.persistenceError ??= error
-                        },
+                if (start.kind === "compressed-block" || end.kind === "compressed-block") {
+                    if (
+                        start.kind !== "compressed-block" ||
+                        end.kind !== "compressed-block" ||
+                        start.blockId !== end.blockId
+                    ) {
+                        throw new Error(
+                            "Mixed or multi-block ranges are not supported. Compress raw message ranges with message refs, or replace exactly one active block with the same block ref in startId and endId.",
+                        )
+                    }
+                    const block = loaded.state.prune.messages.blocksById.get(start.blockId)
+                    if (!block || !block.active || block.deactivatedByUser) {
+                        throw new Error(
+                            `Compressed block ${args.startId} is not active. Call dcp_oob_overview again.`,
+                        )
+                    }
+                    const readSummary = run.blockReads.get(block.blockId)
+                    if (readSummary === undefined) {
+                        throw new Error(
+                            `Read compressed block ${args.startId} to completion with dcp_oob_read before replacing it.`,
+                        )
+                    }
+                    if (readSummary !== block.summary) {
+                        throw new Error(
+                            `Compressed block ${args.startId} changed since it was read. Read it again before replacing it.`,
+                        )
+                    }
+                    assertRunMutable(host, run)
+
+                    const replaced = await applyRecompressedBlock({
+                        state: loaded.state,
+                        messages: loaded.messages,
+                        logger: host.logger,
+                        block,
+                        summary: args.summary,
+                        topic: args.topic,
+                        compressCallId: callId,
+                        expectedSummary: readSummary,
                         storage: {
                             ...host.storage,
                             signal: run.ownership.controller.signal,
                             assertOwnership: () => assertRunOwnership(run),
                         },
                         assertOwnership: () => assertRunOwnership(run),
-                        manualModeBypass: true,
+                        onPersistenceError: (error) => {
+                            run.persistenceError ??= error
+                        },
                     })
-                    .execute(
-                        {
-                            topic: args.topic.slice(0, 80),
-                            content: [
-                                {
-                                    startId: start.ref,
-                                    endId: end.ref,
-                                    summary: args.summary,
-                                },
-                            ],
-                        },
-                        {
-                            sessionID: run.targetSessionID,
-                            messageID,
-                            callID: callId,
-                            agent: run.agent ?? "build",
-                            directory: run.directory,
-                            worktree: run.directory,
-                            abort: new AbortController().signal,
-                            ask: async () => {},
-                            metadata: () => {},
-                        },
+                    run.blockReads.delete(block.blockId)
+                    blockRef = formatBlockRef(replaced.blockId, loaded.state.idFormat)
+                    summaryTokens = replaced.summaryTokens
+                    reclaimedTokens = replaced.reclaimedTokens
+                    recordCommit(reclaimedTokens)
+                    afterLoad = await loadRunTarget(host, run, true, true)
+                } else {
+                    const startMessageId = loaded.state.messageIds.byRef.get(start.ref)
+                    const endMessageId = loaded.state.messageIds.byRef.get(end.ref)
+                    if (!startMessageId || !endMessageId) {
+                        throw new Error(
+                            "startId or endId is not mapped to a current message. Call dcp_oob_overview again.",
+                        )
+                    }
+                    const startIndex = loaded.messages.findIndex(
+                        (message) => message.info.id === startMessageId,
                     )
+                    const endIndex = loaded.messages.findIndex(
+                        (message) => message.info.id === endMessageId,
+                    )
+                    if (startIndex === -1 || endIndex === -1) {
+                        throw new Error(
+                            "startId or endId is no longer in the target context. Call dcp_oob_overview again.",
+                        )
+                    }
+                    if (startIndex > endIndex) {
+                        throw new Error("startId appears after endId.")
+                    }
+                    const readText = run.rangeReads.get(`${start.ref}:${end.ref}`)
+                    if (readText === undefined) {
+                        throw new Error(
+                            `Read messages ${start.ref}..${end.ref} to completion with dcp_oob_read before compressing this range.`,
+                        )
+                    }
+                    if (buildTranscript(loaded.messages, startIndex, endIndex) !== readText) {
+                        throw new Error(
+                            "DCP out-of-band write rejected: the raw range changed since it was read. Re-read it and retry.",
+                        )
+                    }
 
-                const created =
-                    [...loaded.state.prune.messages.blocksById.values()].find(
-                        (block) => block.compressCallId === callId,
-                    ) ??
-                    [...loaded.state.prune.messages.blocksById.values()]
-                        .filter((block) => !beforeBlockIds.has(block.blockId))
-                        .sort((left, right) => right.blockId - left.blockId)[0]
-                if (!created) {
-                    throw new Error("The range compressor did not create a compression block.")
+                    const beforeBlockIds = new Set(loaded.state.prune.messages.blocksById.keys())
+                    const messageID =
+                        [...loaded.messages]
+                            .reverse()
+                            .find(
+                                (message) =>
+                                    typeof message.info?.id === "string" &&
+                                    !isDcpNoticeMessage(message),
+                            )?.info?.id ?? loaded.messages[loaded.messages.length - 1]?.info?.id
+                    if (!messageID) {
+                        throw new Error(
+                            "The target session has no messages to anchor a compression.",
+                        )
+                    }
+
+                    assertRunMutable(host, run)
+                    // The command host already holds serial(targetSessionID). The
+                    // child must apply directly to the target and never re-enter it.
+                    // The bypass is scoped to this one authorized invocation and
+                    // never lives on SessionState, so an ordinary compress tool
+                    // sharing the target state can neither see nor inherit it.
+                    await host
+                        .legacyFor(loaded.state, {
+                            onPersistenceError: (error) => {
+                                run.persistenceError ??= error
+                            },
+                            storage: {
+                                ...host.storage,
+                                signal: run.ownership.controller.signal,
+                                assertOwnership: () => assertRunOwnership(run),
+                            },
+                            assertOwnership: () => assertRunOwnership(run),
+                            manualModeBypass: true,
+                        })
+                        .execute(
+                            {
+                                topic: args.topic.slice(0, 80),
+                                content: [
+                                    {
+                                        startId: start.ref,
+                                        endId: end.ref,
+                                        summary: args.summary,
+                                    },
+                                ],
+                            },
+                            {
+                                sessionID: run.targetSessionID,
+                                messageID,
+                                callID: callId,
+                                agent: run.agent ?? "build",
+                                directory: run.directory,
+                                worktree: run.directory,
+                                abort: new AbortController().signal,
+                                ask: async () => {},
+                                metadata: () => {},
+                            },
+                        )
+
+                    const created =
+                        [...loaded.state.prune.messages.blocksById.values()].find(
+                            (block) => block.compressCallId === callId,
+                        ) ??
+                        [...loaded.state.prune.messages.blocksById.values()]
+                            .filter((block) => !beforeBlockIds.has(block.blockId))
+                            .sort((left, right) => right.blockId - left.blockId)[0]
+                    if (!created) {
+                        throw new Error("The range compressor did not create a compression block.")
+                    }
+                    blockRef = activeBlockRef(created, loaded.state)
+                    summaryTokens = created.summaryTokens
+                    const consumedSummaryTokens = created.consumedBlockIds.reduce(
+                        (sum, blockId) =>
+                            sum +
+                            (loaded.state.prune.messages.blocksById.get(blockId)?.summaryTokens ??
+                                0),
+                        0,
+                    )
+                    reclaimedTokens =
+                        created.compressedTokens + consumedSummaryTokens - created.summaryTokens
+                    recordCommit(reclaimedTokens)
+                    afterLoad = await loadRunTarget(host, run, true, true)
                 }
-                blockRef = activeBlockRef(created, loaded.state)
-                summaryTokens = created.summaryTokens
-                const consumedSummaryTokens = created.consumedBlockIds.reduce(
-                    (sum, blockId) =>
-                        sum +
-                        (loaded.state.prune.messages.blocksById.get(blockId)?.summaryTokens ?? 0),
-                    0,
+
+                // The commit snapshot was recorded before the reload. Recompute a
+                // read-only projection only for the tool response; never let it
+                // replace the committed metrics the timeout fallback reads.
+                const projection = projectContextTokens(
+                    afterLoad.state,
+                    afterLoad.messages,
+                    run.reclaimedTokens,
                 )
-                reclaimedTokens =
-                    created.compressedTokens + consumedSummaryTokens - created.summaryTokens
-                recordCommit(reclaimedTokens)
-                afterLoad = await loadRunTarget(host, run, true, true)
-            }
 
-            // The commit snapshot was recorded before the reload. Recompute a
-            // read-only projection only for the tool response; never let it
-            // replace the committed metrics the timeout fallback reads.
-            const projection = projectContextTokens(
-                afterLoad.state,
-                afterLoad.messages,
-                run.reclaimedTokens,
-            )
+                let budgetLine = `writesRemaining: ${Math.max(0, run.maxWrites - run.writes)}`
+                if (run.consecutiveNoProgress >= OOB_CONSECUTIVE_NO_PROGRESS_LIMIT) {
+                    run.status = "no-progress"
+                    budgetLine =
+                        "status: stopped after consecutive writes with no net token reduction; stop and report"
+                } else if (run.writes >= run.maxWrites) {
+                    run.status = "budget-exhausted"
+                    budgetLine =
+                        "status: round write budget exhausted; stop writing. If more compression is needed, finish with DCP-OOB: CONTINUE so the parent can start a fresh round."
+                }
 
-            let budgetLine = `writesRemaining: ${Math.max(0, run.maxWrites - run.writes)}`
-            if (run.consecutiveNoProgress >= OOB_CONSECUTIVE_NO_PROGRESS_LIMIT) {
-                run.status = "no-progress"
-                budgetLine =
-                    "status: stopped after consecutive writes with no net token reduction; stop and report"
-            } else if (run.writes >= run.maxWrites) {
-                run.status = "budget-exhausted"
-                budgetLine =
-                    "status: round write budget exhausted; stop writing. If more compression is needed, finish with DCP-OOB: CONTINUE so the parent can start a fresh round."
-            }
-
-            return {
-                output: [
-                    "DCP out-of-band write applied.",
-                    `write: ${run.writes}/${run.maxWrites}`,
-                    `target: ${run.targetSessionID}`,
-                    `block: ${blockRef}`,
-                    `summaryTokens: ${summaryTokens}`,
-                    `reclaimedTokens: ${reclaimedTokens}`,
-                    `projectedContextTokens: ${projection.projectedContextTokens}`,
-                    `reportedContextTokens: ${projection.reportedContextTokens}`,
-                    `modelContextLimit: ${afterLoad.state.modelContextLimit && afterLoad.state.modelContextLimit > 0 ? afterLoad.state.modelContextLimit : "unknown"}`,
-                    `activeCompressionBlocks: ${[...afterLoad.state.prune.messages.blocksById.values()].filter((block) => block.active).length}`,
-                    budgetLine,
-                ].join("\n"),
-            }
+                return {
+                    output: [
+                        "DCP out-of-band write applied.",
+                        `write: ${run.writes}/${run.maxWrites}`,
+                        `target: ${run.targetSessionID}`,
+                        `block: ${blockRef}`,
+                        `summaryTokens: ${summaryTokens}`,
+                        `reclaimedTokens: ${reclaimedTokens}`,
+                        `projectedContextTokens: ${projection.projectedContextTokens}`,
+                        `reportedContextTokens: ${projection.reportedContextTokens}`,
+                        `modelContextLimit: ${afterLoad.state.modelContextLimit && afterLoad.state.modelContextLimit > 0 ? afterLoad.state.modelContextLimit : "unknown"}`,
+                        `activeCompressionBlocks: ${[...afterLoad.state.prune.messages.blocksById.values()].filter((block) => block.active).length}`,
+                        budgetLine,
+                    ].join("\n"),
+                }
             }
             return host.serialize
                 ? host.serialize(run.targetSessionID, executeWrite)

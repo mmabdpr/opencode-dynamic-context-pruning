@@ -1335,9 +1335,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     // renewal is the last await before the
                                     // runner, and the runner is started outside
                                     // the session queue.
-                                    if (
-                                        !(await renewAdmissionLease(admitted.lockHandle))
-                                    ) {
+                                    if (!(await renewAdmissionLease(admitted.lockHandle))) {
                                         await announceOobGateRejection(deferredRun.sessionID, {
                                             ok: false,
                                             reason: "active",
