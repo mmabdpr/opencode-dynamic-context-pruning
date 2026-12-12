@@ -45,6 +45,33 @@ npm run check:package     # Build and validate the npm package
 npm run format:check      # Formatting
 ```
 
+## Coverage Gate
+
+Every runtime module changed or added by a task must reach 100% line, branch,
+function, and statement coverage before review. Coverage comes from unit tests
+that inject fakes for filesystem, network, OpenCode SDK, child-process, clock, and
+environment access; sandbox and lab runs are supplementary evidence, never
+coverage. Refactor for testability instead of weakening the tests.
+
+```sh
+npm run test:coverage                    # full report; includes zero-hit files
+npm run coverage:check -- 'lib/state/**' # gate one module or glob
+npm run test:coverage:strict             # enforce 100% on every included file
+```
+
+`npm run test:coverage` writes `coverage/coverage-summary.json`,
+`coverage/lcov.info`, and a text table. The `--all` configuration in
+[.c8rc.json](.c8rc.json) includes modules that no test imports so untested code
+is visible instead of silently absent. `npm run coverage:check -- '<glob>'`
+accepts one or more globs (`*`, `**`, `?`), fails when a pattern matches no file
+or when any selected file is below 100% on any of the four metrics, and prints
+the offending rows.
+
+Type-only modules (`**/types.ts`, `**/*.d.ts`) and generated prompt files
+(`lib/prompts/**/*.generated.ts`) are excluded because they contain no runtime
+statements. Dev-only tooling (`tests/**`, `scripts/**`) is excluded because it is
+never shipped.
+
 ## Compatibility
 
 DCP provides server and terminal integrations for OpenCode V1 and V2, using shared

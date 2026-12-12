@@ -6,6 +6,9 @@ bun.lock
 dist/
 *.tgz
 
+# Coverage reports
+coverage/
+
 # Logs
 *.log
 npm-debug.log*
