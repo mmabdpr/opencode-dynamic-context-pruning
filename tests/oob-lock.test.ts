@@ -1,13 +1,17 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises"
 import { homedir, hostname as osHostname, tmpdir } from "node:os"
 import { join } from "node:path"
 import {
     createOobSessionLock,
     isOobLockedError,
+    OOB_ALREADY_RUNNING_NOTICE,
+    OOB_LOCK_HEARTBEAT_MS,
     OOB_LOCK_LEASE_MS,
     OobLockedError,
+    notifyIfOobLocked,
+    sendOobLockedNotice,
     type OobLockFileSystem,
     type OobLockMetadata,
 } from "../lib/compress/oob-lock"
@@ -20,13 +24,28 @@ function errno(code: string): NodeJS.ErrnoException {
 
 class FakeFileSystem implements OobLockFileSystem {
     files = new Map<string, string>()
+    mtimes = new Map<string, number>()
     directories = new Set<string>()
+    now: () => number = () => 0
     readError?: NodeJS.ErrnoException
     writeError?: NodeJS.ErrnoException
+    writeErrorFor = new Map<string, NodeJS.ErrnoException>()
     unlinkError?: NodeJS.ErrnoException
+    unlinkErrorFor = new Map<string, NodeJS.ErrnoException>()
     renameError?: NodeJS.ErrnoException
     renameErrorOnce?: NodeJS.ErrnoException
-    onStaleRename?: (from: string, to: string) => void
+    renameErrorFor = new Map<string, NodeJS.ErrnoException>()
+    statError?: NodeJS.ErrnoException
+    statErrorOnce?: NodeJS.ErrnoException
+    afterRead?: (path: string) => Promise<void> | void
+    afterWrite?: (path: string, options?: { flag?: string }) => Promise<void> | void
+    afterUnlink?: (path: string) => Promise<void> | void
+    afterRename?: (from: string, to: string) => Promise<void> | void
+
+    setFile(path: string, data: string, mtime = this.now()): void {
+        this.files.set(path, data)
+        this.mtimes.set(path, mtime)
+    }
 
     async mkdir(path: string): Promise<unknown> {
         this.directories.add(path)
@@ -37,19 +56,28 @@ class FakeFileSystem implements OobLockFileSystem {
         if (this.readError) throw this.readError
         const value = this.files.get(path)
         if (value === undefined) throw errno("ENOENT")
+        await this.afterRead?.(path)
         return value
     }
 
     async writeFile(path: string, data: string, options?: { flag?: string }): Promise<unknown> {
         if (this.writeError) throw this.writeError
+        const specificWrite = this.writeErrorFor.get(path)
+        if (specificWrite) throw specificWrite
         if (options?.flag === "wx" && this.files.has(path)) throw errno("EEXIST")
         this.files.set(path, data)
+        this.mtimes.set(path, this.now())
+        await this.afterWrite?.(path, options)
         return undefined
     }
 
     async unlink(path: string): Promise<void> {
         if (this.unlinkError) throw this.unlinkError
+        const specificUnlink = this.unlinkErrorFor.get(path)
+        if (specificUnlink) throw specificUnlink
         if (!this.files.delete(path)) throw errno("ENOENT")
+        this.mtimes.delete(path)
+        await this.afterUnlink?.(path)
     }
 
     async rename(from: string, to: string): Promise<void> {
@@ -59,14 +87,28 @@ class FakeFileSystem implements OobLockFileSystem {
             throw error
         }
         if (this.renameError) throw this.renameError
-        if (this.onStaleRename && to.includes(".stale.")) {
-            this.onStaleRename(from, to)
-            return
-        }
+        const specificRename = this.renameErrorFor.get(from)
+        if (specificRename) throw specificRename
         const value = this.files.get(from)
         if (value === undefined) throw errno("ENOENT")
+        const mtime = this.mtimes.get(from) ?? this.now()
         this.files.delete(from)
+        this.mtimes.delete(from)
         this.files.set(to, value)
+        this.mtimes.set(to, mtime)
+        await this.afterRename?.(from, to)
+    }
+
+    async stat(path: string): Promise<{ mtimeMs: number }> {
+        if (this.statErrorOnce) {
+            const error = this.statErrorOnce
+            this.statErrorOnce = undefined
+            throw error
+        }
+        if (this.statError) throw this.statError
+        const mtime = this.mtimes.get(path)
+        if (mtime === undefined && !this.files.has(path)) throw errno("ENOENT")
+        return { mtimeMs: mtime ?? this.now() }
     }
 }
 
@@ -98,10 +140,12 @@ function setup(
         time?: ReturnType<typeof clock>
         leaseMs?: number
         isProcessAlive?: (pid: number) => boolean
+        sleep?: (ms: number) => Promise<void>
     } = {},
 ) {
     const fileSystem = overrides.fileSystem ?? new FakeFileSystem()
     const time = overrides.time ?? clock()
+    fileSystem.now = time.now
     const lock = createOobSessionLock({
         directory: "/locks",
         fileSystem,
@@ -110,9 +154,10 @@ function setup(
         hostname: () => "host-a",
         leaseMs: overrides.leaseMs ?? 1_000,
         isProcessAlive: overrides.isProcessAlive ?? (() => true),
+        sleep: overrides.sleep ?? (async () => {}),
     })
     const lockPath = join("/locks", "ses_a.lock")
-    return { fileSystem, time, lock, lockPath }
+    return { fileSystem, time, lock, lockPath, mutexPath: `${lockPath}.reclaim` }
 }
 
 test("acquires a session lock with complete metadata and releases it", async () => {
@@ -156,6 +201,7 @@ test("fails closed while a live run owns the session", async () => {
             return true
         },
     )
+    assert.equal(fileSystem.files.has(lockPath), true)
 })
 
 test("reclaims a lock whose same-host process is dead", async () => {
@@ -164,7 +210,7 @@ test("reclaims a lock whose same-host process is dead", async () => {
         fileSystem,
         isProcessAlive: (pid) => pid !== 42,
     })
-    fileSystem.files.set(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
 
     const handle = await lock.tryAcquire("ses_a", "run-a")
     assert.equal(handle.isHeld(), true)
@@ -175,7 +221,7 @@ test("reclaims a lock whose heartbeat exceeded the lease", async () => {
     const fileSystem = new FakeFileSystem()
     const time = clock(10_000)
     const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
-    fileSystem.files.set(
+    fileSystem.setFile(
         lockPath,
         JSON.stringify(metadata({ runId: "old", hostname: "host-b", pid: 1, heartbeatAt: 1_000 })),
     )
@@ -184,21 +230,38 @@ test("reclaims a lock whose heartbeat exceeded the lease", async () => {
     assert.equal(handle.isHeld(), true)
 })
 
-test("reclaims a live same-host lock once its heartbeat expires", async () => {
+test("reclaims a same-host lock once its heartbeat expires", async () => {
     const fileSystem = new FakeFileSystem()
     const time = clock(10_000)
     const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
-    fileSystem.files.set(lockPath, JSON.stringify(metadata({ runId: "old", heartbeatAt: 1_000 })))
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "old", heartbeatAt: 1_000 })))
 
     const handle = await lock.tryAcquire("ses_a", "run-a")
     assert.equal(handle.isHeld(), true)
+})
+
+test("heartbeat keeps a live holder from being stolen when the lease would expire", async () => {
+    const { fileSystem, time, lock, lockPath } = setup({ leaseMs: 1_000 })
+    const holder = await lock.tryAcquire("ses_a", "run-a")
+
+    time.advance(900)
+    assert.equal(await holder.heartbeat(), true)
+    time.advance(900)
+
+    // Without the heartbeat refresh the original lease would have elapsed.
+    assert.equal(time.now() - 1_000, 1_800)
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-b"),
+        (error: unknown) => error instanceof OobLockedError && error.holder?.runId === "run-a",
+    )
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
 })
 
 test("does not steal a fresh lock from another host", async () => {
     const fileSystem = new FakeFileSystem()
     const time = clock(1_500)
     const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
-    fileSystem.files.set(
+    fileSystem.setFile(
         lockPath,
         JSON.stringify(
             metadata({ runId: "other", hostname: "host-b", pid: 1, heartbeatAt: 1_000 }),
@@ -208,10 +271,10 @@ test("does not steal a fresh lock from another host", async () => {
     await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), OobLockedError)
 })
 
-test("fails closed on unreadable lock metadata", async () => {
+test("fails closed on fresh lock metadata that is unreadable", async () => {
     const fileSystem = new FakeFileSystem()
     const { lock, lockPath } = setup({ fileSystem })
-    fileSystem.files.set(lockPath, "{not json")
+    fileSystem.setFile(lockPath, "{not json")
 
     await assert.rejects(
         () => lock.tryAcquire("ses_a", "run-a"),
@@ -221,6 +284,30 @@ test("fails closed on unreadable lock metadata", async () => {
             assert.match(error.message, /invalid metadata/)
             return true
         },
+    )
+})
+
+test("recovers a truncated lock file once it is older than the lease", async () => {
+    const fileSystem = new FakeFileSystem()
+    const time = clock(10_000)
+    const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
+    fileSystem.setFile(lockPath, "", 1_000)
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
+})
+
+test("fails closed on a fresh empty lock file", async () => {
+    const fileSystem = new FakeFileSystem()
+    const time = clock(10_000)
+    const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
+    fileSystem.setFile(lockPath, "", 10_000)
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /invalid metadata/.test(error.message),
     )
 })
 
@@ -238,27 +325,44 @@ test("rejects metadata missing any required field", async () => {
         const { lock, lockPath } = setup({ fileSystem })
         const value: Record<string, unknown> = { ...metadata() }
         value[field] = undefined
-        fileSystem.files.set(lockPath, JSON.stringify(value))
+        fileSystem.setFile(lockPath, JSON.stringify(value))
         await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), OobLockedError)
     }
 
     for (const value of [null, "string", 42]) {
         const fileSystem = new FakeFileSystem()
         const { lock, lockPath } = setup({ fileSystem })
-        fileSystem.files.set(lockPath, JSON.stringify(value))
+        fileSystem.setFile(lockPath, JSON.stringify(value))
         await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), OobLockedError)
     }
 })
 
-test("release is idempotent and leaves a lock owned by another run intact", async () => {
+test("release is idempotent and restores a lock owned by another run", async () => {
     const { fileSystem, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.files.set(lockPath, JSON.stringify(metadata({ runId: "run-b" })))
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-b" })))
 
     await handle.release()
     await handle.release()
     assert.equal(handle.isHeld(), false)
-    assert.equal(fileSystem.files.has(lockPath), true)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
+    assert.equal(fileSystem.files.has(`${lockPath}.released.run-a`), false)
+})
+
+test("release keeps a newer owner that already holds the path", async () => {
+    const { fileSystem, lock, lockPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.afterRename = (from, to) => {
+        if (from === lockPath && to === `${lockPath}.released.run-a`) {
+            fileSystem.setFile(to, JSON.stringify(metadata({ runId: "run-b" })))
+            fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-b" })))
+        }
+    }
+
+    await handle.release()
+    assert.equal(handle.isHeld(), false)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
+    assert.equal(fileSystem.files.has(`${lockPath}.released.run-a`), false)
 })
 
 test("release is a no-op when the lock file already disappeared", async () => {
@@ -273,7 +377,7 @@ test("release is a no-op when the lock file already disappeared", async () => {
 test("release leaves unreadable metadata untouched", async () => {
     const { fileSystem, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.files.set(lockPath, "{not json")
+    fileSystem.setFile(lockPath, "{not json")
 
     await handle.release()
     assert.equal(handle.isHeld(), false)
@@ -284,14 +388,14 @@ test("release swallows filesystem failures so it cannot mask a run result", asyn
     const fileSystem = new FakeFileSystem()
     const { lock, lockPath } = setup({ fileSystem })
     const handle = await lock.tryAcquire("ses_a", "run-a")
-    fileSystem.unlinkError = errno("EACCES")
+    fileSystem.renameErrorFor.set(lockPath, errno("EACCES"))
 
     await handle.release()
     assert.equal(handle.isHeld(), false)
     assert.equal(fileSystem.files.has(lockPath), true)
 })
 
-test("heartbeat refreshes metadata only while the lock is still ours", async () => {
+test("heartbeat refreshes metadata atomically only while the lock is still ours", async () => {
     const { fileSystem, time, lock, lockPath } = setup()
     const handle = await lock.tryAcquire("ses_a", "run-a")
     time.advance(500)
@@ -302,13 +406,72 @@ test("heartbeat refreshes metadata only while the lock is still ours", async () 
         (JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).heartbeatAt,
         1_500,
     )
+    assert.equal(fileSystem.files.has(`${lockPath}.heartbeat.run-a`), false)
 
-    fileSystem.files.set(lockPath, JSON.stringify(metadata({ runId: "run-b" })))
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-b" })))
     assert.equal(await handle.heartbeat(), false)
     assert.equal(handle.isHeld(), false)
     assert.equal(await handle.heartbeat(), false)
 
     await handle.release()
+})
+
+test("heartbeat cleans up its staging file when the rename fails", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+
+    fileSystem.renameErrorFor.set(temp, errno("EIO"))
+    await assert.rejects(() => handle.heartbeat(), /EIO/)
+    assert.equal(fileSystem.files.has(temp), false)
+    assert.equal(handle.isHeld(), true)
+})
+
+test("heartbeat surfaces the rename failure even when cleanup fails", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem })
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    const temp = `${lockPath}.heartbeat.run-a`
+
+    fileSystem.renameErrorFor.set(temp, errno("EIO"))
+    fileSystem.unlinkErrorFor.set(temp, errno("EACCES"))
+    await assert.rejects(() => handle.heartbeat(), /EIO/)
+    assert.equal(fileSystem.files.has(temp), true)
+    assert.equal(handle.isHeld(), true)
+})
+
+test("heartbeat stays held when the mutex never frees", async () => {
+    const { fileSystem, lock, lockPath, mutexPath } = setup()
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(mutexPath, "busy")
+
+    assert.equal(await handle.heartbeat(), true)
+    assert.equal(handle.isHeld(), true)
+    assert.equal(
+        (JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).heartbeatAt,
+        1_000,
+    )
+})
+
+test("default retry delay is used when the mutex stays busy", async () => {
+    const fileSystem = new FakeFileSystem()
+    const lock = createOobSessionLock({
+        directory: "/locks",
+        fileSystem,
+        now: () => 1_000,
+        pid: () => 999,
+        hostname: () => "host-a",
+        leaseMs: 1_000,
+        isProcessAlive: () => true,
+    })
+    const lockPath = join("/locks", "ses_a.lock")
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    fileSystem.setFile(`${lockPath}.reclaim`, "busy")
+
+    await handle.release()
+    assert.equal(handle.isHeld(), false)
+    assert.equal(fileSystem.files.has(lockPath), true)
 })
 
 test("recognizes OOB lock errors by type or code", () => {
@@ -317,6 +480,55 @@ test("recognizes OOB lock errors by type or code", () => {
     assert.equal(isOobLockedError({ code: "OTHER" }), false)
     assert.equal(isOobLockedError(null), false)
     assert.equal(isOobLockedError("OOB_LOCKED"), false)
+})
+
+test("sends the already-running notice through the injectable session helper", async () => {
+    const calls: unknown[] = []
+    await sendOobLockedNotice(
+        {
+            async synthetic(input) {
+                calls.push(input)
+            },
+        },
+        "ses_a",
+        "DCP internal notice: ",
+    )
+    assert.deepEqual(calls, [
+        {
+            sessionID: "ses_a",
+            text: `DCP internal notice: ${OOB_ALREADY_RUNNING_NOTICE}`,
+            description: "DCP command output",
+            resume: false,
+        },
+    ])
+})
+
+test("notifies only when the failure is an OOB lock race", async () => {
+    const calls: unknown[] = []
+    const session = {
+        async synthetic(input: unknown) {
+            calls.push(input)
+        },
+    }
+    const locked = await notifyIfOobLocked(
+        new OobLockedError("busy", "ses_a", "/locks/ses_a.lock"),
+        session,
+        "ses_a",
+        "P: ",
+    )
+    assert.equal(locked, true)
+    assert.deepEqual(calls, [
+        {
+            sessionID: "ses_a",
+            text: `P: ${OOB_ALREADY_RUNNING_NOTICE}`,
+            description: "DCP command output",
+            resume: false,
+        },
+    ])
+
+    const other = await notifyIfOobLocked(new Error("nope"), session, "ses_a", "P: ")
+    assert.equal(other, false)
+    assert.equal(calls.length, 1)
 })
 
 test("propagates unexpected read and write failures", async () => {
@@ -362,16 +574,35 @@ test("uses the default clock, pid, hostname, lease, and liveness probe", async (
 test("propagates unexpected takeover failures", async () => {
     const fileSystem = new FakeFileSystem()
     const { lock, lockPath } = setup({ fileSystem, isProcessAlive: () => false })
-    fileSystem.files.set(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.renameError = errno("EIO")
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.renameErrorFor.set(lockPath, errno("EIO"))
 
     await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+})
+
+test("propagates an unexpected mutex write failure", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({ fileSystem, isProcessAlive: () => false })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.writeErrorFor.set(mutexPath, errno("EIO"))
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+})
+
+test("acquisition survives a mutex unlink failure", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({ fileSystem, isProcessAlive: () => false })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.unlinkErrorFor.set(mutexPath, errno("EACCES"))
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
 })
 
 test("retries when a contender removes the stale lock during takeover", async () => {
     const fileSystem = new FakeFileSystem()
     const { lock, lockPath } = setup({ fileSystem, isProcessAlive: () => false })
-    fileSystem.files.set(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
     fileSystem.renameErrorOnce = errno("ENOENT")
 
     const handle = await lock.tryAcquire("ses_a", "run-a")
@@ -398,27 +629,52 @@ test("gives up after the bounded acquire attempts", async () => {
     )
 })
 
-test("fails closed and restores a fresh lock stolen during stale takeover", async () => {
+test("recovers when the lock file disappears before staleness can be read", async () => {
+    const fileSystem = new FakeFileSystem()
+    const time = clock(10_000)
+    const { lock, lockPath } = setup({ fileSystem, time, leaseMs: 1_000 })
+    fileSystem.setFile(lockPath, "{not json", 10_000)
+    fileSystem.statErrorOnce = errno("ENOENT")
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /invalid metadata/.test(error.message),
+    )
+})
+
+test("propagates an unexpected stat failure", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem })
+    fileSystem.setFile(lockPath, "{not json")
+    fileSystem.statError = errno("EIO")
+
+    await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), /EIO/)
+})
+
+test("fails closed and restores a lock that changed during reclaim", async () => {
     const fileSystem = new FakeFileSystem()
     const { lock, lockPath } = setup({ fileSystem, isProcessAlive: () => false })
-    fileSystem.files.set(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.onStaleRename = (from, to) => {
-        fileSystem.files.delete(from)
-        fileSystem.files.set(to, "fresh-bytes")
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.afterRename = (from, to) => {
+        if (from === lockPath && to === `${lockPath}.stale.run-a`) {
+            fileSystem.files.set(to, "fresh-bytes")
+        }
     }
 
     await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), OobLockedError)
     assert.equal(fileSystem.files.get(lockPath), "fresh-bytes")
 })
 
-test("fails closed and drops a stolen lock when a contender already owns the path", async () => {
+test("fails closed and drops the moved lock when a newer owner holds the path", async () => {
     const fileSystem = new FakeFileSystem()
     const { lock, lockPath } = setup({ fileSystem, isProcessAlive: () => false })
-    fileSystem.files.set(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
-    fileSystem.onStaleRename = (from, to) => {
-        fileSystem.files.delete(from)
-        fileSystem.files.set(to, "fresh-bytes")
-        fileSystem.files.set(lockPath, JSON.stringify(metadata({ runId: "contender" })))
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.afterRename = (from, to) => {
+        if (from === lockPath && to === `${lockPath}.stale.run-a`) {
+            fileSystem.files.set(to, "fresh-bytes")
+            fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "contender" })))
+        }
     }
 
     await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), OobLockedError)
@@ -428,27 +684,213 @@ test("fails closed and drops a stolen lock when a contender already owns the pat
     )
 })
 
+test("[interleave a] a stale read cannot remove the lock another run acquired", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: (pid) => pid !== 42 })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+
+    const contender = createOobSessionLock({
+        directory: "/locks",
+        fileSystem,
+        now: () => 1_000,
+        pid: () => 999,
+        hostname: () => "host-a",
+        leaseMs: 1_000,
+        isProcessAlive: (pid) => pid !== 42,
+        sleep: async () => {},
+    })
+    let holder: Awaited<ReturnType<typeof contender.tryAcquire>> | undefined
+    let interleaved = false
+    fileSystem.afterRead = async (path) => {
+        if (path === lockPath && !interleaved) {
+            interleaved = true
+            holder = await contender.tryAcquire("ses_a", "run-a")
+        }
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-b"),
+        (error: unknown) => error instanceof OobLockedError && error.holder?.runId === "run-a",
+    )
+
+    assert.ok(holder)
+    assert.equal(holder.isHeld(), true)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-a")
+    assert.equal(fileSystem.files.has(`${lockPath}.reclaim`), false)
+})
+
+test("[interleave b] a fresh acquire that wins during takeover is never overwritten", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: (pid) => pid !== 42 })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+    fileSystem.afterRename = (from, to) => {
+        if (from === lockPath && to === `${lockPath}.stale.run-b`) {
+            fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "run-c" })))
+        }
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-b"),
+        (error: unknown) => error instanceof OobLockedError && error.holder?.runId === "run-c",
+    )
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-c")
+    assert.equal(fileSystem.files.has(`${lockPath}.stale.run-b`), false)
+    assert.equal(fileSystem.files.has(`${lockPath}.reclaim`), false)
+})
+
+test("[interleave c] a release racing a reclaim never deletes the new holder", async () => {
+    const { fileSystem, time, lock, lockPath } = setup({ leaseMs: 1_000 })
+    const holder = await lock.tryAcquire("ses_a", "run-a")
+    time.advance(2_000)
+
+    fileSystem.afterRename = async (from, to) => {
+        if (from === lockPath && to === `${lockPath}.stale.run-b`) {
+            await holder.release()
+        }
+    }
+
+    const next = await lock.tryAcquire("ses_a", "run-b")
+    assert.equal(holder.isHeld(), false)
+    assert.equal(next.isHeld(), true)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
+    assert.equal(fileSystem.files.has(`${lockPath}.released.run-a`), false)
+    assert.equal(fileSystem.files.has(`${lockPath}.reclaim`), false)
+})
+
+test("[interleave c2] a release between the stale read and reclaim lets the new run acquire", async () => {
+    const { fileSystem, time, lock, lockPath } = setup({ leaseMs: 1_000 })
+    const holder = await lock.tryAcquire("ses_a", "run-a")
+    time.advance(2_000)
+
+    let released = false
+    fileSystem.afterRead = async (path) => {
+        if (path === lockPath && !released) {
+            released = true
+            await holder.release()
+        }
+    }
+
+    const next = await lock.tryAcquire("ses_a", "run-b")
+    assert.equal(holder.isHeld(), false)
+    assert.equal(next.isHeld(), true)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
+})
+
+test("[interleave d] two contenders reclaiming one stale lock yield exactly one winner", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({ fileSystem, isProcessAlive: () => false })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+
+    const other = createOobSessionLock({
+        directory: "/locks",
+        fileSystem,
+        now: () => 1_000,
+        pid: () => 999,
+        hostname: () => "host-a",
+        leaseMs: 1_000,
+        isProcessAlive: () => false,
+        sleep: async () => {},
+    })
+    let loss: unknown
+    let interleaved = false
+    fileSystem.afterWrite = async (path, options) => {
+        if (path === mutexPath && options?.flag === "wx" && !interleaved) {
+            interleaved = true
+            try {
+                await other.tryAcquire("ses_a", "run-c")
+            } catch (error) {
+                loss = error
+            }
+        }
+    }
+
+    const winner = await lock.tryAcquire("ses_a", "run-b")
+    assert.equal(winner.isHeld(), true)
+    assert.ok(loss instanceof OobLockedError)
+    assert.equal((JSON.parse(fileSystem.files.get(lockPath)!) as OobLockMetadata).runId, "run-b")
+    assert.equal(fileSystem.files.has(mutexPath), false)
+})
+
+test("[interleave e] a reclaim that finds the lock gone retries instead of stealing", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath, mutexPath } = setup({
+        fileSystem,
+        isProcessAlive: () => false,
+        leaseMs: 1_000,
+    })
+    fileSystem.setFile(lockPath, "{not json", -10_000)
+
+    let reads = 0
+    fileSystem.afterRead = (path) => {
+        if (path === lockPath) {
+            reads += 1
+            if (reads === 2) {
+                fileSystem.statErrorOnce = errno("ENOENT")
+            }
+        }
+    }
+
+    const handle = await lock.tryAcquire("ses_a", "run-a")
+    assert.equal(handle.isHeld(), true)
+    assert.equal(reads >= 2, true)
+    assert.equal(fileSystem.files.has(mutexPath), false)
+})
+
+test("[interleave f] a reclaim that finds fresh invalid metadata fails closed", async () => {
+    const fileSystem = new FakeFileSystem()
+    const { lock, lockPath } = setup({ fileSystem, isProcessAlive: () => false })
+    fileSystem.setFile(lockPath, JSON.stringify(metadata({ runId: "dead", pid: 42 })))
+
+    let reads = 0
+    fileSystem.afterRead = (path) => {
+        if (path === lockPath) {
+            reads += 1
+            if (reads === 1) {
+                fileSystem.setFile(lockPath, "{not json", 1_000)
+            }
+        }
+    }
+
+    await assert.rejects(
+        () => lock.tryAcquire("ses_a", "run-a"),
+        (error: unknown) =>
+            error instanceof OobLockedError && /invalid metadata/.test(error.message),
+    )
+    assert.equal(fileSystem.files.has(lockPath), true)
+    assert.equal(fileSystem.files.has(`${lockPath}.reclaim`), false)
+})
+
 test("uses the DCP data directory and its lease defaults", () => {
     const original = process.env.XDG_DATA_HOME
+    delete process.env.XDG_DATA_HOME
     try {
-        process.env.XDG_DATA_HOME = "/xdg"
-        const xdg = createOobSessionLock({ fileSystem: new FakeFileSystem() })
-        assert.equal(xdg.directory, join("/xdg", "opencode", "storage", "plugin", "dcp", "locks"))
-
-        delete process.env.XDG_DATA_HOME
-        const home = createOobSessionLock({ fileSystem: new FakeFileSystem() })
+        const defaults = createOobSessionLock({ fileSystem: new FakeFileSystem() })
         assert.equal(
-            home.directory,
+            defaults.directory,
             join(homedir(), ".local", "share", "opencode", "storage", "plugin", "dcp", "locks"),
         )
-        assert.equal(OOB_LOCK_LEASE_MS, 60 * 60 * 1000)
     } finally {
-        if (original === undefined) {
-            delete process.env.XDG_DATA_HOME
-        } else {
+        if (original !== undefined) {
             process.env.XDG_DATA_HOME = original
         }
     }
+
+    const xdg = createOobSessionLock({
+        fileSystem: new FakeFileSystem(),
+        env: (name) => (name === "XDG_DATA_HOME" ? "/xdg" : undefined),
+    })
+    assert.equal(xdg.directory, join("/xdg", "opencode", "storage", "plugin", "dcp", "locks"))
+
+    const home = createOobSessionLock({
+        fileSystem: new FakeFileSystem(),
+        env: () => undefined,
+    })
+    assert.equal(
+        home.directory,
+        join(homedir(), ".local", "share", "opencode", "storage", "plugin", "dcp", "locks"),
+    )
+    assert.equal(OOB_LOCK_LEASE_MS, 60 * 60 * 1000)
+    assert.equal(OOB_LOCK_HEARTBEAT_MS, Math.floor(OOB_LOCK_LEASE_MS / 3))
 })
 
 test("default process probe recognizes a live pid and a dead pid", async () => {
@@ -463,13 +905,13 @@ test("default process probe recognizes a live pid and a dead pid", async () => {
     })
     const lockPath = join("/locks", "ses_a.lock")
 
-    fileSystem.files.set(
+    fileSystem.setFile(
         lockPath,
         JSON.stringify(metadata({ runId: "alive", pid: process.pid, hostname: "host-a" })),
     )
     await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), OobLockedError)
 
-    fileSystem.files.set(
+    fileSystem.setFile(
         lockPath,
         JSON.stringify(metadata({ runId: "dead", pid: 999_999, hostname: "host-a" })),
     )
@@ -489,7 +931,7 @@ test("default process probe treats pid zero as dead and EPERM as alive", async (
     })
     const lockPath = join("/locks", "ses_a.lock")
 
-    fileSystem.files.set(
+    fileSystem.setFile(
         lockPath,
         JSON.stringify(metadata({ runId: "zero", pid: 0, hostname: "host-a" })),
     )
@@ -502,13 +944,36 @@ test("default process probe treats pid zero as dead and EPERM as alive", async (
         throw errno("EPERM")
     }) as typeof process.kill
     try {
-        fileSystem.files.set(
+        fileSystem.setFile(
             lockPath,
             JSON.stringify(metadata({ runId: "eperm", pid: 1, hostname: "host-a" })),
         )
         await assert.rejects(() => lock.tryAcquire("ses_a", "run-a"), OobLockedError)
     } finally {
         process.kill = originalKill
+    }
+})
+
+test("the node adapter reclaims a truncated lock by file age", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "dcp-oob-lock-age-"))
+    try {
+        const lockPath = join(directory, "ses-age.lock")
+        await writeFile(lockPath, "", "utf8")
+        await utimes(lockPath, new Date(1_000), new Date(1_000))
+
+        const lock = createOobSessionLock({
+            directory,
+            now: () => 100_000,
+            pid: () => process.pid,
+            hostname: () => osHostname(),
+            leaseMs: 1_000,
+        })
+        const handle = await lock.tryAcquire("ses-age", "run-age")
+        assert.equal(handle.isHeld(), true)
+        assert.equal(JSON.parse(await readFile(lockPath, "utf8")).runId, "run-age")
+        await handle.release()
+    } finally {
+        await rm(directory, { recursive: true, force: true })
     }
 })
 

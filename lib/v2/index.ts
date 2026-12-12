@@ -47,7 +47,7 @@ import {
     type OutOfBandToolHost,
 } from "../compress/oob"
 import { createOobGate, isCompressionCommand } from "../compress/oob-guard"
-import { createOobSessionLock, isOobLockedError } from "../compress/oob-lock"
+import { createOobSessionLock, notifyIfOobLocked } from "../compress/oob-lock"
 import { rpc } from "./rpc"
 import { getPluginIdentity } from "../plugin-identity"
 import { registerV2CommandHost } from "./command-host"
@@ -440,13 +440,14 @@ export async function setup(ctx: Plugin.Context) {
             completed = !(result.stopped === "failed" && result.chunks === 0)
             return result
         } catch (error) {
-            if (isOobLockedError(error)) {
-                await ctx.session.synthetic({
-                    sessionID: input.sessionID,
-                    text: `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`,
-                    description: "DCP command output",
-                    resume: false,
-                })
+            if (
+                await notifyIfOobLocked(
+                    error,
+                    ctx.session as any,
+                    input.sessionID,
+                    DCP_NOTICE_PREFIX,
+                )
+            ) {
                 return
             }
             throw error

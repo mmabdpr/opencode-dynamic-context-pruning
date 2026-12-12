@@ -25,6 +25,7 @@ import {
     createOobSessionLock,
     OobLockedError,
     type OobLockFileSystem,
+    type OobSessionLock,
 } from "../lib/compress/oob-lock"
 import { createCommandExecuteHandler } from "../lib/hooks"
 import { createV1CommandHost, registerV2CommandHost } from "../lib/v2/command-host"
@@ -870,6 +871,15 @@ class MemoryLockFileSystem implements OobLockFileSystem {
         this.files.delete(from)
         this.files.set(to, value)
     }
+
+    async stat(path: string): Promise<{ mtimeMs: number }> {
+        if (!this.files.has(path)) {
+            const error = new Error("ENOENT") as NodeJS.ErrnoException
+            error.code = "ENOENT"
+            throw error
+        }
+        return { mtimeMs: Date.now() }
+    }
 }
 
 let agentLockCounter = 0
@@ -1036,6 +1046,63 @@ test("runOutOfBandAgent creates its default lock from injected options", async (
     const result = await run
     assert.equal(result.stopped, "completed")
     assert.equal(fileSystem.files.size, 0)
+})
+
+test("runOutOfBandAgent refreshes the lock while a run is live", async () => {
+    const harness = agentLockTarget()
+    let beats = 0
+    let releases = 0
+    let resolveBeat: () => void = () => {}
+    const firstBeat = new Promise<void>((resolve) => {
+        resolveBeat = resolve
+    })
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-heartbeat",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                async heartbeat() {
+                    beats++
+                    resolveBeat()
+                    throw new Error("heartbeat failed")
+                },
+                async release() {
+                    releases++
+                },
+            }
+        },
+    }
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    await harness.firstPrompt
+    await firstBeat
+    harness.resolveWait()
+    const result = await run
+
+    assert.equal(result.stopped, "completed")
+    assert.ok(beats >= 1)
+    assert.equal(releases, 1)
 })
 
 test("v1 command host reports a clear error when no V2 host is registered", async () => {

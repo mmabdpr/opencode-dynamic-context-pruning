@@ -24,6 +24,7 @@ import { createSessionState, type SessionState, type WithParts } from "../lib/st
 import { countAllMessageTokens, countTokens } from "../lib/token-utils"
 import { allocateBlockId, wrapCompressedSummary } from "../lib/compress/state"
 import { syncCompressionBlocks } from "../lib/messages"
+import type { OobSessionLock } from "../lib/compress/oob-lock"
 
 const sessionsToClean = new Set<string>()
 const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
@@ -226,10 +227,35 @@ function createHarness(
     })
 
     const hostLogger = logger()
+    // These tests exercise the agent loop, not cross-process locking. Inject an
+    // inert lock so the unit suite never touches the real data directory.
+    const inertLock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-inert",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                async heartbeat() {
+                    return true
+                },
+                async release() {},
+            }
+        },
+    }
     const host: OutOfBandToolHost = {
         config: config({ outOfBandMaxChunks: options.maxWrites ?? 3 }),
         logger: hostLogger,
         runtime,
+        lock: inertLock,
         loadTarget: async (sessionID) => {
             if (sessionID !== target.sessionID) {
                 throw new Error("unexpected target")

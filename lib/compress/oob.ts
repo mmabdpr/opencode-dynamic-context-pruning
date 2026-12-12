@@ -17,7 +17,12 @@ import {
     applyCompressionState,
     wrapCompressedSummary,
 } from "./state"
-import { createOobSessionLock, type OobLockOptions, type OobSessionLock } from "./oob-lock"
+import {
+    createOobSessionLock,
+    OOB_LOCK_HEARTBEAT_MS,
+    type OobLockOptions,
+    type OobSessionLock,
+} from "./oob-lock"
 
 export type OutOfBandMode = PluginConfig["compress"]["outOfBand"]
 export type OutOfBandDecision = "run" | "notify" | "normal"
@@ -184,6 +189,8 @@ export interface OutOfBandAgentInput {
     lock?: OobSessionLock
     /** Test-only options for the default lock when neither lock is injected. */
     lockOptions?: OobLockOptions
+    /** Test-only override for the lock heartbeat cadence. */
+    lockHeartbeatIntervalMs?: number
 }
 
 export function isDcpNoticeMessage(message: any): boolean {
@@ -1597,6 +1604,22 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     // finally below so it covers every success and failure path.
     const lockHandle = await lock.tryAcquire(sessionID)
 
+    // Refresh the lease while the run is live. Prompting a child and loading
+    // the target are unbounded, so without this a slow round or an OS suspend
+    // could make a live holder look stale and let another process steal it.
+    const heartbeatTimer = setInterval(
+        () => {
+            void lockHandle.heartbeat().catch((error: any) => {
+                logger.debug("Failed to refresh the out-of-band compression lock", {
+                    sessionID,
+                    error: error?.message ?? String(error),
+                })
+            })
+        },
+        Math.max(1, input.lockHeartbeatIntervalMs ?? OOB_LOCK_HEARTBEAT_MS),
+    )
+    heartbeatTimer.unref()
+
     try {
         loaded = await host.loadTarget(sessionID)
         if (loaded.state.sessionId !== sessionID) {
@@ -1926,6 +1949,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 })
             }
         } finally {
+            clearInterval(heartbeatTimer)
             await lockHandle.release()
         }
     }
