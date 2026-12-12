@@ -1379,6 +1379,94 @@ test("stops before starting a round when the lock is lost during the target load
     }
 })
 
+test("does not register or prompt a child created after the lock heartbeat reports takeover", async () => {
+    const harness = agentLockTarget()
+    let creationGated = false
+    let releaseCreate: () => void = () => {}
+    const createGate = new Promise<void>((resolve) => {
+        releaseCreate = resolve
+    })
+    let resolveCreateStarted: () => void = () => {}
+    const createStarted = new Promise<void>((resolve) => {
+        resolveCreateStarted = resolve
+    })
+    const originalCreate = harness.session.create
+    harness.session.create = async () => {
+        creationGated = true
+        resolveCreateStarted()
+        await createGate
+        return originalCreate()
+    }
+
+    let resolveLostBeat: () => void = () => {}
+    const lostBeat = new Promise<void>((resolve) => {
+        resolveLostBeat = resolve
+    })
+    let beats = 0
+    const lock = scriptedLock(async () => {
+        beats++
+        if (!creationGated) {
+            return true
+        }
+        resolveLostBeat()
+        return false
+    })
+
+    let registered = 0
+    const originalRegister = harness.host.runtime.register
+    harness.host.runtime.register = (run) => {
+        registered++
+        originalRegister(run)
+    }
+    let revokes = 0
+    const originalRevoke = harness.host.runtime.revoke
+    harness.host.runtime.revoke = (childSessionID, status) => {
+        revokes++
+        originalRevoke(childSessionID, status)
+    }
+    let removes = 0
+    const originalRemove = harness.session.remove
+    harness.session.remove = async () => {
+        removes++
+        await originalRemove()
+    }
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    // The production heartbeat timer is unref'd; keep the loop alive like a real run does.
+    const keepAlive = setInterval(() => {}, 5)
+    try {
+        await createStarted
+        await lostBeat
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        releaseCreate()
+        const result = await run
+
+        assert.equal(result.stopped, "failed")
+        assert.equal(result.rounds, 0)
+        assert.equal(result.runId, undefined)
+        assert.equal(harness.counts().created, 1)
+        assert.equal(harness.counts().prompted, 0)
+        assert.equal(registered, 0)
+        assert.equal(revokes, 1)
+        assert.equal(removes, 1)
+        assert.equal(harness.host.runtime.findActiveForTarget(harness.sessionID), undefined)
+        assert.ok(beats >= 1)
+    } finally {
+        clearInterval(keepAlive)
+    }
+})
+
 test("v1 command host reports a clear error when no V2 host is registered", async () => {
     const directory = "/tmp/dcp-v1-oob-host-missing"
     const handler = createCommandExecuteHandler(

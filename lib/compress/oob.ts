@@ -1795,6 +1795,16 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             activeChildID = childSessionID
             input.onChildSessionCreated?.(childSessionID)
 
+            // session.create is unbounded, so the heartbeat can discover a
+            // takeover while the child is being created. Stop before the run
+            // is registered or prompted; the finally below disposes the child.
+            if (lockLost) {
+                stopped = "failed"
+                stopDetail = "the out-of-band compression lock was taken over by another process"
+                errorText = stopDetail
+                break
+            }
+
             const run: OobRun = {
                 targetSessionID: sessionID,
                 childSessionID,
