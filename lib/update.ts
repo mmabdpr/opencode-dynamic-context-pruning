@@ -1,7 +1,17 @@
 import { readFile, rm } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import type { PluginInput } from "@opencode-ai/plugin"
+
+export interface AutoUpdateContext {
+    directory: string
+    client: {
+        tui: {
+            showToast(input: {
+                body: { title: string; message: string; variant: "info"; duration: number }
+            }): unknown
+        }
+    }
+}
 
 type PackageJson = {
     name?: string
@@ -16,7 +26,7 @@ type UpdateResult =
 
 const PACKAGE_NAME = "@tarquinen/opencode-dcp"
 
-export function startAutoUpdate(ctx: PluginInput, enabled: boolean): void {
+export function startAutoUpdate(ctx: AutoUpdateContext, enabled: boolean): void {
     if (!enabled) return
 
     const controller = new AbortController()

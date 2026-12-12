@@ -24,7 +24,13 @@
  */
 
 import type { Logger } from "../logger"
-import type { SessionState, WithParts } from "../state"
+import type {
+    AssistantMessageDto,
+    SessionState,
+    TextPartDto,
+    ToolPartDto,
+    WithParts,
+} from "../state"
 import { sendIgnoredMessage } from "../ui/notification"
 import { formatTokenCount } from "../ui/utils"
 import { isIgnoredUserMessage } from "../messages/query"
@@ -36,7 +42,6 @@ import {
 import { isMessageCompacted } from "../state/utils"
 import { resolveSystemPromptTokens } from "../system-prompt"
 import { countTokens, extractCompletedToolOutput, getCurrentParams } from "../token-utils"
-import type { AssistantMessage, TextPart, ToolPart } from "@opencode-ai/sdk/v2"
 
 export interface ContextCommandContext {
     client: any
@@ -75,7 +80,7 @@ function stringifyToolValue(value: unknown): string {
     return typeof value === "string" ? value : JSON.stringify(value)
 }
 
-function effectiveToolInput(state: SessionState, part: ToolPart): string | undefined {
+function effectiveToolInput(state: SessionState, part: ToolPartDto): string | undefined {
     let input = part.state?.input
     if (input === undefined) {
         return undefined
@@ -106,7 +111,7 @@ function effectiveToolInput(state: SessionState, part: ToolPart): string | undef
     return stringifyToolValue(input)
 }
 
-function effectiveToolOutput(state: SessionState, part: ToolPart): string | undefined {
+function effectiveToolOutput(state: SessionState, part: ToolPartDto): string | undefined {
     if (part.state?.status === "completed") {
         if (
             state.prune.tools.has(part.callID) &&
@@ -125,12 +130,12 @@ function effectiveToolOutput(state: SessionState, part: ToolPart): string | unde
 }
 
 export function analyzeContextTokens(state: SessionState, messages: WithParts[]): TokenBreakdown {
-    let lastAssistant: AssistantMessage | undefined
+    let lastAssistant: AssistantMessageDto | undefined
     let lastAssistantMessage: WithParts | undefined
     for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i]
         if (msg.info.role === "assistant") {
-            const assistantInfo = msg.info as AssistantMessage
+            const assistantInfo = msg.info as AssistantMessageDto
             const tokens = assistantInfo.tokens
             if (
                 (tokens?.input ?? 0) > 0 ||
@@ -177,7 +182,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
 
         for (const part of parts) {
             if (part.type === "tool") {
-                const toolPart = part as ToolPart
+                const toolPart = part as ToolPartDto
                 if (toolPart.callID) {
                     allToolIds.add(toolPart.callID)
                     if (!isCompacted) {
@@ -204,7 +209,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                 !isIgnoredUser &&
                 !isInjectedSummary
             ) {
-                const textPart = part as TextPart
+                const textPart = part as TextPartDto
                 const text = textPart.text || ""
                 if (!isCompacted) {
                     userTextParts.push(text)
@@ -216,7 +221,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
                 !isInjectedSummary &&
                 !isCompacted
             ) {
-                assistantTextParts.push((part as TextPart).text || "")
+                assistantTextParts.push((part as TextPartDto).text || "")
             }
         }
     }
@@ -244,7 +249,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
             .filter((msg) => injectedSummaryIds.includes(msg.info.id))
             .flatMap((msg) => (Array.isArray(msg.parts) ? msg.parts : []))
             .filter((part) => part.type === "text")
-            .map((part) => (part as TextPart).text || "")
+            .map((part) => (part as TextPartDto).text || "")
             .join("\n")
         summaries = countTokens(injectedText)
     } else {

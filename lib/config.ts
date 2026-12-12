@@ -2,14 +2,16 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "fs
 import { join, dirname } from "path"
 import { homedir } from "os"
 import { parse } from "jsonc-parser/lib/esm/main.js"
-import type { PluginInput } from "@opencode-ai/plugin"
 
-type ConfigContext = Pick<PluginInput, "directory"> & {
+export interface ConfigToastInput {
+    body: { title: string; message: string; variant: "warning"; duration: number }
+}
+
+export interface ConfigContext {
+    directory: string
     client: {
         tui: {
-            showToast(input: {
-                body: { title: string; message: string; variant: "warning"; duration: number }
-            }): unknown
+            showToast(input: ConfigToastInput): unknown
         }
     }
 }

@@ -1,10 +1,9 @@
-import type { SessionState, WithParts } from "../state"
+import type { SessionState, UserMessageDto, WithParts } from "../state"
 import type { Logger } from "../logger"
 import type { PluginConfig } from "../config"
 import { isMessageCompacted } from "../state/utils"
 import { createSyntheticUserMessage, replaceBlockIdsWithBlocked } from "./utils"
 import { getLastUserMessage } from "./query"
-import type { UserMessage } from "@opencode-ai/sdk/v2"
 import { formatBlockRef } from "../message-ids"
 
 export const PRUNED_TOOL_OUTPUT_REPLACEMENT =
@@ -199,7 +198,7 @@ const filterCompressedRanges = (
                 const userMessage = getLastUserMessage(messages, msgIndex) ?? summaryBase
 
                 if (userMessage) {
-                    const userInfo = userMessage.info as UserMessage
+                    const userInfo = userMessage.info as UserMessageDto
                     // Persisted summaries can outlive the host's tag format.
                     let renderedSummary = rawSummaryContent
                     if (state.idFormat === "compact") {

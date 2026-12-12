@@ -3,7 +3,12 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
 import assert from "node:assert/strict"
-import { isAutoUpdatableSpec, isVersionNewer, updateRemoveDir } from "../lib/update"
+import {
+    isAutoUpdatableSpec,
+    isVersionNewer,
+    startAutoUpdate,
+    updateRemoveDir,
+} from "../lib/update"
 
 test("isVersionNewer compares semver versions", () => {
     assert.equal(isVersionNewer("3.2.0", "3.1.9"), true)
@@ -53,6 +58,24 @@ test("updateRemoveDir skips version-locked opencode installs", async () => {
     })
 
     assert.equal(await updateRemoveDir(packageDir, "@tarquinen/opencode-dcp"), undefined)
+})
+
+test("startAutoUpdate accepts a structural context and skips when disabled", () => {
+    const toasts: unknown[] = []
+    startAutoUpdate(
+        {
+            directory: "/tmp/dcp-update-context",
+            client: {
+                tui: {
+                    showToast(input) {
+                        toasts.push(input)
+                    },
+                },
+            },
+        },
+        false,
+    )
+    assert.deepEqual(toasts, [])
 })
 
 async function writePackageJson(dir: string, data: Record<string, unknown>) {
