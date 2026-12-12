@@ -437,6 +437,7 @@ async function discardCreated(
     context: LockContext,
     path: string,
     handle: OobLockFileHandle,
+    publishedRunId?: string,
 ): Promise<void> {
     try {
         let owned: OobLockFileStat | undefined
@@ -448,15 +449,32 @@ async function discardCreated(
         if (!owned) {
             return
         }
+        const created = owned
+        // Two explicitly separate cleanup modes:
+        //  - Before any metadata was written, the inode carries no owner token.
+        //    The descriptor's inode identity is the only proof available, so a
+        //    same-inode claim is descriptor cleanup of a file this process just
+        //    created.
+        //  - Once the metadata write succeeded, the published token is part of
+        //    the proof. A claim whose token changed (or cannot be read) is kept
+        //    for admission to resolve instead of being unlinked.
+        const proof: RemovalProof =
+            publishedRunId === undefined
+                ? {
+                      expectedStat: created,
+                      requireDead: false,
+                      accept: (moved) => sameInode(moved.stat, created),
+                  }
+                : {
+                      expectedStat: created,
+                      expectedRunId: publishedRunId,
+                      requireDead: false,
+                  }
         try {
             await removeGeneration(
                 context,
                 path,
-                {
-                    expectedStat: owned,
-                    requireDead: false,
-                    accept: (moved) => sameInode(moved.stat, owned),
-                },
+                proof,
                 randomUUID(),
                 NEVER_ABORTED,
                 `${path}.stale-${randomUUID()}`,
@@ -485,6 +503,7 @@ async function createExclusive(
     context: LockContext,
     path: string,
     data: string,
+    expectedRunId?: string,
     signal: AbortSignal = NEVER_ABORTED,
 ): Promise<ExclusiveCreate> {
     let handle: OobLockFileHandle
@@ -496,6 +515,7 @@ async function createExclusive(
         }
         throw error
     }
+    let published = false
     try {
         // Recheck immediately before the metadata write.
         if (signal.aborted) {
@@ -503,10 +523,12 @@ async function createExclusive(
             return { kind: "aborted" }
         }
         await handle.write(data)
+        published = true
         const stat = await handle.stat()
         return { kind: "created", handle, stat }
     } catch (error) {
-        await discardCreated(context, path, handle)
+        // Only a completed write published a token; a failed write never did.
+        await discardCreated(context, path, handle, published ? expectedRunId : undefined)
         throw error
     }
 }
@@ -723,11 +745,20 @@ async function removeGeneration(
             (moved.metadata !== undefined && ownerIsDead(context, moved.metadata))) &&
         (proof.accept === undefined || proof.accept(moved))
     if (!matches) {
+        // A generation that still names the inspected inode keeps the token and
+        // death requirement it was judged by: a stale-takeover pid that now
+        // probes alive, or metadata that cannot be read, must never be adopted
+        // as removable just because the path was displaced. A true successor
+        // (different inode) is restored under its own token without the
+        // takeover's death requirement.
+        const original = moved !== undefined && sameInode(moved.stat, proof.expectedStat)
         const observed: RemovalProof = moved
             ? {
                   expectedStat: moved.stat,
-                  expectedRunId: moved.metadata?.runId,
-                  requireDead: false,
+                  expectedRunId: original
+                      ? proof.expectedRunId
+                      : (moved.metadata?.runId ?? proof.expectedRunId),
+                  requireDead: original ? proof.requireDead : false,
               }
             : proof
         return await restoreClaim(context, claimPath, path, observed)
@@ -893,7 +924,13 @@ async function enterMutex(
     if (signal.aborted) {
         return undefined
     }
-    const first = await createExclusive(context, context.mutexPath, JSON.stringify(owner), signal)
+    const first = await createExclusive(
+        context,
+        context.mutexPath,
+        JSON.stringify(owner),
+        owner.runId,
+        signal,
+    )
     if (first.kind === "created") {
         // A detacher may have moved the guard we just created. Resolve our own
         // generation; if it cannot be published back, remove only our inode and
@@ -950,7 +987,13 @@ async function enterMutex(
     if (!(await clearClaims(context, owner.runId, false))) {
         return undefined
     }
-    const retry = await createExclusive(context, context.mutexPath, JSON.stringify(owner), signal)
+    const retry = await createExclusive(
+        context,
+        context.mutexPath,
+        JSON.stringify(owner),
+        owner.runId,
+        signal,
+    )
     if (retry.kind !== "created") {
         return undefined
     }
@@ -1005,7 +1048,11 @@ async function leaveMutex(
     try {
         const current = await statFile(context.fileSystem, context.mutexPath)
         if (!current || !sameInode(current, generation) || current.mtimeMs !== generation.mtimeMs) {
-            return true
+            // The canonical path no longer names the exact generation this
+            // critical section acquired. A detacher may have moved the guard
+            // into a live claim that survives; missing or changed is never a
+            // proven exit, so the caller must not admit through it.
+            return false
         }
         const outcome = await removeGeneration(
             context,
@@ -1028,66 +1075,91 @@ async function leaveMutex(
  * and dead pid are all unchanged immediately before the unlink. Any change is
  * a lost race: nothing is unlinked and the acquisition fails closed. A live or
  * invalid owner also fails closed, even when its lease expired.
+ *
+ * The guard cleanup is propagated before the caller retries acquisition: an
+ * unresolved guard is invisible to the next claim scan, so retrying there could
+ * install a new lock alongside a detached reclaim warning.
  */
 async function reclaimStale(context: LockContext, owner: OobLockMetadata): Promise<void> {
     const generation = await enterMutex(context, owner, NEVER_ABORTED)
     if (!generation) {
         return
     }
+    let failure: unknown
+    let failed = false
     try {
-        // A detached guard means another contender may now believe it owns the
-        // critical section; do not mutate the lock.
-        if (!(await mutexStillOwnedBy(context, generation))) {
-            return
-        }
-        const current = await inspectFile(context.fileSystem, context.lockPath)
-        if (!current) {
-            return
-        }
-        const verdict = judgeLock(context, current)
-        if (verdict.kind === "invalid") {
-            throw new OobLockedError(
-                `An out-of-band compression lock exists but has invalid metadata for session ${context.sessionID}.`,
-                context.sessionID,
-                context.lockPath,
-            )
-        }
-        if (verdict.kind === "live") {
-            const hint = verdict.leaseExpired
-                ? " The recorded owner is still alive; its heartbeat is older than the lease."
-                : ""
-            throw new OobLockedError(
-                `An out-of-band compression is already running for session ${context.sessionID}.${hint}`,
-                context.sessionID,
-                context.lockPath,
-                verdict.holder,
-            )
-        }
-        if (!(await mutexStillOwnedBy(context, generation))) {
-            return
-        }
-        const outcome = await removeGeneration(
-            context,
-            context.lockPath,
-            {
-                expectedStat: verdict.stat,
-                expectedRunId: verdict.metadata.runId,
-                requireDead: true,
-            },
-            owner.runId,
-            NEVER_ABORTED,
-        )
-        if (outcome === "removed" || outcome === "missing") {
-            return
-        }
+        await reclaimStaleUnderMutex(context, generation, owner)
+    } catch (error) {
+        failed = true
+        failure = error
+    }
+    if (!(await leaveMutex(context, generation, owner.runId))) {
         throw new OobLockedError(
-            `An out-of-band compression lock changed while it was being reclaimed for session ${context.sessionID}.`,
+            `An out-of-band compression lock guard could not be resolved for session ${context.sessionID}; admission is refused.`,
             context.sessionID,
             context.lockPath,
         )
-    } finally {
-        await leaveMutex(context, generation, owner.runId)
     }
+    if (failed) {
+        throw failure
+    }
+}
+
+async function reclaimStaleUnderMutex(
+    context: LockContext,
+    generation: OobLockFileStat,
+    owner: OobLockMetadata,
+): Promise<void> {
+    // A detached guard means another contender may now believe it owns the
+    // critical section; do not mutate the lock.
+    if (!(await mutexStillOwnedBy(context, generation))) {
+        return
+    }
+    const current = await inspectFile(context.fileSystem, context.lockPath)
+    if (!current) {
+        return
+    }
+    const verdict = judgeLock(context, current)
+    if (verdict.kind === "invalid") {
+        throw new OobLockedError(
+            `An out-of-band compression lock exists but has invalid metadata for session ${context.sessionID}.`,
+            context.sessionID,
+            context.lockPath,
+        )
+    }
+    if (verdict.kind === "live") {
+        const hint = verdict.leaseExpired
+            ? " The recorded owner is still alive; its heartbeat is older than the lease."
+            : ""
+        throw new OobLockedError(
+            `An out-of-band compression is already running for session ${context.sessionID}.${hint}`,
+            context.sessionID,
+            context.lockPath,
+            verdict.holder,
+        )
+    }
+    if (!(await mutexStillOwnedBy(context, generation))) {
+        return
+    }
+    const outcome = await removeGeneration(
+        context,
+        context.lockPath,
+        {
+            expectedStat: verdict.stat,
+            expectedRunId: verdict.metadata.runId,
+            requireDead: true,
+        },
+        owner.runId,
+        NEVER_ABORTED,
+    )
+    if (outcome === "removed" || outcome === "missing") {
+        return
+    }
+    throw new OobLockedError(
+        `An out-of-band compression lock changed while it was being reclaimed for session ${context.sessionID}.`,
+        context.sessionID,
+        context.lockPath,
+    )
 }
 
 /**
@@ -1395,7 +1467,12 @@ export function createOobSessionLock(options: OobLockOptions = {}): OobSessionLo
                 if (!(await clearClaims(context, metadata.runId, true))) {
                     throw new OobLockedError(claimBlockedMessage(context), sessionID, lockPath)
                 }
-                const created = await createExclusive(context, lockPath, JSON.stringify(metadata))
+                const created = await createExclusive(
+                    context,
+                    lockPath,
+                    JSON.stringify(metadata),
+                    metadata.runId,
+                )
                 if (created.kind === "created") {
                     // A detacher can move our fresh generation in the window
                     // between the claim scan and the create. Re-scan before
