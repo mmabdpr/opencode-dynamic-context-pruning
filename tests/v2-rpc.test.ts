@@ -1,6 +1,7 @@
 // Must stay first: points persistence at a throwaway XDG data directory.
 import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import type { ConfigOptions, PluginConfig } from "../lib/config"
@@ -23,12 +24,14 @@ import {
 } from "../lib/compress/oob"
 import { OobLockedError, type OobLockHandle, type OobSessionLock } from "../lib/compress/oob-lock"
 import {
+    checkSession,
     createSessionState,
     type SessionState,
     type StorageIo,
     type StorageOptions,
     type WithParts,
 } from "../lib/state"
+import { Logger } from "../lib/logger"
 import {
     COMPRESS_PUBLIC_ERRORS,
     MAX_TIMEOUT_MINUTES,
@@ -4092,6 +4095,237 @@ test("a failed final validation read is a typed failure with zero writes", async
             h.memory.files.has(join("/mem/dcp", "ses_rpc_missing_final_state.json")),
             "a missing state is saved as the run's result",
         )
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("checkSession defers the compaction save to its serial section", async () => {
+    const sessionID = "ses_state_deferred_compaction"
+    const statePath = join("/mem/dcp", `${sessionID}.json`)
+    const messages = [
+        {
+            info: {
+                id: "msg-assistant-summary",
+                role: "assistant",
+                sessionID,
+                agent: "assistant",
+                summary: true,
+                finish: "stop",
+                time: { created: 2 },
+            },
+            parts: [
+                {
+                    id: "msg-assistant-summary-part",
+                    messageID: "msg-assistant-summary",
+                    sessionID,
+                    type: "text",
+                    text: "Compaction summary",
+                },
+            ],
+        },
+        {
+            info: {
+                id: "msg-user-follow-up",
+                role: "user",
+                sessionID,
+                agent: "assistant",
+                model: { providerID: "anthropic", modelID: "claude-test" },
+                time: { created: 3 },
+            },
+            parts: [
+                {
+                    id: "msg-user-follow-up-part",
+                    messageID: "msg-user-follow-up",
+                    sessionID,
+                    type: "text",
+                    text: "go",
+                },
+            ],
+        },
+    ] as unknown as WithParts[]
+    const state = createSessionState()
+    state.sessionId = sessionID
+    state.lastCompaction = 0
+    const memory = memoryStorage()
+    const tasks: Array<() => Promise<void>> = []
+
+    await checkSession(
+        {} as any,
+        state,
+        new Logger(false),
+        messages,
+        false,
+        memory.storage,
+        (task) => tasks.push(task),
+    )
+
+    assert.equal(tasks.length, 1, "the compaction save must be deferred")
+    assert.equal(memory.writes.length, 0, "nothing may be written before the task runs")
+    assert.equal(state.lastCompaction, 2)
+
+    await tasks[0]!()
+    assert.deepEqual(memory.writes, [statePath])
+})
+
+test("a failed automatic save does not reject the context hook", async () => {
+    const directory = FIXED_RPC_PROJECT
+
+    // Both an Error and a non-Error rejection must be logged without escaping
+    // the hook: the automatic save's failure is never an unhandled rejection.
+    for (const failure of [new Error("simulated storage failure"), "simulated storage failure"]) {
+        const sessionID = `ses_rpc_hook_save_failure_${typeof failure === "string" ? "raw" : "error"}`
+        const statePath = join("/mem/dcp", `${sessionID}.json`)
+        const seed = JSON.stringify({
+            prune: { tools: {}, messages: { byMessageId: {}, blocksById: {} } },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: ["m2"],
+            },
+        })
+        const memory = memoryStorage()
+        memory.files.set(statePath, seed)
+        const storage: StorageOptions = { ...memory.storage, throwOnError: true }
+        const io = memory.storage.io!
+        const write = io.writeFile.bind(io)
+        let attempts = 0
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === statePath) {
+                attempts += 1
+                throw failure
+            }
+            return write(...args)
+        }
+
+        const hooks = new Map<string, (event: any) => Promise<unknown>>()
+        const h = pluginHarness({
+            directory,
+            workspaceID: "ws-1",
+            sessions: new Map([
+                [
+                    sessionID,
+                    {
+                        id: sessionID,
+                        agent: "build",
+                        model: { providerID: "provider", id: "model" },
+                        location: { directory, workspaceID: "ws-1" },
+                        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                    },
+                ],
+            ]),
+            entries: () => [],
+            permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+            storage,
+            hooks,
+            models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+        })
+        const cleanup = await setup(h.ctx as any, {
+            storage,
+            lock: h.lock,
+            config: h.config.options,
+            prompts: h.promptStore,
+        })
+
+        try {
+            const hook = hooks.get("context")
+            assert.ok(hook, "the context hook must be registered")
+            await hook({
+                sessionID,
+                agent: "build",
+                tools: {} as Record<string, unknown>,
+                model: { providerID: "provider", id: "model" },
+                system: [{ type: "text", text: "system" }],
+                messages: [{ id: "m1", role: "user", content: [{ type: "text", text: "hello" }] }],
+            })
+
+            assert.equal(attempts, 1, "the automatic save must be attempted once")
+            assert.equal(
+                memory.files.get(statePath),
+                seed,
+                "the failed write leaves the file intact",
+            )
+        } finally {
+            await cleanup?.()
+        }
+    }
+})
+
+test("the in-band compress tool publishes only after its automatic saves settle", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_tool_compress"
+    const entries = [
+        { id: "u-1", type: "user", text: "Investigate the cache", time: { created: 1 } },
+        {
+            id: "a-1",
+            type: "assistant",
+            content: [{ type: "text", text: "The cache is keyed by session id." }],
+            time: { created: 2 },
+        },
+    ]
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+    })
+
+    try {
+        const tool = h.tools.get("compress")
+        assert.ok(tool, "the in-band compress tool must be registered")
+        const output = await tool.execute(
+            {
+                topic: "Cache decision",
+                content: [
+                    {
+                        startId: "@1@",
+                        endId: "@2@",
+                        summary: "Captured the cache investigation.",
+                    },
+                ],
+            },
+            {
+                sessionID,
+                agent: "build",
+                messageID: "msg-tool-compress",
+                id: "call-tool-compress",
+                progress: async () => {},
+            },
+        )
+
+        assert.match(output.content, /^Compressed 2 messages/)
+        const persistedPath = join(
+            process.env.XDG_DATA_HOME!,
+            "opencode",
+            "storage",
+            "plugin",
+            "dcp",
+            `${sessionID}.json`,
+        )
+        const persisted = JSON.parse(readFileSync(persistedPath, "utf-8")) as {
+            prune: { messages: { blocksById: Record<string, unknown> } }
+        }
+        assert.equal(Object.keys(persisted.prune.messages.blocksById).length, 1)
     } finally {
         await cleanup?.()
     }
