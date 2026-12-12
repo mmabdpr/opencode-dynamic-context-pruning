@@ -28,7 +28,7 @@ export const messageHasCompress = (message: WithParts): boolean => {
         return false
     }
 
-    const parts = Array.isArray(message.parts) ? message.parts : []
+    const parts = message.parts
     return parts.some(
         (part) =>
             part.type === "tool" && part.tool === "compress" && part.state?.status === "completed",
@@ -44,7 +44,7 @@ export const isIgnoredUserMessage = (message: WithParts): boolean => {
         return false
     }
 
-    const parts = Array.isArray(message.parts) ? message.parts : []
+    const parts = message.parts
     if (parts.length === 0) {
         return true
     }

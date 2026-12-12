@@ -1,164 +1,352 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
-import { tmpdir } from "node:os"
 import { Logger } from "../lib/logger"
-import { PromptStore } from "../lib/prompts/store"
-import { SYSTEM as SYSTEM_PROMPT } from "../lib/prompts/system"
+import { buildProtectedToolsExtension } from "../lib/prompts/extensions/system"
+import {
+    PromptStore,
+    type PromptStoreEnvironment,
+    type PromptStoreFileSystem,
+    type PromptStoreOptions,
+} from "../lib/prompts/store"
 
-function createPromptStoreFixture(overrideContent?: string, overrideFileName = "system.md") {
-    const rootDir = mkdtempSync(join(tmpdir(), "opencode-dcp-prompts-"))
-    const configHome = join(rootDir, "config")
-    const workspaceDir = join(rootDir, "workspace")
+interface FakeFileSystemState {
+    files: Map<string, string>
+    directories: Set<string>
+    throwStat: Set<string>
+    throwRead: Set<string>
+    failWrite: Set<string>
+    failMkdir: boolean
+}
 
-    mkdirSync(configHome, { recursive: true })
-    mkdirSync(workspaceDir, { recursive: true })
-
-    const previousConfigHome = process.env.XDG_CONFIG_HOME
-    const previousOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR
-
-    process.env.XDG_CONFIG_HOME = configHome
-    delete process.env.OPENCODE_CONFIG_DIR
-
-    if (overrideContent !== undefined) {
-        const overrideDir = join(configHome, "opencode", "dcp-prompts", "overrides")
-        mkdirSync(overrideDir, { recursive: true })
-        writeFileSync(join(overrideDir, overrideFileName), overrideContent, "utf-8")
+function createFakeFileSystem(initial: Partial<FakeFileSystemState> = {}): {
+    state: FakeFileSystemState
+    fileSystem: PromptStoreFileSystem
+} {
+    const state: FakeFileSystemState = {
+        files: initial.files ?? new Map<string, string>(),
+        directories: initial.directories ?? new Set<string>(),
+        throwStat: initial.throwStat ?? new Set<string>(),
+        throwRead: initial.throwRead ?? new Set<string>(),
+        failWrite: initial.failWrite ?? new Set<string>(),
+        failMkdir: initial.failMkdir ?? false,
     }
 
-    const store = new PromptStore(new Logger(false), workspaceDir, true)
-
-    return {
-        store,
-        cleanup() {
-            if (previousConfigHome === undefined) {
-                delete process.env.XDG_CONFIG_HOME
-            } else {
-                process.env.XDG_CONFIG_HOME = previousConfigHome
+    const fileSystem: PromptStoreFileSystem = {
+        existsSync: (path) => state.files.has(path) || state.directories.has(path),
+        statSync: (path) => {
+            if (state.throwStat.has(path)) {
+                throw new Error(`stat failed: ${path}`)
             }
-
-            if (previousOpencodeConfigDir === undefined) {
-                delete process.env.OPENCODE_CONFIG_DIR
-            } else {
-                process.env.OPENCODE_CONFIG_DIR = previousOpencodeConfigDir
+            if (state.directories.has(path)) {
+                return { isDirectory: () => true }
             }
-
-            rmSync(rootDir, { recursive: true, force: true })
+            if (state.files.has(path)) {
+                return { isDirectory: () => false }
+            }
+            throw new Error(`missing: ${path}`)
         },
+        readFileSync: (path) => {
+            if (state.throwRead.has(path)) {
+                throw new Error(`read failed: ${path}`)
+            }
+            const content = state.files.get(path)
+            if (content === undefined) {
+                throw new Error(`missing: ${path}`)
+            }
+            return content
+        },
+        writeFileSync: (path, content) => {
+            if (state.failWrite.has(path)) {
+                throw new Error(`write failed: ${path}`)
+            }
+            state.files.set(path, content)
+        },
+        mkdirSync: (path) => {
+            if (state.failMkdir) {
+                throw new Error(`mkdir failed: ${path}`)
+            }
+            state.directories.add(path)
+        },
+    }
+
+    return { state, fileSystem }
+}
+
+function createEnvironment(
+    values: Partial<Record<"XDG_CONFIG_HOME" | "OPENCODE_CONFIG_DIR", string | undefined>> = {},
+    home = "/home/tester",
+): PromptStoreEnvironment {
+    return {
+        get: (name) => values[name],
+        homedir: () => home,
     }
 }
 
-test("system prompt overrides handle reminder tags safely", async (t) => {
-    await t.test("plain-text mentions do not invalidate copied system prompt overrides", () => {
-        const fixture = createPromptStoreFixture(
-            `${SYSTEM_PROMPT.trim()}\n\nExtra override line.\n`,
-        )
+const CONFIG_HOME = "/config"
+const OPENCODE_CONFIG_DIR = "/configdir"
+const WORKSPACE = "/workspace/project/sub"
+const DEFAULTS_DIR = `${CONFIG_HOME}/opencode/dcp-prompts/defaults`
+const GLOBAL_OVERRIDES_DIR = `${CONFIG_HOME}/opencode/dcp-prompts/overrides`
+const CONFIG_DIR_OVERRIDES_DIR = `${OPENCODE_CONFIG_DIR}/dcp-prompts/overrides`
+const PROJECT_OVERRIDES_DIR = "/workspace/project/.opencode/dcp-prompts/overrides"
 
-        try {
-            const runtimeSystemPrompt = fixture.store.getRuntimePrompts().system
+function createStore(
+    options: {
+        fileSystem?: PromptStoreFileSystem
+        environment?: PromptStoreEnvironment
+        workingDirectory?: string
+        customPromptsEnabled?: boolean
+        idFormat?: "xml" | "compact"
+        promptOptions?: PromptStoreOptions
+    } = {},
+) {
+    return new PromptStore(
+        new Logger(false),
+        options.workingDirectory ?? WORKSPACE,
+        options.customPromptsEnabled ?? true,
+        options.idFormat ?? "xml",
+        {
+            fileSystem: options.fileSystem,
+            environment:
+                options.environment ??
+                createEnvironment({
+                    XDG_CONFIG_HOME: CONFIG_HOME,
+                    OPENCODE_CONFIG_DIR: OPENCODE_CONFIG_DIR,
+                }),
+            ...options.promptOptions,
+        },
+    )
+}
 
-            assert.match(runtimeSystemPrompt, /Extra override line\./)
-            assert.match(runtimeSystemPrompt, /environment-injected metadata/)
-        } finally {
-            fixture.cleanup()
-        }
-    })
+test("prompt store returns bundled prompts without custom prompts enabled", () => {
+    const { state, fileSystem } = createFakeFileSystem()
+    const store = createStore({ fileSystem, customPromptsEnabled: false })
+    const prompts = store.getRuntimePrompts()
 
-    await t.test("fully wrapped overrides are normalized to a single runtime wrapper", () => {
-        const fixture = createPromptStoreFixture(
-            `<dcp-system-reminder>\nWrapped override body\n</dcp-system-reminder>\n`,
-        )
-
-        try {
-            const runtimeSystemPrompt = fixture.store.getRuntimePrompts().system
-            const openingTags = runtimeSystemPrompt.match(/<dcp-system-reminder\b[^>]*>/g) ?? []
-            const closingTags = runtimeSystemPrompt.match(/<\/dcp-system-reminder>/g) ?? []
-
-            assert.equal(openingTags.length, 1)
-            assert.equal(closingTags.length, 1)
-            assert.match(runtimeSystemPrompt, /Wrapped override body/)
-        } finally {
-            fixture.cleanup()
-        }
-    })
-
-    await t.test("malformed boundary wrappers are rejected", () => {
-        const baselineFixture = createPromptStoreFixture()
-        const malformedFixture = createPromptStoreFixture(
-            `<dcp-system-reminder>\nMalformed override body\n`,
-        )
-
-        try {
-            const baselineSystemPrompt = baselineFixture.store.getRuntimePrompts().system
-            const malformedSystemPrompt = malformedFixture.store.getRuntimePrompts().system
-
-            assert.equal(malformedSystemPrompt, baselineSystemPrompt)
-            assert.doesNotMatch(malformedSystemPrompt, /Malformed override body/)
-        } finally {
-            malformedFixture.cleanup()
-            baselineFixture.cleanup()
-        }
-    })
+    assert.match(prompts.system, /context-constrained environment/)
+    assert.match(prompts.compressRange, /Collapse a range/)
+    assert.match(prompts.compressMessage, /Collapse selected individual messages/)
+    assert.match(prompts.contextLimitNudge, /MAX CONTEXT LIMIT REACHED/)
+    assert.match(prompts.turnNudge, /Evaluate the conversation/)
+    assert.match(prompts.iterationNudge, /iterating for a while/)
+    assert.match(prompts.manualExtension, /Manual mode is enabled/)
+    assert.match(prompts.subagentExtension, /subagent environment/)
+    assert.equal(state.files.size, 0)
 })
 
-test("prompt store exposes bundled message-mode compress prompt", () => {
-    const fixture = createPromptStoreFixture()
+test("prompt store writes defaults and README once and skips unchanged files", () => {
+    const { state, fileSystem } = createFakeFileSystem()
+    createStore({ fileSystem })
 
-    try {
-        const runtimePrompts = fixture.store.getRuntimePrompts()
+    assert.match(state.files.get(`${DEFAULTS_DIR}/system.md`) ?? "", /context-constrained/)
+    assert.doesNotMatch(
+        state.files.get(`${DEFAULTS_DIR}/system.md`) ?? "",
+        /^<dcp-system-reminder>/,
+    )
+    assert.match(state.files.get(`${DEFAULTS_DIR}/system.md`) ?? "", /^\n*You operate/)
+    assert.ok(state.files.get(`${DEFAULTS_DIR}/compress-range.md`)?.includes("Collapse a range"))
+    assert.ok(state.files.get(`${DEFAULTS_DIR}/compress-message.md`)?.includes("Collapse selected"))
+    assert.ok(state.files.get(`${DEFAULTS_DIR}/context-limit-nudge.md`)?.includes("MAX CONTEXT"))
+    assert.ok(
+        state.files.get(`${DEFAULTS_DIR}/turn-nudge.md`)?.includes("Evaluate the conversation"),
+    )
+    assert.ok(
+        state.files.get(`${DEFAULTS_DIR}/iteration-nudge.md`)?.includes("iterating for a while"),
+    )
+    assert.match(state.files.get(`${DEFAULTS_DIR}/README.md`) ?? "", /# DCP Prompt Defaults/)
+    assert.match(state.files.get(`${DEFAULTS_DIR}/README.md`) ?? "", /Override precedence/)
+    assert.ok(state.directories.has(DEFAULTS_DIR))
+    assert.ok(state.directories.has(GLOBAL_OVERRIDES_DIR))
 
-        assert.match(runtimePrompts.compressMessage, /selected individual messages/i)
-        assert.match(
-            runtimePrompts.compressMessage,
-            /Only use raw message IDs of the form `mNNNN`\./,
-        )
-        assert.match(runtimePrompts.compressMessage, /priority="high"/)
-        assert.match(runtimePrompts.compressMessage, /high-priority messages/i)
-        assert.match(runtimePrompts.compressMessage, /BLOCKED/)
-        assert.match(runtimePrompts.compressMessage, /cannot be compressed/i)
-        assert.doesNotMatch(runtimePrompts.compressMessage, /THE FORMAT OF COMPRESS/)
-    } finally {
-        fixture.cleanup()
-    }
+    const writtenFiles = new Map(state.files)
+    createStore({ fileSystem })
+    assert.deepEqual(state.files, writtenFiles)
 })
 
-test("compress-message overrides preserve plain-text metadata mentions", () => {
-    const fixture = createPromptStoreFixture(
-        [
-            "Override body.",
-            "",
-            'Each message has an ID inside XML metadata tags like `<dcp-message-id priority="high">m0007</dcp-message-id>`.',
-            "Messages marked as `<dcp-message-id>BLOCKED</dcp-message-id>` cannot be compressed.",
-        ].join("\n"),
-        "compress-message.md",
+test("project overrides take precedence over config-dir and global overrides", () => {
+    const { state, fileSystem } = createFakeFileSystem({
+        directories: new Set(["/workspace/project/.opencode"]),
+    })
+    createStore({ fileSystem })
+    state.files.set(`${PROJECT_OVERRIDES_DIR}/system.md`, "Project override body")
+    state.files.set(`${CONFIG_DIR_OVERRIDES_DIR}/system.md`, "Config dir override body")
+    state.files.set(`${GLOBAL_OVERRIDES_DIR}/system.md`, "Global override body")
+
+    const prompts = createStore({ fileSystem }).getRuntimePrompts()
+
+    assert.match(prompts.system, /Project override body/)
+    assert.doesNotMatch(prompts.system, /Config dir override body/)
+    assert.match(prompts.system, /^<dcp-system-reminder>/)
+})
+
+test("invalid overrides fall through to the next candidate and ultimately bundled prompts", () => {
+    const { state, fileSystem } = createFakeFileSystem({
+        directories: new Set(["/workspace/project/.opencode"]),
+    })
+    createStore({ fileSystem })
+    state.files.set(`${PROJECT_OVERRIDES_DIR}/system.md`, "<!-- only a comment -->")
+    state.files.set(
+        `${CONFIG_DIR_OVERRIDES_DIR}/system.md`,
+        "\uFEFFWrapped\r\n\r\n// legacy //\r\n",
     )
 
-    try {
-        const runtimePrompts = fixture.store.getRuntimePrompts()
+    const prompts = createStore({ fileSystem }).getRuntimePrompts()
+    assert.match(prompts.system, /Wrapped/)
+    assert.doesNotMatch(prompts.system, /legacy/)
 
-        assert.match(runtimePrompts.compressMessage, /Override body\./)
-        assert.match(
-            runtimePrompts.compressMessage,
-            /<dcp-message-id priority="high">m0007<\/dcp-message-id>/,
-        )
-        assert.match(runtimePrompts.compressMessage, /<dcp-message-id>BLOCKED<\/dcp-message-id>/)
-    } finally {
-        fixture.cleanup()
-    }
+    state.files.delete(`${CONFIG_DIR_OVERRIDES_DIR}/system.md`)
+    const fallback = createStore({ fileSystem }).getRuntimePrompts()
+    assert.match(fallback.system, /context-constrained environment/)
 })
 
-test("prompt store exposes bundled range-mode compress prompt", () => {
-    const fixture = createPromptStoreFixture()
+test("override normalization strips comments, BOM, CRLF, and conditional sections", () => {
+    const { state, fileSystem } = createFakeFileSystem()
+    createStore({ fileSystem })
+    state.files.set(
+        `${GLOBAL_OVERRIDES_DIR}/system.md`,
+        [
+            "\uFEFF<dcp-system-reminder>",
+            "Base system override",
+            "",
+            "<manual>manual-only text</manual>",
+            "<subagent>subagent-only text</subagent>",
+            "<!-- html comment -->",
+            "</dcp-system-reminder>",
+            "",
+        ].join("\r\n"),
+    )
 
-    try {
-        const runtimePrompts = fixture.store.getRuntimePrompts()
+    const prompts = createStore({ fileSystem }).getRuntimePrompts()
 
-        assert.match(runtimePrompts.compressRange, /Collapse a range in the conversation/i)
-        assert.match(runtimePrompts.compressRange, /COMPRESSED BLOCK PLACEHOLDERS/)
-        assert.match(runtimePrompts.compressRange, /BATCHING/)
-        assert.match(runtimePrompts.compressRange, /content` array/)
-    } finally {
-        fixture.cleanup()
-    }
+    assert.match(prompts.system, /Base system override/)
+    assert.doesNotMatch(prompts.system, /manual-only text/)
+    assert.doesNotMatch(prompts.system, /subagent-only text/)
+    assert.doesNotMatch(prompts.system, /html comment/)
+    const wrappers = prompts.system.match(/<dcp-system-reminder\b[^>]*>/g) ?? []
+    assert.equal(wrappers.length, 1)
+})
+
+test("malformed reminder wrappers and unreadable overrides fall back to bundled prompts", () => {
+    const { state, fileSystem } = createFakeFileSystem()
+    createStore({ fileSystem })
+    state.files.set(`${GLOBAL_OVERRIDES_DIR}/turn-nudge.md`, "<dcp-system-reminder>\nno close")
+    state.files.set(`${GLOBAL_OVERRIDES_DIR}/iteration-nudge.md`, "unreadable")
+    state.throwRead.add(`${GLOBAL_OVERRIDES_DIR}/iteration-nudge.md`)
+
+    const prompts = createStore({ fileSystem }).getRuntimePrompts()
+
+    assert.match(prompts.turnNudge, /Evaluate the conversation/)
+    assert.doesNotMatch(prompts.turnNudge, /no close/)
+    assert.match(prompts.iterationNudge, /iterating for a while/)
+})
+
+test("compress prompts are used as raw text without reminder wrappers", () => {
+    const { state, fileSystem } = createFakeFileSystem()
+    createStore({ fileSystem })
+    state.files.set(`${GLOBAL_OVERRIDES_DIR}/compress-range.md`, "Range override body")
+    state.files.set(`${GLOBAL_OVERRIDES_DIR}/compress-message.md`, "Message override body")
+
+    const prompts = createStore({ fileSystem }).getRuntimePrompts()
+
+    assert.equal(prompts.compressRange, "Range override body")
+    assert.equal(prompts.compressMessage, "Message override body")
+})
+
+test("environment fallbacks use the home config directory and ignore a missing config dir", () => {
+    const { state, fileSystem } = createFakeFileSystem()
+    const environment = createEnvironment({})
+    const homeOverrides = "/home/tester/.config/opencode/dcp-prompts/overrides"
+    state.files.set(`${homeOverrides}/system.md`, "Home override body")
+
+    const prompts = createStore({ fileSystem, environment }).getRuntimePrompts()
+
+    assert.match(prompts.system, /Home override body/)
+    assert.ok(state.directories.has("/home/tester/.config/opencode/dcp-prompts/defaults"))
+})
+
+test("project opencode directory discovery walks upward and tolerates stat failures", () => {
+    const { state, fileSystem } = createFakeFileSystem({
+        directories: new Set(["/workspace/project/.opencode"]),
+        throwStat: new Set([`${WORKSPACE}/.opencode`]),
+    })
+    state.files.set(`${WORKSPACE}/.opencode`, "not a directory")
+    state.files.set(`${PROJECT_OVERRIDES_DIR}/turn-nudge.md`, "Walked override body")
+    state.files.set(`${DEFAULTS_DIR}/system.md`, "")
+
+    const prompts = createStore({ fileSystem }).getRuntimePrompts()
+
+    assert.match(prompts.turnNudge, /Walked override body/)
+})
+
+test("a project .opencode file is ignored and the root directory stops discovery", () => {
+    const { state, fileSystem } = createFakeFileSystem()
+    state.files.set(`${WORKSPACE}/.opencode`, "not a directory")
+    state.files.set(`${GLOBAL_OVERRIDES_DIR}/turn-nudge.md`, "Global turn body")
+
+    const prompts = createStore({ fileSystem }).getRuntimePrompts()
+    assert.match(prompts.turnNudge, /Global turn body/)
+
+    const rootPrompts = createStore({ fileSystem, workingDirectory: "/" }).getRuntimePrompts()
+    assert.match(rootPrompts.turnNudge, /Global turn body/)
+
+    const relativePrompts = createStore({ fileSystem, workingDirectory: "." }).getRuntimePrompts()
+    assert.match(relativePrompts.turnNudge, /Global turn body/)
+})
+
+test("directory initialization failures skip default files but still load bundled prompts", () => {
+    const { state, fileSystem } = createFakeFileSystem({ failMkdir: true })
+
+    const prompts = createStore({ fileSystem }).getRuntimePrompts()
+
+    assert.equal(state.files.size, 0)
+    assert.match(prompts.system, /context-constrained environment/)
+})
+
+test("default prompt and README write failures are tolerated", () => {
+    const { state, fileSystem } = createFakeFileSystem({
+        failWrite: new Set([`${DEFAULTS_DIR}/system.md`, `${DEFAULTS_DIR}/README.md`]),
+    })
+
+    const prompts = createStore({ fileSystem }).getRuntimePrompts()
+
+    assert.equal(state.files.has(`${DEFAULTS_DIR}/system.md`), false)
+    assert.equal(state.files.has(`${DEFAULTS_DIR}/README.md`), false)
+    assert.ok(state.files.has(`${DEFAULTS_DIR}/compress-range.md`))
+    assert.match(prompts.system, /context-constrained environment/)
+})
+
+test("reload picks up override changes and returns defensive prompt copies", () => {
+    const { state, fileSystem } = createFakeFileSystem()
+    const store = createStore({ fileSystem })
+    const first = store.getRuntimePrompts()
+    first.system = "mutated by caller"
+    assert.match(store.getRuntimePrompts().system, /context-constrained environment/)
+
+    state.files.set(`${GLOBAL_OVERRIDES_DIR}/system.md`, "Reloaded override body")
+    store.reload()
+
+    assert.match(store.getRuntimePrompts().system, /Reloaded override body/)
+})
+
+test("compact id format changes bundled prompt id examples", () => {
+    const { fileSystem } = createFakeFileSystem()
+    const prompts = createStore({ fileSystem, idFormat: "compact" }).getRuntimePrompts()
+
+    assert.match(prompts.system, /`@4@`, `@b1@`, `@blocked@`/)
+    assert.match(prompts.compressMessage, /@4@/)
+    assert.match(prompts.compressRange, /@b1@/)
+})
+
+test("default dependencies are used when no injection options are provided", () => {
+    const store = new PromptStore(new Logger(false), "/", false)
+    const prompts = store.getRuntimePrompts()
+
+    assert.match(prompts.system, /context-constrained environment/)
+})
+
+test("protected tool extensions list tools or stay empty", () => {
+    assert.equal(buildProtectedToolsExtension([]), "")
+    const extension = buildProtectedToolsExtension(["read", "grep"])
+    assert.match(extension, /`read`, `grep`/)
+    assert.match(extension, /environment-managed/)
 })
