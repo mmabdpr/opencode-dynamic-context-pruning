@@ -6,6 +6,7 @@ import {
     loadSessionState,
     saveSessionState,
     type PersistedSessionState,
+    type StorageOptions,
 } from "./persistence"
 import { migrateForkStateForSession } from "./fork-migration"
 import {
@@ -27,6 +28,7 @@ export const checkSession = async (
     logger: Logger,
     messages: WithParts[],
     manualModeDefault: boolean,
+    options?: StorageOptions,
 ): Promise<void> => {
     const lastUserMessage = getLastUserMessage(messages)
     if (!lastUserMessage) {
@@ -37,18 +39,15 @@ export const checkSession = async (
 
     if (state.sessionId === null || state.sessionId !== lastSessionId) {
         logger.info(`Session changed: ${state.sessionId} -> ${lastSessionId}`)
-        try {
-            await ensureSessionInitialized(
-                client,
-                state,
-                lastSessionId,
-                logger,
-                messages,
-                manualModeDefault,
-            )
-        } catch (err: any) {
-            logger.error("Failed to initialize session state", { error: err.message })
-        }
+        await ensureSessionInitialized(
+            client,
+            state,
+            lastSessionId,
+            logger,
+            messages,
+            manualModeDefault,
+            options,
+        )
     }
 
     const lastCompactionTimestamp = findLastCompactionTimestamp(messages)
@@ -59,15 +58,11 @@ export const checkSession = async (
             timestamp: lastCompactionTimestamp,
         })
 
-        saveSessionState(state, logger).catch((error) => {
-            logger.warn("Failed to persist state reset after compaction", {
-                error: error instanceof Error ? error.message : String(error),
-            })
-        })
+        void saveSessionState(state, logger, undefined, options)
     }
 
     state.currentTurn = countTurns(state, messages)
-    await refreshManualMode(state, lastSessionId, logger, manualModeDefault)
+    await refreshManualMode(state, lastSessionId, logger, manualModeDefault, options)
 }
 
 export function createSessionState(idFormat: IdFormat = "xml"): SessionState {
@@ -150,6 +145,7 @@ export async function ensureSessionInitialized(
     logger: Logger,
     messages: WithParts[],
     manualModeEnabled: boolean,
+    options?: StorageOptions,
 ): Promise<void> {
     if (state.sessionId === sessionId) {
         return
@@ -170,11 +166,17 @@ export async function ensureSessionInitialized(
     state.currentTurn = countTurns(state, messages)
     state.nudges.turnNudgeAnchors = collectTurnNudgeAnchors(messages)
 
-    let persisted = await loadSessionState(sessionId, logger)
+    let persisted = await loadSessionState(sessionId, logger, options)
     let migrated = false
 
     if ((persisted === null || isEmptyPersistedState(persisted)) && !state.isSubAgent) {
-        const forkState = await migrateForkStateForSession(client, sessionId, messages, logger)
+        const forkState = await migrateForkStateForSession(
+            client,
+            sessionId,
+            messages,
+            logger,
+            options,
+        )
         if (forkState) {
             persisted = forkState
             migrated = true
@@ -189,26 +191,26 @@ export async function ensureSessionInitialized(
 
     const applied = applyPendingCompressionDurations(state)
     if (applied > 0 || migrated) {
-        await saveSessionState(state, logger)
+        await saveSessionState(state, logger, undefined, options)
     }
 }
 
-function isEmptyPersistedState(persisted: PersistedSessionState): boolean {
+export function isEmptyPersistedState(persisted: PersistedSessionState): boolean {
     return (
-        Object.keys(persisted.prune?.messages?.byMessageId ?? {}).length === 0 &&
-        Object.keys(persisted.prune?.messages?.blocksById ?? {}).length === 0 &&
-        Object.keys(persisted.prune?.tools ?? {}).length === 0
+        Object.keys(persisted.prune.messages!.byMessageId ?? {}).length === 0 &&
+        Object.keys(persisted.prune.messages!.blocksById ?? {}).length === 0 &&
+        Object.keys(persisted.prune.tools ?? {}).length === 0
     )
 }
 
-function applyPersistedState(state: SessionState, persisted: PersistedSessionState): void {
+export function applyPersistedState(state: SessionState, persisted: PersistedSessionState): void {
     if (typeof persisted.manualMode === "boolean") {
         state.manualMode = persisted.manualMode ? "active" : false
     }
 
     state.prune.tools = loadPruneMap(persisted.prune.tools)
     state.prune.messages = loadPruneMessagesState(persisted.prune.messages)
-    state.nudges.contextLimitAnchors = new Set<string>(persisted.nudges.contextLimitAnchors || [])
+    state.nudges.contextLimitAnchors = new Set<string>(persisted.nudges.contextLimitAnchors)
     state.nudges.turnNudgeAnchors = new Set<string>([
         ...state.nudges.turnNudgeAnchors,
         ...(persisted.nudges.turnNudgeAnchors || []),
@@ -227,12 +229,13 @@ export async function refreshManualMode(
     sessionId: string,
     logger: Logger,
     manualModeDefault: boolean,
+    options?: StorageOptions,
 ): Promise<void> {
     if (state.manualMode === "compress-pending") {
         return
     }
 
-    const persisted = await loadManualModeSetting(sessionId, logger)
+    const persisted = await loadManualModeSetting(sessionId, logger, options)
     const enabled = persisted ?? manualModeDefault
     state.manualMode = enabled ? "active" : false
 }

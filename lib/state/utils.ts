@@ -87,8 +87,7 @@ export function countTurns(state: SessionState, messages: WithParts[]): number {
         if (isMessageCompacted(state, msg)) {
             continue
         }
-        const parts = Array.isArray(msg.parts) ? msg.parts : []
-        for (const part of parts) {
+        for (const part of msg.parts) {
             if (part.type === "step-start") {
                 turnCount++
             }

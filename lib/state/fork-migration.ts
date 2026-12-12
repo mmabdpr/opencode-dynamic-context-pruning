@@ -1,5 +1,5 @@
 import type { Logger } from "../logger"
-import { loadSessionState, type PersistedSessionState } from "./persistence"
+import { loadSessionState, type PersistedSessionState, type StorageOptions } from "./persistence"
 import type { CompressionBlock, PrunedMessageEntry, WithParts } from "./types"
 
 export interface ForkBoundary {
@@ -149,6 +149,9 @@ export function remapForkState(
         if (!Number.isInteger(blockId) || blockId <= 0) {
             continue
         }
+        if (!block || typeof block !== "object") {
+            continue
+        }
 
         const anchorMessageId = mapping.get(block.anchorMessageId)
         const compressMessageId = mapping.get(block.compressMessageId)
@@ -197,7 +200,7 @@ export function remapForkState(
     )
 
     const byMessageId: Record<string, PrunedMessageEntry> = {}
-    for (const [parentId, entry] of Object.entries(persistedMessages.byMessageId ?? {})) {
+    for (const [parentId, entry] of Object.entries(persistedMessages.byMessageId)) {
         const forkId = mapping.get(parentId)
         if (!forkId) {
             continue
@@ -280,6 +283,7 @@ export async function migrateForkStateForSession(
     sessionId: string,
     messages: WithParts[],
     logger: Logger,
+    options?: StorageOptions,
 ): Promise<PersistedSessionState | null> {
     if (migrationAttempted.has(sessionId)) {
         return null
@@ -296,7 +300,7 @@ export async function migrateForkStateForSession(
             return null
         }
 
-        const parentState = await loadSessionState(fork.sessionID, logger)
+        const parentState = await loadSessionState(fork.sessionID, logger, options)
         if (!parentState) {
             return null
         }

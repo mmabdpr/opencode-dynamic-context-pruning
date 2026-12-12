@@ -5,7 +5,7 @@
  */
 
 import * as fs from "fs/promises"
-import { existsSync } from "fs"
+import { existsSync as nodeExistsSync } from "fs"
 import { homedir } from "os"
 import { join } from "path"
 import type { CompressionBlock, PrunedMessageEntry, SessionState, SessionStats } from "./types"
@@ -42,34 +42,67 @@ export interface PersistedSessionState {
     lastUpdated: string
 }
 
-const STORAGE_DIR = join(
-    process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"),
-    "opencode",
-    "storage",
-    "plugin",
-    "dcp",
-)
+/** Filesystem seam so persistence can be exercised with in-memory fakes. */
+export interface StorageIo {
+    existsSync(path: string): boolean
+    mkdir(path: string, options: { recursive: boolean }): Promise<void>
+    readFile(path: string, encoding: "utf-8"): Promise<string>
+    writeFile(path: string, content: string, encoding: "utf-8"): Promise<void>
+    readdir(path: string): Promise<string[]>
+}
 
-async function ensureStorageDir(): Promise<void> {
-    if (!existsSync(STORAGE_DIR)) {
-        await fs.mkdir(STORAGE_DIR, { recursive: true })
+export interface StorageOptions {
+    /** Overrides the resolved storage directory (tests). */
+    baseDir?: string
+    /** Overrides any subset of the filesystem seam. */
+    io?: Partial<StorageIo>
+}
+
+const nodeStorageIo: StorageIo = {
+    existsSync: (path) => nodeExistsSync(path),
+    mkdir: async (path, options) => {
+        await fs.mkdir(path, options)
+    },
+    readFile: (path, encoding) => fs.readFile(path, encoding),
+    writeFile: (path, content, encoding) => fs.writeFile(path, content, encoding),
+    readdir: (path) => fs.readdir(path),
+}
+
+function resolveStorageDir(options?: StorageOptions): string {
+    if (options?.baseDir) {
+        return options.baseDir
+    }
+    const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
+    return join(dataHome, "opencode", "storage", "plugin", "dcp")
+}
+
+function resolveStorageIo(options?: StorageOptions): StorageIo {
+    return { ...nodeStorageIo, ...options?.io }
+}
+
+async function ensureStorageDir(io: StorageIo, dir: string): Promise<void> {
+    if (!io.existsSync(dir)) {
+        await io.mkdir(dir, { recursive: true })
     }
 }
 
-function getSessionFilePath(sessionId: string): string {
-    return join(STORAGE_DIR, `${sessionId}.json`)
+function getSessionFilePath(dir: string, sessionId: string): string {
+    return join(dir, `${sessionId}.json`)
 }
 
 async function writePersistedSessionState(
     sessionId: string,
     state: PersistedSessionState,
     logger: Logger,
+    options?: StorageOptions,
 ): Promise<void> {
-    await ensureStorageDir()
+    const io = resolveStorageIo(options)
+    const dir = resolveStorageDir(options)
+    await ensureStorageDir(io, dir)
 
-    const filePath = getSessionFilePath(sessionId)
+    const filePath = getSessionFilePath(dir, sessionId)
     const content = JSON.stringify(state, null, 2)
-    await fs.writeFile(filePath, content, "utf-8")
+    await io.writeFile(filePath, content, "utf-8")
 
     logger.info("Saved session state to disk", {
         sessionId,
@@ -81,6 +114,7 @@ export async function saveSessionState(
     sessionState: SessionState,
     logger: Logger,
     sessionName?: string,
+    options?: StorageOptions,
 ): Promise<void> {
     try {
         if (!sessionState.sessionId) {
@@ -103,7 +137,7 @@ export async function saveSessionState(
             lastUpdated: new Date().toISOString(),
         }
 
-        await writePersistedSessionState(sessionState.sessionId, state, logger)
+        await writePersistedSessionState(sessionState.sessionId, state, logger, options)
     } catch (error: any) {
         logger.error("Failed to save session state", {
             sessionId: sessionState.sessionId,
@@ -115,15 +149,17 @@ export async function saveSessionState(
 export async function loadSessionState(
     sessionId: string,
     logger: Logger,
+    options?: StorageOptions,
 ): Promise<PersistedSessionState | null> {
+    const io = resolveStorageIo(options)
     try {
-        const filePath = getSessionFilePath(sessionId)
+        const filePath = getSessionFilePath(resolveStorageDir(options), sessionId)
 
-        if (!existsSync(filePath)) {
+        if (!io.existsSync(filePath)) {
             return null
         }
 
-        const content = await fs.readFile(filePath, "utf-8")
+        const content = await io.readFile(filePath, "utf-8")
         const state = JSON.parse(content) as PersistedSessionState
 
         const hasPruneTools = state?.prune?.tools && typeof state.prune.tools === "object"
@@ -235,8 +271,9 @@ function emptyPersistedState(manualMode: boolean): PersistedSessionState {
 export async function loadManualModeSetting(
     sessionId: string,
     logger: Logger,
+    options?: StorageOptions,
 ): Promise<boolean | undefined> {
-    const state = await loadSessionState(sessionId, logger)
+    const state = await loadSessionState(sessionId, logger, options)
     return typeof state?.manualMode === "boolean" ? state.manualMode : undefined
 }
 
@@ -244,12 +281,13 @@ export async function saveManualModeSetting(
     sessionId: string,
     manualMode: boolean,
     logger: Logger,
+    options?: StorageOptions,
 ): Promise<void> {
-    const existing = await loadSessionState(sessionId, logger)
+    const existing = await loadSessionState(sessionId, logger, options)
     const state = existing ?? emptyPersistedState(manualMode)
     state.manualMode = manualMode
     state.lastUpdated = new Date().toISOString()
-    await writePersistedSessionState(sessionId, state, logger)
+    await writePersistedSessionState(sessionId, state, logger, options)
 }
 
 export interface AggregatedStats {
@@ -259,7 +297,12 @@ export interface AggregatedStats {
     sessionCount: number
 }
 
-export async function loadAllSessionStats(logger: Logger): Promise<AggregatedStats> {
+export async function loadAllSessionStats(
+    logger: Logger,
+    options?: StorageOptions,
+): Promise<AggregatedStats> {
+    const io = resolveStorageIo(options)
+    const dir = resolveStorageDir(options)
     const result: AggregatedStats = {
         totalTokens: 0,
         totalTools: 0,
@@ -268,17 +311,17 @@ export async function loadAllSessionStats(logger: Logger): Promise<AggregatedSta
     }
 
     try {
-        if (!existsSync(STORAGE_DIR)) {
+        if (!io.existsSync(dir)) {
             return result
         }
 
-        const files = await fs.readdir(STORAGE_DIR)
+        const files = await io.readdir(dir)
         const jsonFiles = files.filter((f) => f.endsWith(".json"))
 
         for (const file of jsonFiles) {
             try {
-                const filePath = join(STORAGE_DIR, file)
-                const content = await fs.readFile(filePath, "utf-8")
+                const filePath = join(dir, file)
+                const content = await io.readFile(filePath, "utf-8")
                 const state = JSON.parse(content) as PersistedSessionState
 
                 if (state?.stats?.totalPruneTokens && state?.prune) {
