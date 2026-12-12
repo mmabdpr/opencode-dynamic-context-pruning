@@ -2863,9 +2863,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         }
     } finally {
         try {
-            if (roundTimer) {
-                clearTimeout(roundTimer)
-            }
+            // The round loop always clears its timer before it can leave the
+            // try block, so an unconditional clear is a no-op on every path.
+            clearTimeout(roundTimer)
             await disposeActiveWorker(activeRun?.status)
             // The runner is the only layer allowed to publish the final state.
             // A failed, timed-out, denied, revoked, or unfenced cleanup

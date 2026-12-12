@@ -1,3 +1,5 @@
+// Must stay first: keeps persisted state in a throwaway data directory.
+import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { join } from "node:path"
@@ -2607,6 +2609,181 @@ test("does not register or prompt a child created after the lock heartbeat repor
     } finally {
         clearInterval(keepAlive)
     }
+})
+
+test("logs a non-error heartbeat failure and keeps the run alive", async () => {
+    const harness = agentLockTarget()
+    const debugFields: any[] = []
+    harness.host.logger = {
+        ...harness.host.logger,
+        debug(message: string, fields: any) {
+            if (message === "Failed to refresh the out-of-band compression lock") {
+                debugFields.push(fields)
+            }
+        },
+    }
+    let resolveBeat: () => void = () => {}
+    const firstBeat = new Promise<void>((resolve) => {
+        resolveBeat = resolve
+    })
+    const lock = scriptedLock(async () => {
+        resolveBeat()
+        throw "heartbeat failed"
+    })
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    await harness.firstPrompt
+    await firstBeat
+    harness.resolveWait()
+    const result = await run
+
+    assert.equal(result.stopped, "completed")
+    assert.ok(debugFields.length >= 1)
+    assert.equal(debugFields[0].error, "heartbeat failed")
+})
+
+test("ignores a non-error interrupt failure after losing the lock", async () => {
+    const harness = agentLockTarget()
+    let interrupts = 0
+    const debugFields: any[] = []
+    harness.host.logger = {
+        ...harness.host.logger,
+        debug(message: string, fields: any) {
+            if (message === "Failed to interrupt the out-of-band child after losing the lock") {
+                debugFields.push(fields)
+            }
+        },
+    }
+    harness.session.interrupt = async () => {
+        interrupts++
+        throw "interrupt failed"
+    }
+    const lock = scriptedLock(async () => false)
+
+    const result = await runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(interrupts, 1)
+    assert.ok(debugFields.length >= 1)
+    assert.equal(debugFields[0].error, "interrupt failed")
+})
+
+function restoreFailureHarness(errorThrown: unknown) {
+    const harness = agentLockTarget()
+    const debugFields: any[] = []
+    harness.host.logger = {
+        ...harness.host.logger,
+        error() {
+            throw errorThrown
+        },
+        debug(message: string, fields: any) {
+            if (message === "Failed to persist restored manual mode") {
+                debugFields.push(fields)
+            }
+        },
+    }
+    harness.host.loadTarget = async () => {
+        throw new Error("target unavailable")
+    }
+    const restoreState = Object.create(harness.state)
+    Object.defineProperty(restoreState, "stats", {
+        get() {
+            throw new Error("restored state cannot be serialized")
+        },
+    })
+    return { harness, restoreState, debugFields }
+}
+
+function runRestoreFailure(harness: ReturnType<typeof agentLockTarget>, restoreState: any) {
+    return runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: restoreState,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        lockHeartbeatIntervalMs: 1,
+    })
+}
+
+test("restores the input state and logs an error object when persistence fails", async () => {
+    const { harness, restoreState, debugFields } = restoreFailureHarness(
+        new Error("state save exploded"),
+    )
+
+    const result = await runRestoreFailure(harness, restoreState)
+
+    assert.equal(result.stopped, "failed")
+    assert.ok(debugFields.length >= 1)
+    assert.equal(debugFields[0].error, "state save exploded")
+})
+
+test("restores the input state and logs a non-error persistence failure", async () => {
+    const { harness, restoreState, debugFields } = restoreFailureHarness("state save exploded")
+
+    const result = await runRestoreFailure(harness, restoreState)
+
+    assert.equal(result.stopped, "failed")
+    assert.ok(debugFields.length >= 1)
+    assert.equal(debugFields[0].error, "state save exploded")
+})
+
+test("disposes a still-active run when a revoke failure escapes the round", async () => {
+    const harness = agentLockTarget()
+    let revokes = 0
+    const originalRevoke = harness.host.runtime.revoke
+    harness.host.runtime.revoke = (childSessionID, status) => {
+        revokes++
+        if (revokes === 1) {
+            throw new Error("revoke failed once")
+        }
+        originalRevoke(childSessionID, status)
+    }
+    const lock = scriptedLock(async () => true)
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+    })
+
+    await harness.firstPrompt
+    harness.resolveWait()
+    const result = await run
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(revokes, 2)
+    assert.equal(harness.host.runtime.findActiveForTarget(harness.sessionID), undefined)
 })
 
 test("v1 command host reports a clear error when no V2 host is registered", async () => {
