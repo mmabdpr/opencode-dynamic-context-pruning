@@ -942,13 +942,6 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         },
         loadPlan,
         lock: oobLock,
-        persist: (state, persistOptions) =>
-            saveSessionState(state, logger, undefined, {
-                ...options.storage,
-                throwOnError: true,
-                signal: persistOptions?.signal,
-                assertOwnership: persistOptions?.assertOwnership,
-            }),
         emit: (name, data) => emitCompressEvent(name, data),
         onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
         onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),

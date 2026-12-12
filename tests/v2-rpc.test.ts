@@ -17,6 +17,8 @@ import type {
 } from "../lib/compress/oob"
 import {
     OobPermissionDeniedError,
+    OobPersistenceError,
+    OobWriteRevokedError,
     createOutOfBandRuntime,
     runOutOfBandAgent,
 } from "../lib/compress/oob"
@@ -108,8 +110,8 @@ interface HarnessOptions {
     ) => Promise<{ state: SessionState; messages: WithParts[] }>
     loadPlan?: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     run?: (input: CompressRunInput) => Promise<OutOfBandResult>
-    persist?: (state: SessionState, options?: { signal?: AbortSignal }) => Promise<void>
     emit?: CompressEmit
+    now?: () => number
 }
 
 function failWith(
@@ -134,7 +136,6 @@ function harness(options: HarnessOptions = {}) {
         load: 0,
         loadPlan: 0,
         run: 0,
-        persist: 0,
         created: [] as string[],
         removed: [] as string[],
     }
@@ -188,12 +189,7 @@ function harness(options: HarnessOptions = {}) {
             }
             return result()
         },
-        persist: async (value, persistOptions) => {
-            calls.persist += 1
-            if (options.persist) {
-                await options.persist(value, persistOptions)
-            }
-        },
+        now: options.now,
         emit,
         onChildSessionCreated: (childSessionID) => calls.created.push(childSessionID),
         onChildSessionRemoved: (childSessionID) => calls.removed.push(childSessionID),
@@ -458,7 +454,6 @@ test("success streams progress, rounds, and a final result under one lock", asyn
     assert.equal(h.lockCalls.heartbeat, 1)
     assert.equal(h.calls.load, 1)
     assert.equal(h.calls.run, 1)
-    assert.equal(h.calls.persist, 1)
     assert.deepEqual(h.calls.created, ["child-1"])
     assert.deepEqual(h.calls.removed, ["child-1"])
     assert.deepEqual(eventNames(h.events), [
@@ -466,7 +461,6 @@ test("success streams progress, rounds, and a final result under one lock", asyn
         "compressProgress",
         "compressRound",
         "compressRound",
-        "compressProgress",
         "compressResult",
     ])
     assert.deepEqual(h.events[2]?.data, {
@@ -481,7 +475,7 @@ test("success streams progress, rounds, and a final result under one lock", asyn
         runId: "round-2",
         childSessionID: "child-2",
     })
-    assert.equal((h.events[5]?.data as CompressResult).stopped, "completed")
+    assert.equal((h.events[4]?.data as CompressResult).stopped, "completed")
 })
 
 test("dry run returns the plan from the read-only loader without a lock, run, or persistence", async () => {
@@ -501,7 +495,6 @@ test("dry run returns the plan from the read-only loader without a lock, run, or
     assert.equal(h.calls.loadPlan, 1)
     assert.equal(h.lockCalls.acquire, 0)
     assert.equal(h.calls.run, 0)
-    assert.equal(h.calls.persist, 0)
     assert.deepEqual(eventNames(h.events), ["compressProgress", "compressResult"])
     assert.deepEqual(h.events[1]?.data, { sessionID: SESSION_ID, dryRun: true })
     assert.ok(!JSON.stringify(h.events).includes("keep secrets"))
@@ -543,7 +536,6 @@ test("already-running lock failure is typed and starts no run", async () => {
     assert.equal(h.calls.loadPlan, 1)
     assert.equal(h.calls.load, 0)
     assert.equal(h.calls.run, 0)
-    assert.equal(h.calls.persist, 0)
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "already-running")
 })
 
@@ -582,33 +574,10 @@ test("a load failure under the acquired lock releases it and starts no run", asy
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.calls.run, 0)
-    assert.equal(h.calls.persist, 0)
     assert.equal(
         (h.events.at(-1)?.data as { message: string }).message,
         COMPRESS_PUBLIC_ERRORS.loadFailed,
     )
-})
-
-test("a final save that stalls is bounded, cancelled, and releases the lock", async () => {
-    let persistSignal: AbortSignal | undefined
-    const h = harness({
-        persist: (_state, options) => {
-            persistSignal = options?.signal
-            return new Promise(() => {})
-        },
-    })
-    const output = await h.handler(input({ timeoutMinutes: 0.0005 }), failWith)
-
-    assert.equal(failureType(output), "runFailed")
-    assert.equal((h.events.at(-1)?.data as { code: string }).code, "run-failed")
-    assert.equal(
-        (h.events.at(-1)?.data as { message: string }).message,
-        COMPRESS_PUBLIC_ERRORS.persistFailed,
-    )
-    assert.equal(h.calls.run, 1)
-    assert.equal(h.calls.persist, 1)
-    assert.equal(h.lockCalls.release, 1)
-    assert.equal(persistSignal?.aborted, true, "the stalled persist must be cancelled")
 })
 
 test("a load that stalls under the lock is bounded, cancelled, and releases the lock", async () => {
@@ -626,7 +595,6 @@ test("a load that stalls under the lock is bounded, cancelled, and releases the 
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.calls.run, 0)
-    assert.equal(h.calls.persist, 0)
     assert.equal(loadSignal?.aborted, true, "the stalled load must be cancelled")
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "run-failed")
     assert.equal(
@@ -656,7 +624,6 @@ test("a permission revoked between planning and the lock is denied before any wr
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.calls.run, 0)
-    assert.equal(h.calls.persist, 0)
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "permission-denied")
 })
 
@@ -674,7 +641,6 @@ test("a target location mismatch is rejected before any load, lock, or run", asy
     assert.equal(h.calls.loadPlan, 0)
     assert.equal(h.lockCalls.acquire, 0)
     assert.equal(h.calls.run, 0)
-    assert.equal(h.calls.persist, 0)
     assert.equal(
         (h.events.at(-1)?.data as { message: string }).message,
         COMPRESS_PUBLIC_ERRORS.loadFailed,
@@ -689,7 +655,6 @@ test("a subagent is denied before the lock when allowSubAgents is false", async 
     assert.equal(failureType(output), "permissionDenied")
     assert.equal(h.lockCalls.acquire, 0)
     assert.equal(h.calls.run, 0)
-    assert.equal(h.calls.persist, 0)
     assert.equal(h.events.at(-1)?.name, "compressError")
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "permission-denied")
     assert.equal(
@@ -853,7 +818,6 @@ test("timeout and budget return partial results instead of errors", async () => 
     const budgetOutput = (await budget.handler(input(), failWith)) as CompressResult
     assert.equal(budgetOutput.stopped, "budget")
     assert.equal(budgetOutput.after, 90)
-    assert.equal(budget.calls.persist, 1)
     assert.equal(budget.lockCalls.release, 1)
 
     // A stalled prompt must be bounded by the runner's wall clock. The old
@@ -925,7 +889,8 @@ test("timeout and budget return partial results instead of errors", async () => 
     assert.equal(sessionCalls.removals, 1, "disposal owns the single interrupt")
     assert.equal(h.lockCalls.acquire, 1)
     assert.equal(h.lockCalls.release, 1)
-    assert.equal(h.calls.persist, 1)
+    // The verification reload succeeds, so the runner's single cleanup save
+    // publishes the verified partial through the injected adapter.
     assert.ok(storage.files.size > 0, "the runner cleanup must use the injected storage")
     assert.equal(h.events.at(-1)?.name, "compressResult")
 })
@@ -939,7 +904,6 @@ test("run failures emit an error and release the lock", async () => {
     const output = await h.handler(input(), failWith)
 
     assert.equal(failureType(output), "runFailed")
-    assert.equal(h.calls.persist, 0)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.events.at(-1)?.name, "compressError")
     assert.equal(
@@ -958,29 +922,26 @@ test("a lost run lock is reported as already running and the lock is released", 
     const output = await h.handler(input(), failWith)
 
     assert.equal(failureType(output), "alreadyRunning")
-    assert.equal(h.calls.persist, 0)
     assert.equal(h.lockCalls.release, 1)
     assert.equal((h.events.at(-1)?.data as { code: string }).code, "already-running")
 })
 
-test("persistence failures fail the request and release the lock", async () => {
+test("a runner persistence failure fails the request and releases the lock", async () => {
     const h = harness({
-        persist: async () => {
-            throw new Error("state write failed")
+        run: async () => {
+            throw new OobPersistenceError()
         },
     })
     const output = await h.handler(input({ instruction: "compress it" }), failWith)
 
     assert.equal(failureType(output), "runFailed")
     assert.equal(h.calls.run, 1)
-    assert.equal(h.calls.persist, 1)
     assert.equal(h.lockCalls.release, 1)
     assert.equal(h.events.at(-1)?.name, "compressError")
     assert.equal(
         (h.events.at(-1)?.data as { message: string }).message,
         COMPRESS_PUBLIC_ERRORS.persistFailed,
     )
-    assert.ok(!JSON.stringify(h.events).includes("state write failed"))
 })
 
 test("rejected progress, round, and result emits never gate a successful run", async () => {
@@ -998,7 +959,6 @@ test("rejected progress, round, and result emits never gate a successful run", a
 
         assert.equal(output.stopped, "completed")
         assert.equal(h.calls.run, 1)
-        assert.equal(h.calls.persist, 1)
         assert.equal(h.lockCalls.release, 1)
     }
 })
@@ -1015,7 +975,6 @@ test("a rejected error emit still returns the typed failure and releases the loc
     const output = await h.handler(input(), failWith)
 
     assert.equal(failureType(output), "runFailed")
-    assert.equal(h.calls.persist, 0)
     assert.equal(h.lockCalls.release, 1)
 })
 
@@ -1032,7 +991,6 @@ test("a synchronously throwing event transport never gates the run", async () =>
     const output = (await h.handler(input(), failWith)) as CompressResult
 
     assert.equal(output.stopped, "completed")
-    assert.equal(h.calls.persist, 1)
     assert.equal(h.lockCalls.release, 1)
 })
 
@@ -1056,7 +1014,6 @@ test("a never-settling event transport never blocks the run or strands the lock"
         ])) as CompressResult
 
         assert.equal(output.stopped, "completed")
-        assert.equal(h.calls.persist, 1)
         assert.equal(h.lockCalls.release, 1)
     } finally {
         if (timer) clearTimeout(timer)
@@ -1425,13 +1382,7 @@ test("the registered compress handler runs end to end and keeps raw text off the
         assert.equal(output.stopped, "completed")
         assert.deepEqual(
             h.events.map((event) => event.name),
-            [
-                "compressProgress",
-                "compressProgress",
-                "compressRound",
-                "compressProgress",
-                "compressResult",
-            ],
+            ["compressProgress", "compressProgress", "compressRound", "compressResult"],
         )
         assert.equal(h.created.length, 1)
         assert.deepEqual(h.removed, h.created)
@@ -1951,6 +1902,8 @@ function lateTargetHarness(options: {
     sessionID: string
     movedAt?: number
     failedAt?: number
+    stallAt?: number
+    denyAt?: number
 }): ReturnType<typeof pluginHarness> & { attempts: number[] } {
     const directory = mkdtempSync(join(tmpdir(), "dcp-rpc-project-"))
     const record: FakeSessionInfo = {
@@ -1978,8 +1931,17 @@ function lateTargetHarness(options: {
                 }
             }
             attempts.push(attempt)
+            if (options.stallAt !== undefined && attempt === options.stallAt) {
+                return new Promise<never>(() => {}) as unknown as FakeSessionInfo
+            }
             if (options.failedAt !== undefined && attempt >= options.failedAt) {
                 throw new Error("transient target read failure")
+            }
+            if (options.denyAt !== undefined && attempt >= options.denyAt) {
+                return {
+                    ...record,
+                    permissions: [{ action: "compress", resource: "*", effect: "deny" }],
+                }
             }
             if (options.movedAt !== undefined && attempt >= options.movedAt) {
                 return {
@@ -2078,11 +2040,12 @@ test("a successful run does not reload the target after the lock is released", a
         assert.deepEqual(h.removed, h.created)
         assert.equal(h.lockCalls.acquire, 1)
         assert.equal(h.lockCalls.release, 1)
-        // The runner validates once during cleanup (attempt 9) and the handler
-        // saves; there is no post-release projection load (attempt 10).
+        // The runner performs the single cleanup save after validating the
+        // target (attempt 9); there is no handler save and no post-release
+        // projection load (attempt 10).
         assert.ok(h.attempts.includes(9))
         assert.ok(!h.attempts.includes(10), "no load may run after lock release")
-        assert.equal(h.memory.writes.length, writesBefore + 2)
+        assert.equal(h.memory.writes.length, writesBefore + 1)
         assert.ok(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)))
     } finally {
         await cleanup?.()
@@ -2117,6 +2080,75 @@ test("cleanup verification failures fail closed without persisting", async () =>
     } finally {
         await cleanup?.()
     }
+})
+
+test("a registered cleanup validation timeout performs zero writes", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const sessionID = "ses_rpc_cleanup_timeout"
+    // Attempt 9 is the runner's post-run cleanup validation.
+    const h = lateTargetHarness({ sessionID, stallAt: 9 })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const writesBefore = h.memory.writes.length
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.equal(output.type, "runFailed")
+        assert.equal(output.message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+        assert.equal(h.memory.writes.length, writesBefore, "no layer may save")
+        assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("a permission revocation on a runner reload performs zero writes", async () => {
+    process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), "dcp-rpc-config-"))
+    const sessionID = "ses_rpc_runner_permission_revoked"
+    const h = lateTargetHarness({ sessionID, denyAt: 8 })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+    })
+    try {
+        const writesBefore = h.memory.writes.length
+        const output = await h.handlers.compress!({ sessionID }, rpcCallContext())
+
+        assert.ok(h.attempts.includes(8), "a runner reload must observe the revocation")
+        assert.equal(output.type, "permissionDenied")
+        assert.equal(h.lockCalls.acquire, 1)
+        assert.equal(h.lockCalls.release, 1)
+        assert.equal(h.memory.writes.length, writesBefore, "no layer may save")
+        assert.equal(h.memory.files.has(join("/mem/dcp", `${sessionID}.json`)), false)
+    } finally {
+        await cleanup?.()
+    }
+})
+
+test("one monotonic deadline is computed once and handed to the runner", async () => {
+    let clock = 1_000
+    let captured: CompressRunInput | undefined
+    const h = harness({
+        now: () => clock,
+        run: async (runInput) => {
+            captured = runInput
+            clock += 5_000
+            return result()
+        },
+    })
+
+    const output = (await h.handler(input({ timeoutMinutes: 2 }), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "completed")
+    assert.equal(captured?.deadlineAt, 121_000)
+    assert.equal(captured?.timeoutMs, 120_000)
+    assert.equal(captured?.now?.(), 6_000, "the runner keeps the handler's clock")
 })
 
 test("a real run falls back to the assistant agent when the session has none", async () => {
@@ -2644,7 +2676,6 @@ test("a subagent discovered on the write-capable record is denied without writes
 
     assert.equal(failureType(output), "permissionDenied")
     assert.equal((output as { message: string }).message, COMPRESS_PUBLIC_ERRORS.subagentDenied)
-    assert.equal(h.calls.persist, 0)
     assert.equal(h.calls.run, 0)
     assert.equal(h.lockCalls.release, 1)
 })
@@ -2654,37 +2685,62 @@ test("a run that reports failed is not persisted and surfaces runFailed", async 
     const output = await h.handler(input(), failWith)
 
     assert.equal(failureType(output), "runFailed")
-    assert.equal(h.calls.persist, 0, "a failed run must not be persisted")
     assert.equal(h.lockCalls.release, 1)
 })
 
-test("a lost held lock rejects the final save without reporting success", async () => {
+test("a revoked run is reported as a failure instead of success", async () => {
     const h = harness({
-        persist: async (_state, options) => {
-            options?.assertOwnership?.()
+        run: async () => {
+            throw new OobWriteRevokedError()
+        },
+    })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal((output as { message: string }).message, COMPRESS_PUBLIC_ERRORS.runFailed)
+    assert.equal(h.lockCalls.release, 1)
+})
+
+test("a runner subagent denial is reported as permission denied", async () => {
+    const h = harness({
+        run: async () => {
+            throw new OobPermissionDeniedError("subagent")
+        },
+    })
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "permissionDenied")
+    assert.equal((output as { message: string }).message, COMPRESS_PUBLIC_ERRORS.subagentDenied)
+    assert.equal(h.lockCalls.release, 1)
+})
+
+test("a lost lock at the write-capable load fails without running or saving", async () => {
+    const h = harness({
+        load: async (_sessionID, options) => {
+            ;(options as { assertOwnership?: () => void }).assertOwnership?.()
+            return { state: h.state, messages: [] }
         },
     })
     h.lockCalls.held = false
     const output = await h.handler(input(), failWith)
 
     assert.equal(failureType(output), "runFailed")
-    assert.equal((output as { message: string }).message, COMPRESS_PUBLIC_ERRORS.persistFailed)
-    assert.equal(h.calls.persist, 1)
+    assert.equal((output as { message: string }).message, COMPRESS_PUBLIC_ERRORS.loadFailed)
+    assert.equal(h.calls.run, 0)
     assert.equal(h.lockCalls.release, 1)
 })
 
-test("a final save timeout keeps a timeout partial result", async () => {
+test("a runner timeout partial is returned without a handler-side save", async () => {
     const h = harness({
         run: async () => result({ stopped: "timeout", after: 55 }),
-        persist: () => new Promise(() => {}),
     })
     const output = (await h.handler(input({ timeoutMinutes: 0.001 }), failWith)) as CompressResult
 
     assert.equal(failureType(output), undefined)
     assert.equal(output.stopped, "timeout")
     assert.equal(output.after, 55)
-    assert.equal(h.calls.persist, 1)
     assert.equal(h.lockCalls.release, 1)
+    assert.equal(h.events.at(-1)?.name, "compressResult")
 })
 
 test("permission revoked on the write-capable record performs zero writes", async () => {

@@ -5,6 +5,7 @@ import {
     OOB_WALL_CLOCK_MS,
     OobPermissionDeniedError,
     OobPersistenceError,
+    OobPublicationBlockedError,
     OobTargetLocationError,
     OobWriteRevokedError,
     projectContextTokens,
@@ -79,8 +80,13 @@ function withinDeadline<T>(promise: Promise<T>, remainingMs: number): Promise<De
     })
 }
 
-function remainingMs(deadline: number): number {
-    return Math.max(1, deadline - Date.now())
+function remainingMs(deadline: number, now: () => number): number {
+    return Math.max(1, deadline - now())
+}
+
+/** Default monotonic clock; a wall-clock jump must never extend the budget. */
+function monotonicNow(): number {
+    return performance.now()
 }
 
 export interface CompressEvents {
@@ -115,6 +121,10 @@ export interface CompressRunInput {
     messages: WithParts[]
     instruction: string
     timeoutMs: number
+    /** Absolute monotonic deadline owned by the RPC handler. */
+    deadlineAt?: number
+    /** Monotonic clock shared with the handler. */
+    now?: () => number
     lock: OobSessionLock
     onChildSessionCreated: (childSessionID: string) => void
     onChildSessionRemoved: (childSessionID: string) => void
@@ -156,6 +166,8 @@ export function createOutOfBandRunAdapter(
             directory: deps.directory,
             instruction: input.instruction,
             timeoutMs: input.timeoutMs,
+            deadlineAt: input.deadlineAt,
+            now: input.now,
             lock: input.lock,
             onChildSessionCreated: input.onChildSessionCreated,
             onChildSessionRemoved: input.onChildSessionRemoved,
@@ -198,11 +210,9 @@ export interface CompressRpcDeps {
     loadPlan: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     lock: OobSessionLock
     run: (input: CompressRunInput) => Promise<OutOfBandResult>
-    persist: (
-        state: SessionState,
-        options?: { signal?: AbortSignal; assertOwnership?: () => void },
-    ) => Promise<void>
     emit: CompressEmit
+    /** Monotonic clock for the single request deadline (injected in tests). */
+    now?: () => number
     onChildSessionCreated: (childSessionID: string) => void
     onChildSessionRemoved: (childSessionID: string) => void
 }
@@ -315,12 +325,16 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 ? input.instruction
                 : OOB_DEFAULT_INSTRUCTION
         const timeoutMinutes = normalizeTimeoutMinutes(input.timeoutMinutes)
-        const deadline = Date.now() + timeoutMinutes * 60_000
+        // One monotonic deadline for the whole request. It is handed to the
+        // runner verbatim, so work loads never get a second, wall-clock-derived
+        // budget and cleanup gets its own separate bound.
+        const now = deps.now ?? monotonicNow
+        const deadline = now() + timeoutMinutes * 60_000
 
         let target: { parentID?: string }
         const targetOutcome = await withinDeadline(
             deps.verifyTarget(sessionID),
-            remainingMs(deadline),
+            remainingMs(deadline, now),
         )
         if (targetOutcome.kind !== "value") {
             return reportFailure(
@@ -337,7 +351,10 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         // Preflight is read-only: validate permission and subagent eligibility
         // from the planner load, which never initializes or persists state.
         let planned: { state: SessionState; messages: WithParts[] }
-        const planOutcome = await withinDeadline(deps.loadPlan(sessionID), remainingMs(deadline))
+        const planOutcome = await withinDeadline(
+            deps.loadPlan(sessionID),
+            remainingMs(deadline, now),
+        )
         if (planOutcome.kind !== "value") {
             return reportFailure(
                 deps.emit,
@@ -414,7 +431,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         // lease recovery.
         const acquirePromise = Promise.resolve().then(() => deps.lock.tryAcquire(sessionID))
         try {
-            const lockOutcome = await withinDeadline(acquirePromise, remainingMs(deadline))
+            const lockOutcome = await withinDeadline(acquirePromise, remainingMs(deadline, now))
             if (lockOutcome.kind === "timeout") {
                 // Each acquisition promise has exactly one continuation, so
                 // this releases the late handle once without any shared flag.
@@ -474,7 +491,10 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             // check permission before the write-capable loader can migrate,
             // reset, or save anything. A target that lost permission between
             // planning and the lock must produce zero writes.
-            const lockedPlan = await withinDeadline(deps.loadPlan(sessionID), remainingMs(deadline))
+            const lockedPlan = await withinDeadline(
+                deps.loadPlan(sessionID),
+                remainingMs(deadline, now),
+            )
             if (lockedPlan.kind !== "value") {
                 return reportFailure(
                     deps.emit,
@@ -508,7 +528,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                     assertOwnership: assertHeld,
                     expectedPermission: permission,
                 }),
-                remainingMs(deadline),
+                remainingMs(deadline, now),
             )
             if (
                 loadOutcome.kind === "error" &&
@@ -563,7 +583,9 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                     state: current.state,
                     messages: current.messages,
                     instruction,
-                    timeoutMs: remainingMs(deadline),
+                    timeoutMs: remainingMs(deadline, now),
+                    deadlineAt: deadline,
+                    now,
                     lock: createHeldLock(deps.lock.directory, held),
                     onChildSessionCreated: deps.onChildSessionCreated,
                     onChildSessionRemoved: deps.onChildSessionRemoved,
@@ -602,6 +624,33 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                         "runFailed",
                     )
                 }
+                if (error instanceof OobPermissionDeniedError) {
+                    // Cleanup observed revoked permission (or a subagent) on
+                    // the exact record; nothing was published.
+                    const subagent = error.reason === "subagent"
+                    return reportFailure(
+                        deps.emit,
+                        fail,
+                        sessionID,
+                        "permission-denied",
+                        subagent
+                            ? COMPRESS_PUBLIC_ERRORS.subagentDenied
+                            : `Out-of-band compression requires the "allow" compress permission for this session (current: deny).`,
+                        "permissionDenied",
+                    )
+                }
+                if (error instanceof OobPublicationBlockedError) {
+                    // The runner could not re-validate the target, so it never
+                    // published. The handler has no persistence path of its own.
+                    return reportFailure(
+                        deps.emit,
+                        fail,
+                        sessionID,
+                        "run-failed",
+                        COMPRESS_PUBLIC_ERRORS.loadFailed,
+                        "runFailed",
+                    )
+                }
                 if (error instanceof OobPersistenceError) {
                     // A worker write failed to persist. Never report success.
                     return reportFailure(
@@ -624,7 +673,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             }
 
             // A failed run (including an observed lock takeover) must never be
-            // persisted by the handler; the runner has already skipped cleanup.
+            // reported as success; the runner already skipped its cleanup save.
             if (result.stopped === "failed") {
                 return reportFailure(
                     deps.emit,
@@ -636,40 +685,9 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 )
             }
 
-            emitBestEffort(deps.emit, "compressProgress", {
-                sessionID,
-                phase: "persisting",
-                message: "Persisting the compressed session state.",
-            })
-            const persistAbort = new AbortController()
-            const persistOutcome = await withinDeadline(
-                deps.persist(current.state, {
-                    signal: persistAbort.signal,
-                    assertOwnership: assertHeld,
-                }),
-                remainingMs(deadline),
-            )
-            if (persistOutcome.kind !== "value") {
-                // Cancel the underlying write; a bounded await alone would let
-                // a stalled save commit after the lock is released.
-                persistAbort.abort()
-                // A partial timeout/budget result is already computed and
-                // committed by the runner's cleanup save. A final-save timeout
-                // must not replace it with a failure.
-                if (result.stopped !== "completed") {
-                    const partial = resultFor(sessionID, result)
-                    emitBestEffort(deps.emit, "compressResult", partial)
-                    return partial
-                }
-                return reportFailure(
-                    deps.emit,
-                    fail,
-                    sessionID,
-                    "run-failed",
-                    COMPRESS_PUBLIC_ERRORS.persistFailed,
-                    "runFailed",
-                )
-            }
+            // The runner is the single final publisher. There is deliberately
+            // no handler-side save: a blocked, timed-out, denied, or revoked
+            // validation cannot be turned into a persist here.
             const output = resultFor(sessionID, result)
             emitBestEffort(deps.emit, "compressResult", output)
             return output
