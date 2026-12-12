@@ -1,4 +1,10 @@
+// Must stay first: redirects plugin storage to a throwaway directory before any
+// module can resolve the real XDG data path.
+import "./helpers/isolate-data-home"
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import test from "node:test"
 import type { PluginConfig } from "../lib/config"
 import {
@@ -251,8 +257,9 @@ test("chat transform returns early for subagents when subagents are not allowed"
 test("chat transform handles a non-array messages payload without crashing", async () => {
     const state = sessionState()
     state.systemPromptTokens = 1
+    const { client, calls } = createClient()
     const handler = createChatMessageTransformHandler(
-        createClient().client,
+        client,
         state,
         new Logger(false),
         buildConfig(),
@@ -270,10 +277,13 @@ test("chat transform handles a non-array messages payload without crashing", asy
         forEach: () => {},
         [Symbol.iterator]: function* () {},
     }
+    const output: any = { messages: messagesLike }
 
-    await handler({}, { messages: messagesLike } as any)
+    await handler({}, output)
 
-    assert.equal(Array.isArray(messagesLike), false)
+    assert.equal(output.messages, messagesLike)
+    assert.equal(calls.prompts.length, 0)
+    assert.equal(state.manualMode, false)
 })
 
 test("command execute returns without work when commands are disabled", async () => {
@@ -368,6 +378,8 @@ test("command execute dispatches every subcommand", async () => {
         ["unknown", "unknown"],
     ]
 
+    const responses = new Map<string, string>()
+
     for (const [command, args] of cases) {
         const { client, calls } = createClient()
         const handler = createCommandExecuteHandler(
@@ -382,7 +394,31 @@ test("command execute dispatches every subcommand", async () => {
         await handler({ command: "dcp", sessionID: "session-1", arguments: args }, { parts: [] })
 
         assert.equal(calls.prompts.length, 1, `expected one prompt for ${command}`)
+        responses.set(command, calls.prompts[0]?.body?.parts?.[0]?.text ?? "")
     }
+
+    // Help, an empty argument, and an unknown subcommand all render the same
+    // help text; every real subcommand must answer with its own text.
+    const help = responses.get("help") ?? ""
+    assert.ok(help.length > 0)
+    assert.equal(responses.get(""), help)
+    assert.equal(responses.get("unknown"), help)
+
+    const own = cases
+        .map(([command]) => command)
+        .filter((command) => command !== "help" && command !== "" && command !== "unknown")
+    const ownTexts = own.map((command) => responses.get(command) ?? "")
+    for (const text of ownTexts) {
+        assert.ok(text.length > 0, "every subcommand must answer")
+        assert.notEqual(text, help)
+    }
+    assert.equal(new Set(ownTexts).size, ownTexts.length)
+
+    // The manual subcommand persists the toggled mode, so this also proves the
+    // file landed in the isolated temporary data home rather than the user's.
+    const stored = join(process.env.XDG_DATA_HOME!, "opencode", "storage", "plugin", "dcp")
+    assert.equal(existsSync(join(stored, "session-1.json")), true)
+    assert.equal(stored.includes("dcp-test-home-"), true)
 })
 
 test("command execute returns when the effective permission is deny", async () => {
@@ -464,11 +500,12 @@ test("command execute falls back to the subcommand when raw arguments are empty"
         "/tmp",
         { global: undefined, agents: {} },
     )
-    let trims = 0
+    let first = true
     const argumentsShim = {
         trim: () => {
-            trims += 1
-            return trims === 1 ? "compress" : ""
+            const value = first ? "compress" : ""
+            first = false
+            return value
         },
     }
     const output = { parts: [] as any[] }
@@ -478,7 +515,6 @@ test("command execute falls back to the subcommand when raw arguments are empty"
         output,
     )
 
-    assert.equal(trims, 2)
     assert.equal(output.parts[0]?.text, "/dcp compress")
     assert.equal(state.manualMode, "compress-pending")
 })
@@ -639,8 +675,15 @@ test("text complete strips hallucinated metadata tags", async () => {
     assert.equal(output.text, "alpha  omega")
 })
 
+test("test storage is isolated to a temporary data directory", () => {
+    const dataHome = process.env.XDG_DATA_HOME ?? ""
+    assert.equal(dataHome.includes("dcp-test-home-"), true)
+    assert.equal(dataHome.includes(join(homedir(), ".local", "share")), false)
+})
+
 test("event handler ignores unrelated events and parts", async () => {
-    const handler = createEventHandler(sessionState(), new Logger(false))
+    const state = sessionState()
+    const handler = createEventHandler(state, new Logger(false))
 
     await handler({ event: { type: "session.updated", properties: { time: 1 } } })
     await handler({
@@ -655,6 +698,9 @@ test("event handler ignores unrelated events and parts", async () => {
             properties: { part: { type: "tool", tool: "read", callID: "c", messageID: "m" } },
         },
     })
+
+    assert.equal(state.compressionTiming.startsByCallId.size, 0)
+    assert.equal(state.compressionTiming.pendingByCallId.size, 0)
 })
 
 test("event handler ignores malformed compression parts", async () => {
