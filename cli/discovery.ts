@@ -80,7 +80,9 @@ export function normalizeServerUrl(value: string): string {
     try {
         url = new URL(trimmed)
     } catch {
-        throw new ServerDiscoveryError(`Invalid OpenCode server URL: ${value}`)
+        throw new ServerDiscoveryError(
+            "Invalid OpenCode server URL: it could not be parsed. Pass a plain http(s) URL.",
+        )
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") {
         throw new ServerDiscoveryError(

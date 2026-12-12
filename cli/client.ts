@@ -26,15 +26,35 @@ export function authHeaders(server: ServerInfo): Record<string, string> | undefi
     }
 }
 
+/** Dependencies of the liveness probe; both are injectable for unit tests. */
+export interface HealthProbeOptions {
+    fetchImpl?: typeof fetch
+    timeoutMs?: number
+}
+
+const DEFAULT_HEALTH_TIMEOUT_MS = 3000
+
 /**
  * Cheap liveness probe for a discovered registration. The OpenCode server
  * exposes `GET /global/health`; Basic auth is forwarded when configured.
+ * The probe fails closed: a connection error, a timeout, or a stalled
+ * response is reported as unhealthy instead of hanging the CLI.
  */
-export async function probeServerHealth(server: ServerInfo): Promise<boolean> {
-    const response = await fetch(`${server.url}/global/health`, {
-        headers: authHeaders(server),
-    })
-    return response.ok === true
+export async function probeServerHealth(
+    server: ServerInfo,
+    options: HealthProbeOptions = {},
+): Promise<boolean> {
+    const fetchImpl = options.fetchImpl ?? fetch
+    const timeoutMs = options.timeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS
+    try {
+        const response = await fetchImpl(`${server.url}/global/health`, {
+            headers: authHeaders(server),
+            signal: AbortSignal.timeout(timeoutMs),
+        })
+        return response.ok === true
+    } catch {
+        return false
+    }
 }
 
 export function createSdkClient(server: ServerInfo): SdkClient {

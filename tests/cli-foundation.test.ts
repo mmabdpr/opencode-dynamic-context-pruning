@@ -567,22 +567,42 @@ test("createSdkClient builds the V2 SDK surface without network access", () => {
 })
 
 test("probeServerHealth checks /global/health with basic auth", async () => {
-    const originalFetch = globalThis.fetch
     const calls: Array<{ url: string; init: any }> = []
     const responses = [{ ok: true }, { ok: false }]
-    globalThis.fetch = (async (url: any, init: any) => {
+    const fetchImpl = (async (url: any, init: any) => {
         calls.push({ url: String(url), init })
         return responses.shift()
-    }) as any
+    }) as typeof fetch
+    assert.equal(await probeServerHealth(server({ password: "pw" }), { fetchImpl }), true)
+    assert.equal(calls[0]?.url, "http://127.0.0.1:4096/global/health")
+    assert.equal(
+        calls[0]?.init.headers.Authorization,
+        `Basic ${Buffer.from("opencode:pw", "utf8").toString("base64")}`,
+    )
+    assert.equal(calls[0]?.init.signal instanceof AbortSignal, true)
+    assert.equal(await probeServerHealth(server(), { fetchImpl }), false)
+    assert.equal(calls[1]?.init.headers, undefined)
+})
+
+test("probeServerHealth fails closed on a connection error or a timeout", async () => {
+    const failing = (async () => {
+        throw new Error("ECONNREFUSED")
+    }) as unknown as typeof fetch
+    assert.equal(await probeServerHealth(server(), { fetchImpl: failing }), false)
+
+    // A server that accepts the connection but never answers must time out.
+    const stalled = ((_url: any, init: any) =>
+        new Promise((_resolve, reject) => {
+            init.signal.addEventListener("abort", () => reject(new Error("aborted")))
+        })) as unknown as typeof fetch
+    assert.equal(await probeServerHealth(server(), { fetchImpl: stalled, timeoutMs: 10 }), false)
+})
+
+test("probeServerHealth uses the real fetch when no implementation is injected", async () => {
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async () => ({ ok: true })) as any
     try {
-        assert.equal(await probeServerHealth(server({ password: "pw" })), true)
-        assert.equal(calls[0]?.url, "http://127.0.0.1:4096/global/health")
-        assert.equal(
-            calls[0]?.init.headers.Authorization,
-            `Basic ${Buffer.from("opencode:pw", "utf8").toString("base64")}`,
-        )
-        assert.equal(await probeServerHealth(server()), false)
-        assert.equal(calls[1]?.init.headers, undefined)
+        assert.equal(await probeServerHealth(server(), { timeoutMs: 50 }), true)
     } finally {
         globalThis.fetch = originalFetch
     }
