@@ -1,4 +1,5 @@
 /** @jsxImportSource @opentui/solid */
+import type { JSX } from "@opentui/solid"
 import type { Plugin } from "@opencode/plugin/tui"
 import { getConfig, type ConfigOptions } from "../config"
 import { ContextDialog, PanelDialog, StatsDialog, StatusDialog } from "../tui/dialogs"
@@ -22,6 +23,205 @@ type SnapshotResult = {
     stats: StatsReport
 }
 
+type StatusProps = Parameters<typeof StatusDialog>[0]
+type ContextProps = Parameters<typeof ContextDialog>[0]
+type StatsProps = Parameters<typeof StatsDialog>[0]
+type PanelProps = Parameters<typeof PanelDialog>[0]
+
+/**
+ * A pure description of the dialog the host should mount. Keeping the view as
+ * data lets the TUI entry stay a thin adapter: every branch can be unit tested
+ * without a renderer, terminal, or live server.
+ */
+export type DialogView =
+    | { kind: "status"; props: StatusProps }
+    | { kind: "context"; props: ContextProps }
+    | { kind: "stats"; props: StatsProps }
+    | { kind: "panel"; props: PanelProps }
+
+export type DialogPage = "panel" | "context" | "stats"
+
+export interface DialogComponents {
+    status: typeof StatusDialog
+    context: typeof ContextDialog
+    stats: typeof StatsDialog
+    panel: typeof PanelDialog
+}
+
+const defaultComponents: DialogComponents = {
+    status: StatusDialog,
+    context: ContextDialog,
+    stats: StatsDialog,
+    panel: PanelDialog,
+}
+
+/**
+ * Turn a dialog view into the element the TUI host mounts. Rendering through
+ * JSX rather than calling the component keeps Solid's `createComponent`
+ * mounting semantics (owner and untrack scoping) on the production path.
+ */
+export function renderView(view: DialogView, components: DialogComponents): JSX.Element {
+    switch (view.kind) {
+        case "status":
+            return <components.status {...view.props} />
+        case "context":
+            return <components.context {...view.props} />
+        case "stats":
+            return <components.stats {...view.props} />
+        case "panel":
+            return <components.panel {...view.props} />
+    }
+}
+
+/** Build the render API handed to dialog components. */
+export function createViewApi(input: {
+    renderer: ViewApi["renderer"]
+    theme: Plugin.Context["theme"]
+    clear: () => void
+}): ViewApi {
+    return {
+        renderer: input.renderer,
+        theme: {
+            get current() {
+                return panelTheme(input.theme)
+            },
+        },
+        ui: { dialog: { clear: () => input.clear() } },
+    }
+}
+
+/** The dialog shown before any session is open or when RPC fails. */
+export function statusView(api: ViewApi, eyebrow: string, message: string): DialogView {
+    return { kind: "status", props: { api, title: "DCP", eyebrow, message } }
+}
+
+/** Normalize an unknown rejection into the message shown in the error dialog. */
+export function errorMessage(cause: unknown): string {
+    if (cause instanceof Error) return cause.message
+    if (typeof cause === "object" && cause && "message" in cause) {
+        return String(cause.message)
+    }
+    return String(cause)
+}
+
+export function errorView(api: ViewApi, cause: unknown): DialogView {
+    return statusView(api, "DCP Error", errorMessage(cause))
+}
+
+/** Select the dialog for a page from the already-fetched status and snapshot. */
+export function pageView(
+    page: DialogPage,
+    input: {
+        api: ViewApi
+        snapshot: SnapshotResult
+        status: StatusResult
+        onBack: () => void
+        onContext: () => void
+        onStats: () => void
+        onManual: (enabled: boolean) => void
+    },
+): DialogView {
+    const { api, snapshot } = input
+    if (page === "context") {
+        return {
+            kind: "context",
+            props: { api, breakdown: snapshot.context, onBack: input.onBack },
+        }
+    }
+    if (page === "stats") {
+        return { kind: "stats", props: { api, report: snapshot.stats, onBack: input.onBack } }
+    }
+    return {
+        kind: "panel",
+        props: {
+            api,
+            manualMode: snapshot.manualMode,
+            canCompress: snapshot.canCompress,
+            blockedReason: snapshot.blockedReason,
+            version: input.status.version,
+            commit: input.status.commit,
+            onContext: input.onContext,
+            onStats: input.onStats,
+            onManual: input.onManual,
+        },
+    }
+}
+
+type Route = ReturnType<Plugin.Context["ui"]["router"]["current"]>
+
+/**
+ * The TUI-facing capabilities the page flow needs. Injecting them keeps the
+ * flow itself pure enough to test with fake hosts.
+ */
+export interface DialogHost {
+    api: ViewApi
+    route: () => Route
+    status: () => Promise<StatusResult>
+    snapshot: (sessionID: string) => Promise<SnapshotResult>
+    manual: (sessionID: string, enabled: boolean) => Promise<unknown>
+    show: (view: DialogView) => void
+    report: (cause: unknown) => void
+}
+
+/** Adapt a live plugin context into the injected dialog host. */
+export function createHost(ctx: Plugin.Context): DialogHost {
+    const client = ctx.client.rpc(rpc)
+    const options = () => ({ location: ctx.location ?? ctx.data.location.default() })
+    const api = createViewApi({
+        renderer: ctx.renderer,
+        theme: ctx.theme,
+        clear: () => ctx.ui.dialog.clear(),
+    })
+    const show = (view: DialogView) => {
+        ctx.ui.dialog.set({ size: "xlarge" })
+        ctx.ui.dialog.show(renderView.bind(undefined, view, defaultComponents))
+    }
+    return {
+        api,
+        route: () => ctx.ui.router.current(),
+        status: async () => (await client.status({}, options())) as StatusResult,
+        snapshot: async (sessionID) =>
+            (await client.snapshot({ sessionID }, options())) as SnapshotResult,
+        manual: (sessionID, enabled) => client.manual({ sessionID, enabled }, options()),
+        show,
+        report: (cause) => show(errorView(api, cause)),
+    }
+}
+
+/** Load the requested page and hand the resulting view to the host. */
+export async function openPage(page: DialogPage, host: DialogHost): Promise<void> {
+    const route = host.route()
+    if (route.type !== "session") {
+        host.show(statusView(host.api, "No session", "Open a session first."))
+        return
+    }
+    const sessionID = route.sessionID
+    try {
+        const status = await host.status()
+        if (!status.enabled) {
+            host.show(statusView(host.api, "Disabled", "DCP is disabled in configuration."))
+            return
+        }
+        const snapshot = await host.snapshot(sessionID)
+        const back = () => void openPage("panel", host)
+        host.show(
+            pageView(page, {
+                api: host.api,
+                snapshot,
+                status,
+                onBack: back,
+                onContext: () => void openPage("context", host),
+                onStats: () => void openPage("stats", host),
+                onManual: (enabled) => {
+                    void host.manual(sessionID, enabled).then(back).catch(host.report)
+                },
+            }),
+        )
+    } catch (cause) {
+        host.report(cause)
+    }
+}
+
 export async function setup(ctx: Plugin.Context, seams: SetupOptions = {}) {
     const config = getConfig(
         {
@@ -35,94 +235,8 @@ export async function setup(ctx: Plugin.Context, seams: SetupOptions = {}) {
     // register the "dcp" command when commands are off, so a palette or slash
     // entry would only fail with an error dialog.
     if (!config.enabled || !config.commands.enabled) return
-    const client = ctx.client.rpc(rpc)
-    const options = () => ({ location: ctx.location ?? ctx.data.location.default() })
-    const api: ViewApi = {
-        renderer: ctx.renderer,
-        theme: {
-            get current() {
-                return panelTheme(ctx.theme)
-            },
-        },
-        ui: { dialog: { clear: () => ctx.ui.dialog.clear() } },
-    }
-    function show(render: Parameters<typeof ctx.ui.dialog.show>[0]) {
-        ctx.ui.dialog.set({ size: "xlarge" })
-        ctx.ui.dialog.show(render)
-    }
-    // Do not probe RPC during setup: the server may still be registering the plugin,
-    // and OpenCode does not retry a failed TUI setup for the life of the process.
-    async function open(page: "panel" | "context" | "stats" = "panel") {
-        const route = ctx.ui.router.current()
-        if (route.type !== "session") {
-            show(() => (
-                <StatusDialog
-                    api={api}
-                    title="DCP"
-                    eyebrow="No session"
-                    message="Open a session first."
-                />
-            ))
-            return
-        }
-        const sessionID = route.sessionID
-        try {
-            const status = (await client.status({}, options())) as StatusResult
-            if (!status.enabled) {
-                show(() => (
-                    <StatusDialog
-                        api={api}
-                        title="DCP"
-                        eyebrow="Disabled"
-                        message="DCP is disabled in configuration."
-                    />
-                ))
-                return
-            }
-            const data = (await client.snapshot({ sessionID }, options())) as SnapshotResult
-            const back = () => {
-                void open()
-            }
-            if (page === "context")
-                show(() => <ContextDialog api={api} breakdown={data.context} onBack={back} />)
-            else if (page === "stats")
-                show(() => <StatsDialog api={api} report={data.stats} onBack={back} />)
-            else
-                show(() => (
-                    <PanelDialog
-                        api={api}
-                        manualMode={data.manualMode}
-                        canCompress={data.canCompress}
-                        blockedReason={data.blockedReason}
-                        version={status.version}
-                        commit={status.commit}
-                        onContext={() => {
-                            void open("context")
-                        }}
-                        onStats={() => {
-                            void open("stats")
-                        }}
-                        onManual={(enabled) => {
-                            void client
-                                .manual({ sessionID, enabled }, options())
-                                .then(back)
-                                .catch(error)
-                        }}
-                    />
-                ))
-        } catch (cause) {
-            error(cause)
-        }
-    }
-    function error(cause: unknown) {
-        const message =
-            cause instanceof Error
-                ? cause.message
-                : typeof cause === "object" && cause && "message" in cause
-                  ? String(cause.message)
-                  : String(cause)
-        show(() => <StatusDialog api={api} title="DCP" eyebrow="DCP Error" message={message} />)
-    }
+    const host = createHost(ctx)
+    const open = () => openPage("panel", host)
     ctx.ui.slot({
         append: "app",
         render() {
@@ -147,7 +261,7 @@ export async function setup(ctx: Plugin.Context, seams: SetupOptions = {}) {
                                     text: input,
                                 })
                             } catch (cause) {
-                                error(cause)
+                                host.report(cause)
                             }
                         },
                     },
