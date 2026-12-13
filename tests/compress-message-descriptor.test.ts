@@ -487,6 +487,20 @@ test("compression-state primitives normalize counters, durations and empty summa
     assert.equal(state.prune.messages.nextBlockId, 5)
 
     assert.equal(attachCompressionDuration(state.prune.messages, "message", "call", Number.NaN), 0)
+    state.prune.messages.blocksById.set(9, {
+        blockId: 9,
+        compressMessageId: "message",
+        compressCallId: "call",
+        durationMs: 0,
+    } as any)
+    state.prune.messages.blocksById.set(10, {
+        blockId: 10,
+        compressMessageId: "other-message",
+        compressCallId: "other-call",
+        durationMs: 0,
+    } as any)
+    assert.equal(attachCompressionDuration(state.prune.messages, "message", "call", 42), 1)
+    assert.equal(state.prune.messages.blocksById.get(9)!.durationMs, 42)
     const emptySummary = wrapCompressedSummary(3, "   ")
     assert.match(emptySummary, /^\[Compressed conversation section\]\n/)
     assert.doesNotMatch(emptySummary, /undefined/)
@@ -629,6 +643,32 @@ test("compression-state apply handles consumed blocks, gaps and fixed clocks", (
     )
     assert.equal(second.compressedTokens, 0)
     assert.deepEqual(messages.byMessageId.get("msg-a")!.allBlockIds, [1, 2])
+
+    applyCompressionState(
+        state,
+        {
+            topic: "third",
+            batchTopic: "batch",
+            startId: "m0001",
+            endId: "m0002",
+            mode: "range",
+            runId: 4,
+            compressMessageId: "msg-third",
+            compressCallId: "call-third",
+            summaryTokens: 7,
+        },
+        {
+            ...selection,
+            messageIds: ["msg-new"],
+            messageTokenById: new Map(),
+        } as any,
+        "msg-a",
+        5,
+        "summary",
+        [],
+    )
+    assert.deepEqual(messages.byMessageId.get("msg-new")!.allBlockIds, [2, 5])
+    assert.deepEqual(messages.byMessageId.get("msg-new")!.activeBlockIds, [2, 5])
 })
 
 test("resolveWorkspaceRoot prefers a non-empty ORIGIN and falls back to directory", () => {
