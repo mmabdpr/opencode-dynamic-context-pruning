@@ -8,6 +8,7 @@ import type { ConfigOptions } from "../lib/config"
 import type { LoggerDependencies } from "../lib/logger"
 import type { PromptStoreOptions } from "../lib/prompts/store"
 import type { SetupOptions } from "../lib/v2"
+import { resolveOobLock } from "../lib/v2"
 
 /**
  * Entry-level contract suite. Everything the V2 setup touches is injected, so
@@ -122,12 +123,13 @@ function pluginHarness(options: { directory?: string; fail?: "command" | "rpc" }
     return { ctx, hooks, tools, commands, handlers }
 }
 
-function setupOptions(): SetupOptions {
+function setupOptions(overrides: Partial<SetupOptions> = {}): SetupOptions {
     return {
         config: configSeam(),
         logger: loggerSeam(),
         prompts: promptSeam(),
         lock: lockSeam(),
+        ...overrides,
     }
 }
 
@@ -156,6 +158,55 @@ test("entry setup registers the V2 hooks, tools and commands", async () => {
         undefined,
         "cleanup must clear the published command host",
     )
+})
+
+test("setup builds the default lock through the injected factory", async () => {
+    const directory = "/mem/project-lock-factory"
+    const h = pluginHarness({ directory })
+    let constructions = 0
+    const cleanup = await createV2Plugin({
+        options: setupOptions({
+            lock: undefined,
+            createLock: () => {
+                constructions += 1
+                return lockSeam()
+            },
+        }),
+    }).setup(h.ctx as unknown as Plugin.Context)
+    try {
+        assert.equal(constructions, 1, "the injected factory constructs the lock exactly once")
+        assert.ok(getV2CommandHost(directory)?.runOutOfBand)
+    } finally {
+        await cleanup?.()
+    }
+    assert.equal(getV2CommandHost(directory), undefined)
+})
+
+test("lock resolution prefers an injected lock, then a factory, then the default", () => {
+    const injected = lockSeam()
+    const fromFactory = lockSeam()
+    assert.equal(
+        resolveOobLock({ lock: injected, createLock: () => fromFactory }, () => lockSeam()),
+        injected,
+        "an injected lock wins and no factory runs",
+    )
+
+    assert.equal(
+        resolveOobLock({ createLock: () => fromFactory }, () => lockSeam()),
+        fromFactory,
+        "the injected factory wins over the default",
+    )
+
+    let defaultCalls = 0
+    assert.equal(
+        resolveOobLock({}, () => {
+            defaultCalls += 1
+            return fromFactory
+        }),
+        fromFactory,
+        "the default factory is used only when nothing is injected",
+    )
+    assert.equal(defaultCalls, 1)
 })
 
 test("a late registration rejection leaves no command host behind", async () => {

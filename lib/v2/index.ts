@@ -190,6 +190,11 @@ export interface SetupOptions {
     storage?: StorageOptions
     /** Injects the shared per-session lock for tests without changing production paths. */
     lock?: OobSessionLock
+    /**
+     * Injects construction of the default shared lock so tests can exercise the
+     * fallback with a fake instead of constructing the real adapter.
+     */
+    createLock?: () => OobSessionLock
     /** Injects configuration I/O so tests never write a real default config. */
     config?: ConfigOptions
     /** Injects logger environment/home access so tests never probe the real home. */
@@ -268,6 +273,18 @@ export function publishStagedSessionState(
     sessions.set(sessionID, state)
 }
 
+/**
+ * Resolve the shared per-session lock from the injectable seams. Tests pass a
+ * fake instance, factory, or default factory, so no unit test ever constructs
+ * the real adapter. Production omits every seam and gets `createOobSessionLock`.
+ */
+export function resolveOobLock(
+    options: Pick<SetupOptions, "lock" | "createLock">,
+    createDefaultLock: () => OobSessionLock = createOobSessionLock,
+): OobSessionLock {
+    return options.lock ?? (options.createLock ?? createDefaultLock)()
+}
+
 export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     const warnings = {
         tui: {
@@ -314,7 +331,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         const historyIds = new Set(historyMessages.map((message) => message.info.id))
         return [...cached.filter((message) => !historyIds.has(message.info.id)), ...historyMessages]
     }
-    const oobLock = options.lock ?? createOobSessionLock()
+    const oobLock = resolveOobLock(options)
     const now = options.now ?? (() => Date.now())
 
     /**
