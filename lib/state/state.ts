@@ -4,6 +4,7 @@ import { applyPendingCompressionDurations } from "../compress/timing"
 import {
     loadManualModeSetting,
     loadSessionState,
+    loadSessionStateResult,
     saveSessionState,
     type PersistedSessionState,
     type StorageOptions,
@@ -215,14 +216,20 @@ export async function ensureSessionInitialized(
     }
 }
 
-export interface StagedSessionState {
+export interface StagedProjection {
     state: SessionState
     /**
-     * Initialization applied a migration or pending durations that the
-     * write-capable caller must persist once it still owns the target.
+     * Initialization applied a fork migration that the write-capable caller
+     * must persist once it still owns the target. (A fresh staged state never
+     * carries pending compression durations: those timings live only in the
+     * live cache, never in persisted state.)
      */
     needsSave: boolean
 }
+
+export type StagedSessionStateResult =
+    | ({ kind: "staged" } & StagedProjection)
+    | { kind: "read-failed" }
 
 /**
  * Build a session state for a compression load without touching the live
@@ -234,6 +241,10 @@ export interface StagedSessionState {
  * `isSubAgent` comes from the exact session record the caller already
  * validated, so a write-capable load and a read-only plan agree without a
  * second, fail-open session lookup.
+ *
+ * A failed read is reported as a typed no-write outcome instead of an empty
+ * projection: staging emptiness would let the eventual save replace committed
+ * prune state. The read-only plan fails closed on the same condition.
  */
 export async function stageSessionState(
     client: any,
@@ -243,17 +254,21 @@ export async function stageSessionState(
     manualModeEnabled: boolean,
     isSubAgent: boolean,
     options?: StorageOptions,
-): Promise<StagedSessionState> {
+): Promise<StagedSessionStateResult> {
     const state = createSessionState("compact")
     state.manualMode = manualModeEnabled ? "active" : false
     state.sessionId = sessionId
     state.isSubAgent = isSubAgent
     applyHistoryDerivedState(state, messages)
 
-    let persisted = await loadSessionState(sessionId, logger, options)
+    const persisted = await loadSessionStateResult(sessionId, logger, options)
+    if (persisted.kind === "failed") {
+        return { kind: "read-failed" }
+    }
+    let baseline = persisted.kind === "loaded" ? persisted.state : null
     let migrated = false
 
-    if ((persisted === null || isEmptyPersistedState(persisted)) && !state.isSubAgent) {
+    if ((baseline === null || isEmptyPersistedState(baseline)) && !state.isSubAgent) {
         const forkState = await migrateForkStateForSession(
             client,
             sessionId,
@@ -262,17 +277,58 @@ export async function stageSessionState(
             options,
         )
         if (forkState) {
-            persisted = forkState
+            baseline = forkState
             migrated = true
         }
     }
 
-    if (persisted !== null) {
-        applyPersistedState(state, persisted)
+    if (baseline !== null) {
+        applyPersistedState(state, baseline)
+        // Applying persisted prune state changes which messages count as
+        // compacted, so the turn count must be recomputed from the fresh
+        // record exactly as the read-only plan does.
+        state.currentTurn = countTurns(state, messages)
     }
 
-    const applied = applyPendingCompressionDurations(state)
-    return { state, needsSave: applied > 0 || migrated }
+    return { kind: "staged", state, needsSave: migrated }
+}
+
+/**
+ * Copy the in-memory-only fields of the live cached projection into a staged
+ * one before it replaces it. Persisted fields are re-read from storage by the
+ * staged load, but these exist only in memory: dropping them would lose a
+ * pending manual trigger, the internal manual-mode marker, tool parameters,
+ * subagent results, compression timings, and the message-ref allocation state
+ * later messages must not reuse.
+ */
+export function carryVolatileSessionState(staged: SessionState, cached: SessionState): void {
+    if (cached.manualMode === "compress-pending") {
+        staged.manualMode = "compress-pending"
+    }
+    staged.pendingManualTrigger = cached.pendingManualTrigger
+    staged.toolParameters = new Map([...cached.toolParameters, ...staged.toolParameters])
+    staged.subAgentResultCache = new Map([
+        ...cached.subAgentResultCache,
+        ...staged.subAgentResultCache,
+    ])
+    staged.toolIdList = [...cached.toolIdList, ...staged.toolIdList]
+    staged.messageIds = {
+        byRawId: new Map([...cached.messageIds.byRawId, ...staged.messageIds.byRawId]),
+        byRef: new Map([...cached.messageIds.byRef, ...staged.messageIds.byRef]),
+        nextRef: Math.max(cached.messageIds.nextRef, staged.messageIds.nextRef),
+    }
+    staged.compressionTiming = {
+        startsByCallId: new Map([
+            ...cached.compressionTiming.startsByCallId,
+            ...staged.compressionTiming.startsByCallId,
+        ]),
+        pendingByCallId: new Map([
+            ...cached.compressionTiming.pendingByCallId,
+            ...staged.compressionTiming.pendingByCallId,
+        ]),
+    }
+    staged.modelContextLimit ??= cached.modelContextLimit
+    staged.systemPromptTokens ??= cached.systemPromptTokens
 }
 
 /**
