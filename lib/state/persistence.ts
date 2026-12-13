@@ -12,7 +12,7 @@ import { join } from "path"
 import { setTimeout as delay } from "timers/promises"
 import type { CompressionBlock, PrunedMessageEntry, SessionState, SessionStats } from "./types"
 import type { Logger } from "../logger"
-import { OobPublicationBlockedError } from "../compress/oob"
+import { OobPublicationBlockedError } from "./publication-error"
 import { serializePruneMessagesState } from "./utils"
 
 /** Prune state as stored on disk */
@@ -946,16 +946,39 @@ export async function saveSessionState(
                 )
                 return
             }
+
+            // A partial adapter has no guard. Re-read immediately before the
+            // in-place write: an inconclusive record must refuse the publication
+            // instead of being replaced by an empty baseline snapshot that
+            // drops its stored mode, refs, and metrics.
+            const current = await loadSessionStateResult(sessionState.sessionId, logger, options)
+            if (current.kind === "failed") {
+                refuseUnreadablePublication()
+            }
+            const persistedManualMode =
+                current.kind === "loaded" && typeof current.state.manualMode === "boolean"
+                    ? current.state.manualMode
+                    : undefined
+            await writePersistedSessionState(
+                sessionState.sessionId,
+                buildPersistedSessionState(
+                    sessionState,
+                    sessionName,
+                    persistedManualMode,
+                    true,
+                    options,
+                ),
+                logger,
+                options,
+            )
+            return
         }
 
-        const persistedManualMode = markerActive
-            ? await loadManualModeSetting(sessionState.sessionId, logger, options)
-            : undefined
         const state = buildPersistedSessionState(
             sessionState,
             sessionName,
-            persistedManualMode,
-            markerActive,
+            undefined,
+            false,
             options,
         )
         await writePersistedSessionState(sessionState.sessionId, state, logger, options)

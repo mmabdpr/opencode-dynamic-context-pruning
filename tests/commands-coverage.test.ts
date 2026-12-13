@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { join } from "node:path"
 import test from "node:test"
 import {
     analyzeContextTokens,
@@ -75,6 +76,26 @@ function memoryStorage(baseDir: string): MemoryStorage {
             failWrites = value
         },
     }
+}
+
+function atomicMemoryStorage(baseDir: string): MemoryStorage {
+    const storage = memoryStorage(baseDir)
+    const io = storage.options.io as StorageIo
+    io.renameSync = (from, to) => {
+        const content = storage.files.get(from)
+        if (content === undefined) {
+            throw new Error(`ENOENT: ${from}`)
+        }
+        storage.files.set(to, content)
+        storage.files.delete(from)
+    }
+    io.unlink = async (path) => {
+        storage.files.delete(path)
+    }
+    let nextGuardIno = 1
+    io.acquirePublicationGuard = async (path) => ({ path, dev: 1, ino: nextGuardIno++ })
+    io.releasePublicationGuard = async () => {}
+    return storage
 }
 
 function fakeClient(): { client: any; sent: string[] } {
@@ -754,6 +775,57 @@ test("manual: toggle command persists every mode transition", async () => {
 
     const persisted = JSON.parse(storage.files.get("/virtual/manual/ses_manual.json") || "{}")
     assert.equal(persisted.manualMode, false)
+})
+
+test("manual: a corrupt stored record surfaces a user-visible save refusal", async () => {
+    const storage = atomicMemoryStorage("/virtual/manual_corrupt")
+    const { client, sent } = fakeClient()
+    const sessionId = "ses_manual_corrupt"
+    const file = join("/virtual/manual_corrupt", `${sessionId}.json`)
+    storage.files.set(file, "{ not json")
+
+    const state = createSessionState()
+    state.sessionId = sessionId
+    const ctx = {
+        client,
+        state,
+        config: buildConfig(),
+        logger,
+        sessionId,
+        messages: [],
+        storage: storage.options,
+    }
+
+    await handleManualToggleCommand(ctx, "on")
+
+    assert.equal(sent.length, 1)
+    assert.match(sent[0] || "", /Manual mode could not be saved/)
+    assert.equal(storage.files.get(file), "{ not json")
+})
+
+test("manual: a non-publication save failure still propagates", async () => {
+    const storage = atomicMemoryStorage("/virtual/manual_rename_failure")
+    const io = storage.options.io as StorageIo
+    io.renameSync = () => {
+        throw new Error("EXDEV")
+    }
+    const { client, sent } = fakeClient()
+    const sessionId = "ses_manual_rename_failure"
+
+    const state = createSessionState()
+    state.sessionId = sessionId
+    const ctx = {
+        client,
+        state,
+        config: buildConfig(),
+        logger,
+        sessionId,
+        messages: [],
+        storage: storage.options,
+    }
+
+    await assert.rejects(handleManualToggleCommand(ctx, "on"), /EXDEV/)
+    assert.equal(sent.length, 0)
 })
 
 test("manual: trigger prompt includes block guidance and trimmed focus", async () => {
