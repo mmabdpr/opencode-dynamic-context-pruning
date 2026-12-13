@@ -75,10 +75,43 @@ test("targets are isolated and recent entries are capped", () => {
     assert.equal(bRetry.ok, false)
 })
 
+test("release is idempotent and never records a second cooldown", () => {
+    const time = clock(1000)
+    const gate = createOobGate({ now: time.now, cooldownMs: 5000 })
+    const first = gate.enterOob("ses_a", "same")
+    assert.equal(first.ok, true)
+    if (!first.ok) return
+    first.release(false)
+    first.release(true)
+
+    time.advance(4000)
+    const retry = gate.enterOob("ses_a", "same")
+    assert.equal(retry.ok, true)
+    if (retry.ok) retry.release(false)
+})
+
+test("clear forgets active runs and recorded cooldowns", () => {
+    const gate = createOobGate({ now: clock(1000).now, cooldownMs: 5000 })
+    const active = gate.enterOob("ses_a", "same")
+    assert.equal(active.ok, true)
+    const completed = gate.enterOob("ses_b", "same")
+    assert.equal(completed.ok, true)
+    if (completed.ok) completed.release(true)
+    assert.equal(gate.isOob("ses_a"), true)
+
+    gate.clear()
+
+    assert.equal(gate.isOob("ses_a"), false)
+    const retry = gate.enterOob("ses_b", "same")
+    assert.equal(retry.ok, true)
+    if (retry.ok) retry.release(false)
+})
+
 test("classifies both compression command spellings", () => {
     assert.equal(isCompressionCommand("dcp-compress", ""), true)
     assert.equal(isCompressionCommand("dcp-compress", "--oob keep decisions"), true)
     assert.equal(isCompressionCommand("dcp", "compress --oob keep decisions"), true)
     assert.equal(isCompressionCommand("dcp", "context"), false)
     assert.equal(isCompressionCommand("dcp", "compress"), true)
+    assert.equal(isCompressionCommand("other", "compress"), false)
 })

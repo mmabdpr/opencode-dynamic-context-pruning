@@ -40,9 +40,8 @@ export function createOobGate(options: OobGateOptions = {}): OobGate {
     }
 
     function pruneRecent(): void {
-        while (recent.size > maxRecent) {
-            const oldest = recent.keys().next().value
-            if (oldest === undefined) return
+        for (const oldest of recent.keys()) {
+            if (recent.size <= maxRecent) return
             recent.delete(oldest)
         }
     }
