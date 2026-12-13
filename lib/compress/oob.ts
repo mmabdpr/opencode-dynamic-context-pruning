@@ -758,11 +758,8 @@ export function selectOutOfBandRange(
         return null
     }
 
-    const startRef = refs.get(messages[startIndex].info.id)
-    const endRef = refs.get(messages[endIndex].info.id)
-    if (!startRef || !endRef) {
-        return null
-    }
+    const startRef = refs.get(messages[startIndex]!.info.id)!
+    const endRef = refs.get(messages[endIndex]!.info.id)!
 
     return { startIndex, endIndex, startRef, endRef, tokens }
 }
@@ -801,7 +798,7 @@ async function notify(
     try {
         await session.synthetic({
             sessionID,
-            text: text.startsWith(DCP_NOTICE_PREFIX) ? text : `${DCP_NOTICE_PREFIX}${text}`,
+            text: `${DCP_NOTICE_PREFIX}${text}`,
             description: "DCP out-of-band compression",
             resume: false,
         })
@@ -1239,8 +1236,8 @@ function sliceByTokenBudget(
     const nextCursor = cursor + end
     return {
         chunk: rest.slice(0, end),
-        nextCursor: nextCursor < text.length ? nextCursor : null,
-        unreadTokens: nextCursor < text.length ? countTokens(text.slice(nextCursor)) : 0,
+        nextCursor,
+        unreadTokens: countTokens(text.slice(nextCursor)),
     }
 }
 
@@ -1248,8 +1245,10 @@ function sliceByTokenBudget(
  * Neutral descriptor for a worker tool: a portable input schema plus a
  * V2-context executor. Registration consumes only this schema/executor pair.
  */
-export interface OutOfBandToolDefinition
-    extends ToolDescriptor<Record<string, unknown>, Record<string, unknown>> {
+export interface OutOfBandToolDefinition extends ToolDescriptor<
+    Record<string, unknown>,
+    Record<string, unknown>
+> {
     name: (typeof OOB_TOOL_NAMES)[number]
     output: Record<string, unknown>
 }
@@ -1856,26 +1855,6 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
     return [overview, read, compress]
 }
 
-function stopReasonFor(
-    run: OobRun | undefined,
-    timedOut: boolean,
-    errorText: string | undefined,
-): OutOfBandStopReason {
-    if (timedOut || run?.status === "timeout" || run?.status === "expired") {
-        return "timeout"
-    }
-    if (!run || errorText || run.status === "failed" || run.status === "revoked") {
-        return "failed"
-    }
-    if (run.status === "budget-exhausted") {
-        return "budget"
-    }
-    if (run.status === "no-progress") {
-        return "no-progress"
-    }
-    return "completed"
-}
-
 export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<OutOfBandResult> {
     const { session, host, sessionID } = input
     const { config, logger } = host
@@ -2232,18 +2211,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 stopped = "failed"
                 stopDetail = "the out-of-band compression lock was taken over by another process"
                 errorText = stopDetail
-                break
-            }
-            if (totalWrites >= globalMaxWrites) {
-                stopped = "budget"
-                stopDetail =
-                    "global write budget exhausted; the user's target may still need more compression"
-                break
-            }
-            if (totalReadTokens >= globalReadBudget) {
-                stopped = "budget"
-                stopDetail =
-                    "global read-token budget exhausted; the user's target may still need more compression"
                 break
             }
             if (now() >= deadline) {

@@ -184,17 +184,14 @@ test("a range writer that creates no block fails the round without a reload or c
             const read = tools.get("dcp_oob_read")
             const compress = tools.get("dcp_oob_compress")
             assert.ok(read && compress)
-            await read.execute(
-                { startRef: "@1@", endRef: "@3@", maxTokens: 200_000 } as any,
-                {
-                    id: "call-read",
-                    sessionID: childSessionID,
-                    agent: "build",
-                    messageID: "m3",
-                    progress: async () => {},
-                    ask: async () => {},
-                },
-            )
+            await read.execute({ startRef: "@1@", endRef: "@3@", maxTokens: 200_000 } as any, {
+                id: "call-read",
+                sessionID: childSessionID,
+                agent: "build",
+                messageID: "m3",
+                progress: async () => {},
+                ask: async () => {},
+            })
             captured.reloadsBeforeWrite = reloads
             try {
                 await compress.execute(

@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
-import type { ConfigOptions, PluginConfig } from "../config"
+import { getConfig, type ConfigOptions, type PluginConfig } from "../config"
 import { Logger, type LoggerDependencies } from "../logger"
 import { PromptStore, type PromptStoreOptions } from "../prompts/store"
 import { createCompressMessageDescriptor } from "../compress/message"
@@ -199,9 +199,6 @@ export interface SetupOptions {
 }
 
 export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
-    // Loaded lazily so importing this module (for example in unit tests of the
-    // command seam) does not eagerly parse configuration or resolver plugins.
-    const { getConfig } = await import("../config")
     const warnings = {
         tui: {
             showToast: async (input: { body: { message: string } }) => {
@@ -233,7 +230,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     const limits = new Map<string, number>()
     const compressionGate = createOobGate()
     const oobSessions = new Set<string>()
-    const activeContextIds = new Map<string, Set<string>>()
+    const activeContextIds = new Map<string | null, Set<string>>()
     const fullContext = new Map<string, WithParts[]>()
     const partialContextWarned = new Set<string>()
 
@@ -799,7 +796,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             config,
             prompts,
             storage: options.storage,
-            activeMessageIds: state.sessionId ? activeContextIds.get(state.sessionId) : undefined,
+            activeMessageIds: activeContextIds.get(state.sessionId),
         })
     const oobHost: OutOfBandToolHost = {
         config,
@@ -871,9 +868,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 logger,
                 config,
                 prompts,
-                activeMessageIds: state.sessionId
-                    ? activeContextIds.get(state.sessionId)
-                    : undefined,
+                activeMessageIds: activeContextIds.get(state.sessionId),
                 storage: hooks.storage,
                 fetchSessionMessages: fetchValidatedTargetMessages,
                 validateTarget: async (sessionID: string) => {
@@ -1233,8 +1228,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                         state.modelContextLimit = limit
                                     }
                                 }
-                                const permission =
-                                    state.compressPermission ?? config.compress.permission
+                                const permission = state.compressPermission as
+                                    | "ask"
+                                    | "allow"
+                                    | "deny"
                                 if (
                                     name === "dcp-compress" ||
                                     invocation.prompt.text.trim().split(/\s+/)[0] === "compress"

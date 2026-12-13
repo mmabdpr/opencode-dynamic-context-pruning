@@ -15,6 +15,7 @@ import {
     isolateOutOfBandTools,
     isDcpNoticeMessage,
     liveContextTokens,
+    notifyOverLimit,
     OOB_DEFAULT_INSTRUCTION,
     parseOutOfBandFlag,
     projectContextTokens,
@@ -379,6 +380,7 @@ test("extracts the last assistant text and ignores trailing non-text messages", 
         { info: { id: "m3", role: "user", time: { created: 3 } }, parts: [] } as any,
     ]
     assert.equal(extractAssistantText(messages), "last")
+    assert.equal(extractAssistantText([{ info: { role: "assistant" } } as any]), undefined)
 })
 
 test("builds an autonomous prompt that carries the user's instruction verbatim", () => {
@@ -1706,9 +1708,7 @@ test("a worker write from an independent context queues and two publications bot
         ownership: { runId: "run-worker-section", active: true, controller: new AbortController() },
     }
     host.runtime.register(run)
-    const compress = createOutOfBandTools(host).find(
-        (entry) => entry.name === "dcp_oob_compress",
-    )!
+    const compress = createOutOfBandTools(host).find((entry) => entry.name === "dcp_oob_compress")!
     const toolCtx = {
         sessionID: child,
         agent: "build",
@@ -4063,9 +4063,7 @@ test("a worker persistence fence that expires reports a timeout with zero writes
         },
         legacyFor: () => ({ execute: async () => "" }),
     }
-    const compress = createOutOfBandTools(host).find(
-        (entry) => entry.name === "dcp_oob_compress",
-    )!
+    const compress = createOutOfBandTools(host).find((entry) => entry.name === "dcp_oob_compress")!
     const originalRegister = runtime.register.bind(runtime)
     runtime.register = (run) => {
         originalRegister(run)
@@ -4253,9 +4251,7 @@ test("a successful write whose first post-write reload stalls reports the commit
         },
         legacyFor: () => ({ execute: async () => "" }),
     }
-    const compress = createOutOfBandTools(host).find(
-        (entry) => entry.name === "dcp_oob_compress",
-    )!
+    const compress = createOutOfBandTools(host).find((entry) => entry.name === "dcp_oob_compress")!
     let registered: any
     const originalRegister = runtime.register.bind(runtime)
     runtime.register = (run) => {
@@ -5930,4 +5926,526 @@ test("a cleanup queue rejection surfaces after the run and releases the lock", a
 
     assert.equal(releases, 1, "the lock must be released exactly once")
     assert.deepEqual(storage.writes, [], "a rejected admission must not write")
+})
+
+test("recognizes notices stored in a content array", () => {
+    assert.equal(
+        isDcpNoticeMessage({
+            content: [{ type: "text", text: `${"DCP internal notice"}: hidden` }],
+        }),
+        true,
+    )
+})
+
+test("transcript covers missing messages, content arrays, and error states", () => {
+    const circular: Record<string, unknown> = {}
+    circular.self = circular
+    const messages: any[] = [
+        undefined,
+        message("skip", "user", 1, "DCP internal notice: skipped"),
+        {
+            info: { id: "m1", role: "assistant", time: { created: 2 }, sessionID: "s" },
+            parts: [
+                {
+                    type: "tool",
+                    tool: "write",
+                    callID: "call_write",
+                    state: {
+                        status: "completed",
+                        input: circular,
+                        content: [{ text: "first chunk" }, { text: "second chunk" }],
+                    },
+                },
+                {
+                    type: "tool",
+                    tool: "read",
+                    callID: "call_read",
+                    state: { status: "error", error: circular },
+                },
+            ],
+        },
+    ]
+
+    const transcript = buildTranscript(messages, 0, 2)
+    assert.match(transcript, /\[tool write\]/)
+    assert.match(transcript, /first chunk\nsecond chunk/)
+    assert.match(transcript, /\[object Object\]/)
+    assert.match(transcript, /\[tool read\]/)
+    assert.doesNotMatch(transcript, /skipped/)
+})
+
+test("worker prompts omit absent global budget remainders", () => {
+    const prompt = buildOutOfBandAgentPrompt({
+        targetSessionID: "ses_prompt_budget",
+        projectedTokens: 10,
+        modelLimit: 0,
+        round: 2,
+        roundWriteBudget: 3,
+        roundReadBudget: 4,
+    })
+    assert.match(prompt, /This round allows at most 3 successful write\(s\)\./)
+    assert.match(prompt, /This round allows at most 4 read tokens\./)
+    assert.doesNotMatch(prompt, /whole run has/)
+})
+
+test("range selection skips missing ids, notices, compacted, and unreferenced entries", () => {
+    const state = createSessionState("compact")
+    const messages: any[] = [
+        { info: {} },
+        message("notice", "user", 1, "DCP internal notice: skip"),
+        message("m2", "assistant", 2, "compacted before start"),
+        message("m3", "user", 3, "unreferenced"),
+        message("m4", "user", 4, "start"),
+        message("m5", "user", 5, "compacted after start"),
+        message("m6", "user", 6, "tail"),
+    ]
+    assignMessageRefs(state, messages)
+    state.messageIds.byRawId.delete("m3")
+    state.prune.messages.byMessageId.set("m2", {
+        tokenCount: 1,
+        allBlockIds: [1],
+        activeBlockIds: [1],
+    })
+    state.prune.messages.byMessageId.set("m5", {
+        tokenCount: 1,
+        allBlockIds: [1],
+        activeBlockIds: [1],
+    })
+
+    const selected = selectOutOfBandRange(state, messages, 0, 7, 1_000_000)
+    assert.ok(selected)
+    assert.equal(selected.startRef, "@4@")
+    assert.equal(selected.endRef, "@4@")
+
+    const chunked = selectOutOfBandRange(state, messages, 4, 7, 1)
+    assert.ok(chunked)
+    assert.equal(chunked.endRef, "@4@")
+
+    state.prune.messages.byMessageId.delete("m5")
+    const overflow = selectOutOfBandRange(state, messages, 4, 7, 1)
+    assert.ok(overflow)
+    assert.equal(overflow.endRef, "@4@")
+})
+
+test("block selection skips too-small, empty, and inactive blocks", () => {
+    const state = createSessionState("compact")
+    const base = {
+        runId: 1,
+        active: true,
+        deactivatedByUser: false,
+        compressedTokens: 1000,
+        durationMs: 1,
+        topic: "t",
+        startId: "@1@",
+        endId: "@1@",
+        anchorMessageId: "m1",
+        compressMessageId: "m1",
+        includedBlockIds: [],
+        consumedBlockIds: [],
+        parentBlockIds: [],
+        directMessageIds: [],
+        directToolIds: [],
+        effectiveMessageIds: ["m1"],
+        effectiveToolIds: [],
+        createdAt: 1,
+        summary: "summary",
+    }
+    state.prune.messages.blocksById.set(1, {
+        ...base,
+        blockId: 1,
+        summaryTokens: 10,
+    } as any)
+    state.prune.messages.blocksById.set(2, {
+        ...base,
+        blockId: 2,
+        summaryTokens: 50000,
+        summary: "",
+    } as any)
+    state.prune.messages.blocksById.set(3, {
+        ...base,
+        blockId: 3,
+        summaryTokens: 50000,
+        effectiveMessageIds: [],
+    } as any)
+    state.prune.messages.blocksById.set(4, {
+        ...base,
+        blockId: 4,
+        summaryTokens: 50000,
+        deactivatedByUser: true,
+    } as any)
+    assert.equal(selectOutOfBandBlock(state), null)
+
+    state.prune.messages.blocksById.set(5, {
+        ...base,
+        blockId: 5,
+        summaryTokens: 50000,
+    } as any)
+    assert.equal(selectOutOfBandBlock(state)?.blockId, 5)
+})
+
+test("over-limit notices cover disabled and enabled modes and log failures", async () => {
+    const sent: string[] = []
+    const session = {
+        synthetic: async (input: { text: string }) => {
+            sent.push(input.text)
+        },
+    } as any
+
+    await notifyOverLimit({
+        session,
+        sessionID: "ses_notice_off",
+        logger: logger(),
+        live: 200,
+        limit: 100,
+        mode: "off",
+    })
+    assert.match(sent[0]!, /Out-of-band compression is disabled/)
+
+    await notifyOverLimit({
+        session,
+        sessionID: "ses_notice_allow",
+        logger: logger(),
+        live: 200,
+        limit: 100,
+        mode: "allow",
+    })
+    assert.match(sent[1]!, /\/dcp-compress --oob/)
+
+    const warnings: Array<{ message: string; data: unknown }> = []
+    const failingLogger = {
+        ...logger(),
+        warn: (message: string, data: unknown) => {
+            warnings.push({ message, data })
+        },
+    }
+    await notifyOverLimit({
+        session: {
+            synthetic: async () => {
+                throw new Error("synthetic failed")
+            },
+        } as any,
+        sessionID: "ses_notice_fail",
+        logger: failingLogger,
+        live: 200,
+        limit: 100,
+        mode: "allow",
+    })
+    assert.equal(warnings[0]?.message, "Failed to show DCP out-of-band notice")
+    assert.match(String((warnings[0]?.data as { error: string }).error), /synthetic failed/)
+})
+
+test("block replacement rejects inactive blocks and summaries that clean to nothing", async () => {
+    const inactive = buildActiveBlockState("old summary")
+    await assert.rejects(
+        applyRecompressedBlock({
+            state: inactive.state,
+            messages: inactive.messages,
+            logger: logger(),
+            block: { ...inactive.block, active: false },
+            summary: "short",
+        }),
+        /not active/,
+    )
+
+    const empty = buildActiveBlockState("old summary")
+    await assert.rejects(
+        applyRecompressedBlock({
+            state: empty.state,
+            messages: empty.messages,
+            logger: logger(),
+            block: empty.block,
+            summary: "   [Compressed conversation section]   ",
+        }),
+        /empty/,
+    )
+})
+
+test("block replacement falls back to the block origin and skips duplicate headings", async () => {
+    const fallback = buildActiveBlockState("old summary ".repeat(200))
+    const replaced = await applyRecompressedBlock({
+        state: fallback.state,
+        messages: [{ info: {} } as any],
+        logger: logger(),
+        block: fallback.block,
+        summary: "brand new shorter summary",
+    })
+    assert.equal(
+        fallback.state.prune.messages.blocksById.get(replaced.blockId)?.compressMessageId,
+        "m2",
+    )
+
+    const protectedBody = [
+        "old summary ".repeat(500),
+        PROTECTED_CONTENT_HEADINGS[0],
+        "verbatim user prompt",
+        "",
+        PROTECTED_CONTENT_HEADINGS[2],
+        "protected tool output",
+    ].join("\n")
+    const duplicate = buildActiveBlockState(protectedBody)
+    const result = await applyRecompressedBlock({
+        state: duplicate.state,
+        messages: duplicate.messages,
+        logger: logger(),
+        block: duplicate.block,
+        summary: `new summary\n\n${PROTECTED_CONTENT_HEADINGS[0]}\nalready present here`,
+    })
+    const created = duplicate.state.prune.messages.blocksById.get(result.blockId)
+    assert.match(created?.summary ?? "", /protected tool output/)
+    assert.match(created?.summary ?? "", /already present here/)
+})
+
+test("the runtime finds active runs by target and ignores terminal ones", () => {
+    const runtime = createOutOfBandRuntime()
+    const run = {
+        childSessionID: "child-find",
+        targetSessionID: "ses_find",
+        runId: "run-find",
+        status: "running",
+    } as OobRun
+    runtime.register(run)
+    assert.equal(runtime.findActiveForTarget("ses_find"), run)
+    assert.equal(runtime.findActiveForTarget("ses_other"), undefined)
+    run.status = "failed"
+    assert.equal(runtime.findActiveForTarget("ses_find"), undefined)
+})
+
+test("an initial load for a foreign session fails closed", async () => {
+    const storage = memoryStorage()
+    const target = completingTarget(async () => ({
+        state: createSessionState("compact"),
+        messages: [],
+    }))
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: target.session as any,
+            host: target.host,
+            state: target.state,
+            messages: [],
+            sessionID: target.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            lock: scriptedLock(async () => true),
+            storage: storage.storage,
+            suppressSyntheticNotice: true,
+        }),
+        (error: unknown) => error instanceof OobPublicationBlockedError,
+    )
+    assert.equal(storage.writes.length, 0)
+})
+
+test("a pre-round reload for a foreign session fails closed", async () => {
+    const storage = memoryStorage()
+    const wrong = createSessionState("compact")
+    let loads = 0
+    let live: SessionState | undefined
+    const target = completingTarget(async () => {
+        loads += 1
+        if (loads === 1 && live) {
+            return { state: live, messages: [] }
+        }
+        return { state: wrong, messages: [] }
+    })
+    live = target.state
+
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: target.session as any,
+            host: target.host,
+            state: target.state,
+            messages: [],
+            sessionID: target.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            lock: scriptedLock(async () => true),
+            storage: storage.storage,
+            suppressSyntheticNotice: true,
+        }),
+        (error: unknown) => error instanceof OobPublicationBlockedError,
+    )
+    assert.equal(storage.writes.length, 0)
+})
+
+test("a foreign session already registered for the target blocks a new run", async () => {
+    const storage = memoryStorage()
+    let live: SessionState | undefined
+    const target = completingTarget(async () => ({
+        state: live!,
+        messages: [],
+    }))
+    live = target.state
+    target.host.runtime.register({
+        childSessionID: "child-existing",
+        targetSessionID: target.sessionID,
+        runId: "run-existing",
+        status: "running",
+    } as OobRun)
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+    assert.equal(result.stopped, "failed")
+    assert.equal(storage.writes.length, 0)
+})
+
+test("a non-integer write budget falls back to the default bound", async () => {
+    const storage = memoryStorage()
+    let live: SessionState | undefined
+    const target = completingTarget(async () => ({
+        state: live!,
+        messages: [],
+    }))
+    live = target.state
+    target.host.config.compress.outOfBandMaxChunks = 1.5
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+    assert.equal(result.stopped, "completed")
+})
+
+test("notice detection treats content-less messages as ordinary", () => {
+    assert.equal(isDcpNoticeMessage({}), false)
+})
+
+test("transcript handles absent metadata, oversized output, and sparse content", () => {
+    const messages: any[] = [
+        { info: { id: "m1" } },
+        {
+            info: { id: "m2", role: "assistant" },
+            parts: [
+                { type: "tool" },
+                {
+                    type: "tool",
+                    tool: "read",
+                    state: { status: "completed", output: "z".repeat(25_000) },
+                },
+                {
+                    type: "tool",
+                    state: {
+                        status: "completed",
+                        content: [{}, { text: "tail chunk" }],
+                    },
+                },
+            ],
+        },
+    ]
+
+    const transcript = buildTranscript(messages, 0, 1)
+    assert.match(transcript, /role="unknown"/)
+    assert.match(transcript, /\[tool unknown\]/)
+    assert.match(transcript, /\[truncated \d+ characters\]/)
+    assert.match(transcript, /tail chunk/)
+})
+
+test("target revision tolerates sparse messages and unset state", () => {
+    const revision = targetRevision(createSessionState(), [
+        { parts: [] } as any,
+        { info: { id: "m2" }, parts: undefined } as any,
+    ])
+    assert.match(revision, /^|2\|m2\|/)
+})
+
+test("over-limit notices handle non-error synthetic failures", async () => {
+    const warnings: Array<{ data: unknown }> = []
+    const failingLogger = {
+        ...logger(),
+        warn: (_message: string, data: unknown) => {
+            warnings.push({ data })
+        },
+    }
+    await notifyOverLimit({
+        session: {
+            synthetic: async () => {
+                throw "synthetic string"
+            },
+        } as any,
+        sessionID: "ses_notice_string_failure",
+        logger: failingLogger,
+        live: 200,
+        limit: 100,
+        mode: "allow",
+    })
+    assert.equal(warnings.length, 1)
+    assert.equal((warnings[0]?.data as { error: string }).error, "synthetic string")
+})
+
+test("a runner carries the session model variant into the child", async () => {
+    const storage = memoryStorage()
+    const user = message("u1", "user", 1, "hello")
+    user.info.model = { providerID: "provider", modelID: "model", variant: "fast" }
+    let createdInput: any
+    let live: SessionState | undefined
+    const target = completingTarget(async () => ({ state: live!, messages: [user] }))
+    live = target.state
+    const sessionID = target.sessionID
+    target.session.create = async (input: any) => {
+        createdInput = input
+        return { id: "child-variant" }
+    }
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [user],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+    assert.equal(result.stopped, "completed")
+    assert.deepEqual(createdInput.model, {
+        providerID: "provider",
+        id: "model",
+        variant: "fast",
+    })
+})
+
+test("a non-error verification failure reports a failed partial", async () => {
+    const storage = memoryStorage()
+    let loads = 0
+    let live: SessionState | undefined
+    const target = completingTarget(async () => {
+        loads += 1
+        if (loads === 3) {
+            throw "plain verification failure"
+        }
+        return { state: live!, messages: [] }
+    })
+    live = target.state
+
+    const result = await runOutOfBandAgent({
+        session: target.session as any,
+        host: target.host,
+        state: target.state,
+        messages: [],
+        sessionID: target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: storage.storage,
+        suppressSyntheticNotice: true,
+    })
+    assert.equal(result.stopped, "failed")
 })

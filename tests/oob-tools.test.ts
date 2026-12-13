@@ -1763,3 +1763,293 @@ test("a reference that maps to a missing message is rejected", async () => {
     )
     assert.equal(harness.legacyCalls.length, 0)
 })
+
+test("read rejects refs that are malformed, unmapped, or missing from the context", async () => {
+    const harness = createHarness({ withBlock: true })
+    harness.registerRun()
+
+    await assert.rejects(
+        harness.call("dcp_oob_read", { startRef: "not-a-ref" }),
+        /Invalid startRef/,
+    )
+    await assert.rejects(
+        harness.call("dcp_oob_read", { startRef: "@9@" }),
+        /is not mapped to a current message/,
+    )
+
+    const ghost = createHarness()
+    ghost.registerRun()
+    ghost.target.state.messageIds.byRef.set("@9@", "ghost-message")
+    await assert.rejects(
+        ghost.call("dcp_oob_read", { startRef: "@9@" }),
+        /no longer in the target context/,
+    )
+})
+
+test("read rejects invalid block and range boundaries", async () => {
+    const harness = createHarness({ withBlock: true })
+    harness.registerRun()
+
+    await assert.rejects(
+        harness.call("dcp_oob_read", { startRef: "@b1@", endRef: "@2@" }),
+        /Block reads accept only one block ref/,
+    )
+    await assert.rejects(
+        harness.call("dcp_oob_read", { startRef: "@b1@", endRef: "@b2@" }),
+        /Block reads accept only one block ref/,
+    )
+    harness.target.block.deactivatedByUser = true
+    await assert.rejects(harness.call("dcp_oob_read", { startRef: "@b1@" }), /is not active/)
+    await assert.rejects(
+        harness.call("dcp_oob_read", { startRef: "@1@", endRef: "@b1@" }),
+        /endRef must be a message ref/,
+    )
+    await assert.rejects(
+        harness.call("dcp_oob_read", { startRef: "@3@", endRef: "@1@" }),
+        /endRef appears before startRef/,
+    )
+})
+
+test("read rejects an empty source, an out-of-range cursor, and an exhausted budget", async () => {
+    const empty = createHarness({ withBlock: true })
+    empty.registerRun()
+    empty.target.block.summary = ""
+    await assert.rejects(
+        empty.call("dcp_oob_read", { startRef: "@b1@" }),
+        /has no readable content/,
+    )
+
+    const cursor = createHarness()
+    cursor.registerRun()
+    await assert.rejects(
+        cursor.call("dcp_oob_read", { startRef: "@1@", cursor: 10_000_000 }),
+        /cursor 10000000 is past the end/,
+    )
+
+    const budget = createHarness()
+    budget.registerRun({ readTokens: 10, maxReadTokens: 10 })
+    await assert.rejects(budget.call("dcp_oob_read", { startRef: "@1@" }), /read budget exhausted/)
+})
+
+test("overview falls back to the configured chunk size without a model limit", async () => {
+    const harness = createHarness()
+    harness.registerRun()
+    harness.target.state.modelContextLimit = undefined
+    const output = await harness.call("dcp_oob_overview", {})
+    assert.match(output, /modelContextLimit: unknown/)
+    assert.match(output, /rangeChunkTokens: 100000/)
+})
+
+test("tools reject a run whose status is terminal", async () => {
+    const harness = createHarness()
+    const run = harness.registerRun()
+    run.status = "failed"
+    await assert.rejects(harness.call("dcp_oob_overview", {}), /the run is failed/)
+})
+
+async function prepareWorkerWrite(harness: ReturnType<typeof createHarness>) {
+    const run = harness.registerRun()
+    await harness.call("dcp_oob_overview", {})
+    await harness.call("dcp_oob_read", { startRef: "@4@", endRef: "@4@" })
+    const baseLoad = harness.host.loadTarget
+    return { run, baseLoad }
+}
+
+test("a worker write revoked during its load stops before mutating", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const { run, baseLoad } = await prepareWorkerWrite(harness)
+    harness.host.loadTarget = async (id, options) => {
+        harness.runtime.revoke(run.childSessionID)
+        return baseLoad(id, options)
+    }
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Revoked",
+            startId: "@4@",
+            endId: "@4@",
+            summary: "short",
+        }),
+        /revoked before the write/,
+    )
+})
+
+test("a worker write that expires during its load stops", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const { run, baseLoad } = await prepareWorkerWrite(harness)
+    harness.host.loadTarget = async (id, options) => {
+        run.expiresAt = Date.now() - 1
+        return baseLoad(id, options)
+    }
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Expired",
+            startId: "@4@",
+            endId: "@4@",
+            summary: "short",
+        }),
+        /expired before the write/,
+    )
+})
+
+test("a worker write that loses its round budget during its load stops", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const { run, baseLoad } = await prepareWorkerWrite(harness)
+    harness.host.loadTarget = async (id, options) => {
+        run.status = "budget-exhausted"
+        return baseLoad(id, options)
+    }
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Budget",
+            startId: "@4@",
+            endId: "@4@",
+            summary: "short",
+        }),
+        /round write budget is exhausted/,
+    )
+})
+
+test("a worker write that becomes non-running during its load stops", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const { run, baseLoad } = await prepareWorkerWrite(harness)
+    harness.host.loadTarget = async (id, options) => {
+        run.status = "no-progress"
+        return baseLoad(id, options)
+    }
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "No progress",
+            startId: "@4@",
+            endId: "@4@",
+            summary: "short",
+        }),
+        /no further writes are allowed/,
+    )
+})
+
+test("a worker write with no remaining write slots stops", async () => {
+    const harness = createHarness({ maxWrites: 1 })
+    const { run, baseLoad } = await prepareWorkerWrite(harness)
+    harness.host.loadTarget = async (id, options) => {
+        run.writes = run.maxWrites
+        return baseLoad(id, options)
+    }
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "No slots",
+            startId: "@4@",
+            endId: "@4@",
+            summary: "short",
+        }),
+        /write budget exhausted \(1 writes\)/,
+    )
+})
+
+test("a done worker that exhausted its budget without progress stops the loop", async () => {
+    const harness = createHarness({ maxWrites: 1 })
+    const session = {
+        async create() {
+            return { id: "child-done-no-progress" }
+        },
+        async prompt(input: any) {
+            const childID = input.sessionID as string
+            await harness.call("dcp_oob_overview", {}, childID)
+            await harness.call("dcp_oob_read", { startRef: "@4@", endRef: "@4@" }, childID)
+            await harness.call(
+                "dcp_oob_compress",
+                {
+                    topic: "No gain",
+                    startId: "@4@",
+                    endId: "@4@",
+                    summary: "an intentionally oversized summary ".repeat(200),
+                },
+                childID,
+            )
+        },
+        async wait() {},
+        async context() {
+            return childEntries("That is all.\nDCP-OOB: DONE")
+        },
+        async get() {
+            return {
+                id: "child-done-no-progress",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
+        },
+        async synthetic() {},
+        async interrupt() {},
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state: harness.target.state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+    })
+    assert.equal(result.stopped, "no-progress")
+    assert.equal(result.rounds, 1)
+})
+
+test("read rejects an endRef mapped to a missing message", async () => {
+    const harness = createHarness()
+    harness.registerRun()
+    harness.target.state.messageIds.byRef.set("@9@", "ghost-end")
+    await assert.rejects(
+        harness.call("dcp_oob_read", { startRef: "@1@", endRef: "@9@" }),
+        /endRef @9@ is no longer in the target context/,
+    )
+})
+
+test("tools fail closed when the loader returns a foreign session", async () => {
+    const harness = createHarness()
+    harness.registerRun()
+    harness.host.loadTarget = async () => ({
+        state: createSessionState("compact"),
+        messages: [],
+    })
+    await assert.rejects(
+        harness.call("dcp_oob_overview", {}),
+        /loaded session does not match the bound target/,
+    )
+})
+
+test("overview reports no cursor when the candidate scan finds nothing", async () => {
+    const harness = createHarness()
+    harness.registerRun()
+    const output = await harness.call("dcp_oob_overview", { cursor: 100 })
+    assert.match(output, /candidateRanges: none from this cursor/)
+    assert.match(output, /nextCursor: none/)
+})
+
+test("overview paginates when the limit is reached and candidates remain", async () => {
+    const harness = createHarness()
+    for (let index = 5; index <= 16; index++) {
+        harness.target.messages.push(
+            message(
+                `m${index}`,
+                index % 2 === 0 ? "assistant" : "user",
+                index,
+                "word ".repeat(2000),
+            ),
+        )
+    }
+    harness.target.state.modelContextLimit = 2000
+    harness.registerRun()
+    const output = await harness.call("dcp_oob_overview", { limit: 8 })
+    assert.match(output, /nextCursor: \d+/)
+})
+
+test("overview scans to the end when the target has no user message", async () => {
+    const harness = createHarness()
+    harness.registerRun()
+    for (const message of harness.target.messages) {
+        message.info.role = "assistant"
+    }
+    const output = await harness.call("dcp_oob_overview", {})
+    assert.match(output, /candidateRanges:/)
+})
