@@ -7,15 +7,16 @@ import {
     allocateRunId,
     applyCompressionState,
     attachCompressionDuration,
+    selectCompressionClock,
     trimOptionalInstruction,
     wrapCompressedSummary,
 } from "../lib/compress/state"
+import { messageFormat } from "../lib/prompts/extensions/tool"
+import { COMPRESS_MESSAGE } from "../lib/prompts/compress-message"
 import {
     createSessionState,
-    resolveWorkspaceRoot,
     type StorageIo,
     type StorageOptions,
-    type WorkspaceRoots,
     type WithParts,
 } from "../lib/state"
 
@@ -193,7 +194,7 @@ function memoryStorage(overrides: Partial<StorageOptions> = {}): MemoryStorage {
     }
 }
 
-function fakePrompts(compressMessage: string | undefined = "Fake message prompt") {
+function fakePrompts(compressMessage: string | undefined = "Fake message prompt\n") {
     const calls = { reload: 0, runtime: 0 }
     const prompts = {
         reload() {
@@ -229,15 +230,20 @@ function fakeLogger() {
 
 interface HarnessOptions {
     compressMessage?: string
-    workspace?: WorkspaceRoots
+    /** Environment seam for the storage root; XDG_DATA_HOME is resolved from it. */
+    env?: NodeJS.ProcessEnv
+    /** Home directory seam used when XDG_DATA_HOME is absent. */
+    homedir?: () => string
 }
 
 function createHarness(sessionID: string, options: HarnessOptions = {}) {
     const rawMessages = buildMessages(sessionID)
     const state = createSessionState()
-    const memory = memoryStorage(
-        options.workspace ? { baseDir: undefined, workspace: options.workspace } : {},
-    )
+    const rootOverrides =
+        options.env || options.homedir
+            ? { baseDir: undefined, env: options.env, homedir: options.homedir }
+            : {}
+    const memory = memoryStorage(rootOverrides)
     const prompts = fakePrompts(options.compressMessage)
     const logger = fakeLogger()
     const progress: unknown[] = []
@@ -302,8 +308,11 @@ test("message descriptor executes a batch through injected prompts, progress and
     const h = createHarness("ses_message_descriptor_batch")
 
     assert.equal(h.descriptor.name, "compress")
-    assert.match(h.descriptor.description, /^Fake message prompt/)
-    assert.match(h.descriptor.description, /THE FORMAT OF COMPRESS/)
+    assert.equal(
+        h.descriptor.description,
+        `Fake message prompt\n${messageFormat(h.state.idFormat)}`,
+    )
+    assert.match(h.descriptor.description, /\n\nTHE FORMAT OF COMPRESS/)
     assert.equal(h.prompts.calls.reload, 1)
     assert.equal(h.prompts.calls.runtime, 1)
     assert.equal(
@@ -385,41 +394,77 @@ test("message descriptor executes a batch through injected prompts, progress and
     assert.equal(persisted.prune.messages.blocksById["2"].compressCallId, "call-compress-message")
 })
 
-test("message descriptor persists through the workspace directory when ORIGIN is undefined", async () => {
-    const workspace: WorkspaceRoots = {
-        ORIGIN: undefined,
-        directory: "/mem/dcp-origin-fallback",
-    }
-    const h = createHarness("ses_message_descriptor_origin_fallback", { workspace })
+test("message descriptor persists under the injected XDG data home", async () => {
+    // Production storage resolution reads XDG_DATA_HOME; inject it instead of
+    // mutating process.env so the real boundary is exercised in-process.
+    const h = createHarness("ses_message_descriptor_xdg_home", {
+        env: { XDG_DATA_HOME: "/mem/xdg-data" },
+        homedir: () => {
+            throw new Error("home must not be read when XDG_DATA_HOME is set")
+        },
+    })
 
     await h.execute(
         [
             {
                 messageId: "m0002",
-                topic: "Origin fallback",
-                summary: "Captured the workspace-directory fallback behavior.",
+                topic: "XDG root",
+                summary: "Captured the injected XDG storage root behavior.",
             },
         ],
-        "Origin fallback",
+        "XDG root",
     )
 
-    const statePath = `/mem/dcp-origin-fallback/${h.sessionID}.json`
+    const statePath = `/mem/xdg-data/opencode/storage/plugin/dcp/${h.sessionID}.json`
     assert.deepEqual(h.memory.writes, [statePath])
     const persisted = JSON.parse(h.memory.files.get(statePath) ?? "")
     assert.equal(persisted.prune.messages.blocksById["1"].compressCallId, "call-compress-message")
     assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
 })
 
-test("descriptor treats an empty runtime instruction as absent", () => {
+test("message descriptor falls back to the injected home directory", async () => {
+    const h = createHarness("ses_message_descriptor_home_fallback", {
+        env: {},
+        homedir: () => "/mem/fake-home",
+    })
+
+    await h.execute(
+        [
+            {
+                messageId: "m0002",
+                topic: "Home root",
+                summary: "Captured the injected home-directory fallback behavior.",
+            },
+        ],
+        "Home root",
+    )
+
+    const statePath = `/mem/fake-home/.local/share/opencode/storage/plugin/dcp/${h.sessionID}.json`
+    assert.deepEqual(h.memory.writes, [statePath])
+    const persisted = JSON.parse(h.memory.files.get(statePath) ?? "")
+    assert.equal(persisted.prune.messages.blocksById["1"].compressCallId, "call-compress-message")
+    assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
+})
+
+test("descriptor treats a blank runtime instruction as absent without trimming text", () => {
     const trimmed = createHarness("ses_message_descriptor_trimmed_instruction", {
         compressMessage: "   ",
     })
+    assert.equal(trimmed.descriptor.description, messageFormat(trimmed.state.idFormat))
     assert.match(trimmed.descriptor.description, /^\nTHE FORMAT OF COMPRESS/)
-    assert.equal(trimmed.descriptor.description.startsWith("\nTHE FORMAT"), true)
 
     assert.equal(trimOptionalInstruction(undefined), undefined)
     assert.equal(trimOptionalInstruction("   "), undefined)
-    assert.equal(trimOptionalInstruction("  keep this  "), "keep this")
+    assert.equal(trimOptionalInstruction("  keep this  "), "  keep this  ")
+})
+
+test("default bundled message prompt keeps its blank separator before the format", () => {
+    const h = createHarness("ses_message_descriptor_bundled_prompt", {
+        compressMessage: COMPRESS_MESSAGE,
+    })
+
+    assert.equal(h.descriptor.description, `${COMPRESS_MESSAGE}${messageFormat(h.state.idFormat)}`)
+    assert.match(h.descriptor.description, /\n\nTHE FORMAT OF COMPRESS/)
 })
 
 test("message descriptor reports skipped issues alongside a processed batch", async () => {
@@ -501,6 +546,16 @@ test("compression-state primitives normalize counters, durations and empty summa
     } as any)
     assert.equal(attachCompressionDuration(state.prune.messages, "message", "call", 42), 1)
     assert.equal(state.prune.messages.blocksById.get(9)!.durationMs, 42)
+    // Default clock selection is exercised with a deterministic substitute: the
+    // fallback is returned, never invoked, so no real Date.now is reached.
+    assert.equal(selectCompressionClock(undefined, () => FIXED_NOW)(), FIXED_NOW)
+    assert.equal(
+        selectCompressionClock(
+            () => 42,
+            () => FIXED_NOW,
+        )(),
+        42,
+    )
     const emptySummary = wrapCompressedSummary(3, "   ")
     assert.match(emptySummary, /^\[Compressed conversation section\]\n/)
     assert.doesNotMatch(emptySummary, /undefined/)
@@ -634,6 +689,7 @@ test("compression-state apply handles consumed blocks, gaps and fixed clocks", (
             compressMessageId: "msg-newer",
             compressCallId: "call-newer",
             summaryTokens: 7,
+            now: () => FIXED_NOW,
         },
         { ...selection, messageIds: ["msg-a", "msg-new"] } as any,
         "msg-a",
@@ -642,6 +698,7 @@ test("compression-state apply handles consumed blocks, gaps and fixed clocks", (
         [],
     )
     assert.equal(second.compressedTokens, 0)
+    assert.equal(messages.blocksById.get(2)!.createdAt, FIXED_NOW)
     assert.deepEqual(messages.byMessageId.get("msg-a")!.allBlockIds, [1, 2])
 
     applyCompressionState(
@@ -656,6 +713,7 @@ test("compression-state apply handles consumed blocks, gaps and fixed clocks", (
             compressMessageId: "msg-third",
             compressCallId: "call-third",
             summaryTokens: 7,
+            now: () => FIXED_NOW,
         },
         {
             ...selection,
@@ -667,16 +725,7 @@ test("compression-state apply handles consumed blocks, gaps and fixed clocks", (
         "summary",
         [],
     )
+    assert.equal(messages.blocksById.get(5)!.createdAt, FIXED_NOW)
     assert.deepEqual(messages.byMessageId.get("msg-new")!.allBlockIds, [2, 5])
     assert.deepEqual(messages.byMessageId.get("msg-new")!.activeBlockIds, [2, 5])
-})
-
-test("resolveWorkspaceRoot prefers a non-empty ORIGIN and falls back to directory", () => {
-    assert.equal(
-        resolveWorkspaceRoot({ ORIGIN: "  /origin  ", directory: "/directory" }),
-        "/origin",
-    )
-    assert.equal(resolveWorkspaceRoot({ ORIGIN: "   ", directory: " /directory " }), "/directory")
-    assert.equal(resolveWorkspaceRoot({}), undefined)
-    assert.equal(resolveWorkspaceRoot(undefined), undefined)
 })

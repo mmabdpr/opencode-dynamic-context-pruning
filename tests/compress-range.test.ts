@@ -7,6 +7,8 @@ import {
     type StorageOptions,
     type WithParts,
 } from "../lib/state"
+import { rangeFormat } from "../lib/prompts/extensions/tool"
+import { COMPRESS_RANGE } from "../lib/prompts/compress-range"
 import type { PluginConfig } from "../lib/config"
 
 /**
@@ -278,6 +280,32 @@ function createHarness(sessionID: string, rawMessages: WithParts[], options: Har
         sessionID,
     }
 }
+
+test("range description keeps a non-blank prompt verbatim and appends the exact format", () => {
+    const prompt = "Range instruction\n"
+    const h = createHarness("ses_range_description", buildMessages("ses_range_description"), {
+        compressRange: prompt,
+    })
+    assert.equal(h.tool.description, `${prompt}${rangeFormat(h.state.idFormat)}`)
+    assert.match(h.tool.description, /\n\nTHE FORMAT OF COMPRESS/)
+
+    const bundled = createHarness(
+        "ses_range_description_bundled",
+        buildMessages("ses_range_description_bundled"),
+        { compressRange: COMPRESS_RANGE },
+    )
+    assert.equal(
+        bundled.tool.description,
+        `${COMPRESS_RANGE}${rangeFormat(bundled.state.idFormat)}`,
+    )
+
+    const blank = createHarness(
+        "ses_range_description_blank",
+        buildMessages("ses_range_description_blank"),
+        { compressRange: "   " },
+    )
+    assert.equal(blank.tool.description, rangeFormat(blank.state.idFormat))
+})
 
 test("compress range rebuilds subagent message refs after session state was reset", async () => {
     const sessionID = "ses_subagent_compress"

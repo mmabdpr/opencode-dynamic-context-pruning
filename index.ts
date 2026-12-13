@@ -33,6 +33,11 @@ export interface BootstrapDependencies {
     startAutoUpdate?: typeof startAutoUpdate
     isSecureMode?: typeof isSecureMode
     configureClientAuth?: typeof configureClientAuth
+    /**
+     * Failure sink that must not depend on debug logging: the debug logger
+     * drops every write while disabled, and debug is off by default.
+     */
+    reportBootstrapError?: (error: unknown) => void
 }
 
 const bootstrapDefaults: Required<BootstrapDependencies> = {
@@ -42,6 +47,9 @@ const bootstrapDefaults: Required<BootstrapDependencies> = {
     startAutoUpdate,
     isSecureMode,
     configureClientAuth,
+    reportBootstrapError: (error) => {
+        console.error("DCP bootstrap failed:", error)
+    },
 }
 
 export function createServer(overrides: BootstrapDependencies = {}): Plugin {
@@ -52,6 +60,7 @@ export function createServer(overrides: BootstrapDependencies = {}): Plugin {
         startAutoUpdate: startUpdate,
         isSecureMode: secureMode,
         configureClientAuth: applyClientAuth,
+        reportBootstrapError: reportFailure,
     } = { ...bootstrapDefaults, ...overrides }
 
     return (async (ctx) => {
@@ -180,6 +189,7 @@ export function createServer(overrides: BootstrapDependencies = {}): Plugin {
                 },
             }
         } catch (error) {
+            reportFailure(error)
             logger.error("DCP bootstrap failed", {
                 error: error instanceof Error ? error.message : String(error),
             })

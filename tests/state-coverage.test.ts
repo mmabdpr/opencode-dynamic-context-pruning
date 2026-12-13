@@ -1,16 +1,16 @@
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { Logger } from "../lib/logger"
 import {
+    createNodeStorageIo,
     loadAllSessionStats,
     loadManualModeSetting,
     loadSessionState,
+    resolveStorageDirectory,
     saveManualModeSetting,
     saveSessionState,
+    selectStorageClock,
     type PersistedSessionState,
     type StorageIo,
     type StorageOptions,
@@ -39,6 +39,7 @@ import { migrateForkStateForSession, remapForkState } from "../lib/state/fork-mi
 import { createPruneMessagesState } from "../lib/state/utils"
 
 const logger = new Logger(false)
+const FIXED_NOW = 1_700_000_000_000
 
 interface MemoryIo {
     io: StorageIo
@@ -100,7 +101,7 @@ function memoryIo(): MemoryIo {
 }
 
 function memOptions(memory: MemoryIo): StorageOptions {
-    return { baseDir: "/mem/dcp", io: memory.io }
+    return { baseDir: "/mem/dcp", io: memory.io, now: () => FIXED_NOW }
 }
 
 function sessionFile(baseDir: string, sessionId: string): string {
@@ -127,7 +128,7 @@ function validPersisted(overrides: Partial<PersistedSessionState> = {}): Persist
             iterationNudgeAnchors: [],
         },
         stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
-        lastUpdated: new Date().toISOString(),
+        lastUpdated: "2026-01-01T00:00:00.000Z",
         ...overrides,
     }
 }
@@ -332,62 +333,196 @@ test("loadAllSessionStats aggregates valid files and ignores everything else", a
     })
 })
 
-test("default storage io persists to a real directory when one is supplied", async () => {
-    const baseDir = await mkdtemp(join(tmpdir(), "dcp-state-io-"))
-    try {
-        const state = createSessionState()
-        state.sessionId = "ses_real"
-        state.stats.totalPruneTokens = 9
+test("storage directory resolves from injected XDG_DATA_HOME and home fallback", async () => {
+    const memory = memoryIo()
 
-        await saveSessionState(state, logger, undefined, { baseDir })
-        assert.equal(existsSync(sessionFile(baseDir, "ses_real")), true)
-        assert.equal(existsSync(baseDir), true)
+    const envState = createSessionState()
+    envState.sessionId = "ses_env"
+    await saveSessionState(envState, logger, undefined, {
+        io: memory.io,
+        env: { XDG_DATA_HOME: "/virtual/data" },
+        homedir: () => {
+            throw new Error("home must not be read when XDG_DATA_HOME is set")
+        },
+        now: () => FIXED_NOW,
+    })
+    assert.equal(
+        memory.files.has(join("/virtual/data", "opencode/storage/plugin/dcp/ses_env.json")),
+        true,
+    )
 
-        const loaded = await loadSessionState("ses_real", logger, { baseDir })
-        assert.equal(loaded?.stats.totalPruneTokens, 9)
-
-        await saveSessionState(state, logger, undefined, { baseDir })
-        const stats = await loadAllSessionStats(logger, { baseDir })
-        assert.equal(stats.sessionCount, 1)
-        assert.equal(stats.totalTokens, 9)
-
-        const raw = await readFile(sessionFile(baseDir, "ses_real"), "utf-8")
-        assert.equal(JSON.parse(raw).stats.totalPruneTokens, 9)
-    } finally {
-        await rm(baseDir, { recursive: true, force: true })
-    }
+    const homeState = createSessionState()
+    homeState.sessionId = "ses_home"
+    await saveSessionState(homeState, logger, undefined, {
+        io: memory.io,
+        env: {},
+        homedir: () => "/virtual/home",
+        now: () => FIXED_NOW,
+    })
+    assert.equal(
+        memory.files.has(
+            join("/virtual/home", ".local/share/opencode/storage/plugin/dcp/ses_home.json"),
+        ),
+        true,
+    )
 })
 
-test("storage directory resolves from XDG_DATA_HOME when no override is supplied", async () => {
-    const memory = memoryIo()
-    const previous = process.env.XDG_DATA_HOME
-    try {
-        process.env.XDG_DATA_HOME = "/virtual/data"
-        const state = createSessionState()
-        state.sessionId = "ses_env"
-        await saveSessionState(state, logger, undefined, { io: memory.io })
-        assert.equal(
-            memory.files.has(join("/virtual/data", "opencode/storage/plugin/dcp/ses_env.json")),
-            true,
-        )
+test("storage directory composition uses explicit environment defaults", () => {
+    assert.equal(
+        resolveStorageDirectory(undefined, { XDG_DATA_HOME: "/virtual/default" }, () => {
+            throw new Error("default home must not be read")
+        }),
+        "/virtual/default/opencode/storage/plugin/dcp",
+    )
+    assert.equal(
+        resolveStorageDirectory(undefined, {}, () => "/virtual/default-home"),
+        "/virtual/default-home/.local/share/opencode/storage/plugin/dcp",
+    )
+    assert.equal(
+        resolveStorageDirectory(
+            {
+                env: { XDG_DATA_HOME: "/virtual/override" },
+                homedir: () => "/virtual/override-home",
+            },
+            { XDG_DATA_HOME: "/virtual/ignored" },
+            () => "/virtual/ignored-home",
+        ),
+        "/virtual/override/opencode/storage/plugin/dcp",
+    )
+    assert.equal(
+        resolveStorageDirectory(
+            { env: {}, homedir: () => "/virtual/override-home" },
+            { XDG_DATA_HOME: "/virtual/ignored" },
+            () => "/virtual/ignored-home",
+        ),
+        "/virtual/override-home/.local/share/opencode/storage/plugin/dcp",
+    )
+    assert.equal(
+        resolveStorageDirectory({ baseDir: "/virtual/base" }, {}, () => "/virtual/ignored-home"),
+        "/virtual/base",
+    )
+})
 
-        delete process.env.XDG_DATA_HOME
-        const homeState = createSessionState()
-        homeState.sessionId = "ses_home"
-        await saveSessionState(homeState, logger, undefined, { io: memory.io })
-        assert.equal(
-            [...memory.files.keys()].some((file) =>
-                file.endsWith(join("opencode", "storage", "plugin", "dcp", "ses_home.json")),
-            ),
-            true,
-        )
-    } finally {
-        if (previous === undefined) {
-            delete process.env.XDG_DATA_HOME
-        } else {
-            process.env.XDG_DATA_HOME = previous
-        }
-    }
+test("node storage adapter delegates every call to injected fs primitives", async () => {
+    const calls: Array<{ name: string; args: unknown[] }> = []
+    const signal = new AbortController().signal
+    const io = createNodeStorageIo({
+        existsSync: (path) => {
+            calls.push({ name: "existsSync", args: [path] })
+            return true
+        },
+        mkdir: async (path, options) => {
+            calls.push({ name: "mkdir", args: [path, options] })
+        },
+        readFile: async (path, encoding) => {
+            calls.push({ name: "readFile", args: [path, encoding] })
+            return "content"
+        },
+        writeFile: async (path, content, options) => {
+            calls.push({ name: "writeFile", args: [path, content, options] })
+        },
+        readdir: async (path) => {
+            calls.push({ name: "readdir", args: [path] })
+            return ["a.json"]
+        },
+    })
+
+    assert.equal(io.existsSync("/mem/file"), true)
+    await io.mkdir("/mem/dir", { recursive: true })
+    assert.equal(await io.readFile("/mem/file", "utf-8"), "content")
+    await io.writeFile("/mem/file", "body", "utf-8")
+    await io.writeFile("/mem/file", "body", "utf-8", { signal })
+    assert.deepEqual(await io.readdir("/mem/dir"), ["a.json"])
+
+    assert.deepEqual(calls, [
+        { name: "existsSync", args: ["/mem/file"] },
+        { name: "mkdir", args: ["/mem/dir", { recursive: true }] },
+        { name: "readFile", args: ["/mem/file", "utf-8"] },
+        {
+            name: "writeFile",
+            args: ["/mem/file", "body", { encoding: "utf-8", signal: undefined }],
+        },
+        { name: "writeFile", args: ["/mem/file", "body", { encoding: "utf-8", signal }] },
+        { name: "readdir", args: ["/mem/dir"] },
+    ])
+})
+
+test("storage clock selection uses the injected clock or a deterministic fallback", () => {
+    assert.equal(selectStorageClock(undefined, () => FIXED_NOW)(), FIXED_NOW)
+    assert.equal(
+        selectStorageClock(
+            () => 42,
+            () => FIXED_NOW,
+        )(),
+        42,
+    )
+})
+
+test("saveSessionState rethrows write failures only when asked", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const state = createSessionState()
+    state.sessionId = "ses_throwing_save"
+    memory.failures.writeFile = new Error("disk full")
+
+    await saveSessionState(state, logger, undefined, options)
+    await assert.rejects(
+        saveSessionState(state, logger, undefined, { ...options, throwOnError: true }),
+        /disk full/,
+    )
+})
+
+test("saveSessionState checks ownership before creating and before writing state", async () => {
+    const memory = memoryIo()
+    const state = createSessionState()
+    state.sessionId = "ses_ownership"
+    let checks = 0
+
+    await saveSessionState(state, logger, undefined, {
+        ...memOptions(memory),
+        assertOwnership: () => {
+            checks += 1
+        },
+    })
+    assert.equal(checks, 2)
+
+    memory.dirs.clear()
+    memory.files.clear()
+    let attempted = 0
+    await assert.rejects(
+        saveSessionState(state, logger, undefined, {
+            ...memOptions(memory),
+            throwOnError: true,
+            assertOwnership: () => {
+                attempted += 1
+                throw new Error("lost ownership")
+            },
+        }),
+        /lost ownership/,
+    )
+    assert.equal(attempted, 1)
+})
+
+test("saveSessionState keeps or omits the transient compress-pending manual mode", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+
+    const omitted = createSessionState()
+    omitted.sessionId = "ses_pending_omit"
+    omitted.manualMode = "compress-pending"
+    await saveSessionState(omitted, logger, undefined, options)
+    const withoutManualMode = JSON.parse(
+        memory.files.get(sessionFile("/mem/dcp", "ses_pending_omit"))!,
+    )
+    assert.equal("manualMode" in withoutManualMode, false)
+
+    await saveManualModeSetting("ses_pending_omit", true, logger, options)
+    const kept = createSessionState()
+    kept.sessionId = "ses_pending_omit"
+    kept.manualMode = "compress-pending"
+    await saveSessionState(kept, logger, undefined, options)
+    const preserved = JSON.parse(memory.files.get(sessionFile("/mem/dcp", "ses_pending_omit"))!)
+    assert.equal(preserved.manualMode, true)
 })
 
 function message(

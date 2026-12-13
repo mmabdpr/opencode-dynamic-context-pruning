@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { mock } from "node:test"
 import opencodeDcp, { createServer } from "../index"
 import type { PluginConfig } from "../lib/config"
 import { Logger } from "../lib/logger"
@@ -64,8 +64,11 @@ function buildConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
 
 function fakeLogger() {
     const entries: Array<{ level: string; message: string; extra?: unknown }> = []
+    const constructedWith: boolean[] = []
     class FakeLogger {
-        constructor(public enabled: boolean) {}
+        constructor(public enabled: boolean) {
+            constructedWith.push(enabled)
+        }
         info(message: string, extra?: unknown) {
             entries.push({ level: "info", message, extra })
         }
@@ -80,7 +83,7 @@ function fakeLogger() {
         }
         async saveContext() {}
     }
-    return { LoggerClass: FakeLogger as unknown as typeof Logger, entries }
+    return { LoggerClass: FakeLogger as unknown as typeof Logger, entries, constructedWith }
 }
 
 function fakePromptStore() {
@@ -125,6 +128,7 @@ function buildServer(
         startAutoUpdate?: (ctx: unknown, enabled: boolean) => void
         secure?: boolean
         configureClientAuth?: (client: unknown) => unknown
+        reportBootstrapError?: (error: unknown) => void
     } = {},
 ) {
     const logger = fakeLogger()
@@ -145,6 +149,9 @@ function buildServer(
             authCalls.push(client)
             return client
         }) as unknown as typeof import("../lib/auth").configureClientAuth,
+        ...(options.reportBootstrapError
+            ? { reportBootstrapError: options.reportBootstrapError }
+            : {}),
     })
     return { server, logger, prompts, startCalls, authCalls }
 }
@@ -247,14 +254,29 @@ test("disabled config is a no-op bootstrap", async () => {
     assert.deepEqual(h.prompts.constructed, [])
 })
 
-test("a bootstrap failure is logged and surfaced", async () => {
-    const h = buildServer(buildConfig(), {
+test("a bootstrap Error reaches the non-debug-gated sink and is rethrown unchanged", async () => {
+    const config = buildConfig()
+    assert.equal(config.debug, false)
+    const thrown = new Error("update bootstrap exploded")
+    const reported: unknown[] = []
+    const h = buildServer(config, {
         startAutoUpdate: () => {
-            throw new Error("update bootstrap exploded")
+            throw thrown
+        },
+        reportBootstrapError: (error) => {
+            reported.push(error)
         },
     })
 
-    await assert.rejects(h.server(fakeContext()), /update bootstrap exploded/)
+    let rethrown: unknown
+    await assert.rejects(h.server(fakeContext()), (error) => {
+        rethrown = error
+        return true
+    })
+
+    assert.equal(rethrown, thrown)
+    assert.deepEqual(reported, [thrown])
+    assert.deepEqual(h.logger.constructedWith, [false])
     assert.deepEqual(
         h.logger.entries.filter((entry) => entry.level === "error"),
         [
@@ -268,24 +290,48 @@ test("a bootstrap failure is logged and surfaced", async () => {
     assert.equal(h.startCalls.length, 1)
 })
 
-test("a non-Error bootstrap rejection keeps a readable message", async () => {
+test("a non-Error bootstrap rejection is rethrown by identity through the sink", async () => {
+    const thrown = "plain failure"
+    const reported: unknown[] = []
     const h = buildServer(buildConfig(), {
         startAutoUpdate: () => {
-            throw "plain failure"
+            throw thrown
+        },
+        reportBootstrapError: (error) => {
+            reported.push(error)
         },
     })
 
-    await assert.rejects(h.server(fakeContext()), /plain failure/)
-    assert.deepEqual(
-        h.logger.entries.filter((entry) => entry.level === "error"),
-        [
-            {
-                level: "error",
-                message: "DCP bootstrap failed",
-                extra: { error: "plain failure" },
+    let rethrown: unknown
+    await assert.rejects(h.server(fakeContext()), (error) => {
+        rethrown = error
+        return true
+    })
+
+    assert.equal(rethrown, thrown)
+    assert.deepEqual(reported, [thrown])
+})
+
+test("the default bootstrap sink reports through the console while debug is disabled", async () => {
+    const config = buildConfig()
+    assert.equal(config.debug, false)
+    const thrown = new Error("console bootstrap failure")
+    const consoleError = mock.method(console, "error", () => {})
+
+    try {
+        const h = buildServer(config, {
+            startAutoUpdate: () => {
+                throw thrown
             },
-        ],
-    )
+        })
+        await assert.rejects(h.server(fakeContext()), (error) => error === thrown)
+        assert.deepEqual(h.logger.constructedWith, [false])
+    } finally {
+        consoleError.mock.restore()
+    }
+
+    assert.equal(consoleError.mock.callCount(), 1)
+    assert.deepEqual(consoleError.mock.calls[0]?.arguments, ["DCP bootstrap failed:", thrown])
 })
 
 test("default export keeps the plugin identity, setup and server wiring", () => {
