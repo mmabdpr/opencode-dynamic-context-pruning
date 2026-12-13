@@ -2269,6 +2269,84 @@ test("runOutOfBandAgent stops exactly once when the lock heartbeat reports takeo
     assert.equal(storage.writes.length, 0, "a lost lock must never persist state")
 })
 
+test("runOutOfBandAgent revokes only once when a second heartbeat reports takeover", async () => {
+    const harness = agentLockTarget()
+    const storage = memoryStorage()
+    let interrupts = 0
+    let releases = 0
+    harness.session.interrupt = async () => {
+        interrupts++
+    }
+    // Hold every heartbeat in flight until two have been issued. Resolving both
+    // as not-held in the same synchronous turn queues two stop continuations,
+    // so the second one must take the already-lost guard rather than revoke,
+    // abort, and release again.
+    const pendingBeats: Array<(stillHeld: boolean) => void> = []
+    let notifyTwoBeats: () => void = () => {}
+    const twoBeats = new Promise<void>((resolve) => {
+        notifyTwoBeats = resolve
+    })
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-lost-twice",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
+                heartbeat() {
+                    return new Promise<boolean>((resolve) => {
+                        pendingBeats.push(resolve)
+                        if (pendingBeats.length >= 2) {
+                            notifyTwoBeats()
+                        }
+                    })
+                },
+                renew: async () => true,
+                async release() {
+                    releases++
+                },
+            }
+        },
+    }
+
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock,
+        lockHeartbeatIntervalMs: 1,
+        storage: storage.storage,
+    })
+
+    await harness.firstPrompt
+    await twoBeats
+    for (const resolve of pendingBeats.splice(0)) {
+        resolve(false)
+    }
+    harness.resolveWait()
+    const result = await run
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(result.rounds, 1)
+    assert.equal(interrupts, 1)
+    assert.equal(releases, 1)
+    assert.equal(storage.writes.length, 0, "a lost lock must never persist state")
+})
+
 test("keeps the run alive while the lock heartbeat stays held", async () => {
     const harness = agentLockTarget()
     let beats = 0
