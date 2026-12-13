@@ -3,9 +3,19 @@ import test from "node:test"
 import type { PluginConfig } from "../lib/config"
 import { createCompressMessageDescriptor } from "../lib/compress/message"
 import {
+    allocateBlockId,
+    allocateRunId,
+    applyCompressionState,
+    attachCompressionDuration,
+    trimOptionalInstruction,
+    wrapCompressedSummary,
+} from "../lib/compress/state"
+import {
     createSessionState,
+    resolveWorkspaceRoot,
     type StorageIo,
     type StorageOptions,
+    type WorkspaceRoots,
     type WithParts,
 } from "../lib/state"
 
@@ -140,7 +150,9 @@ interface MemoryStorage {
     writes: string[]
 }
 
-function memoryStorage(baseDir = "/mem/dcp-message"): MemoryStorage {
+const FIXED_NOW = 1_700_000_000_000
+
+function memoryStorage(overrides: Partial<StorageOptions> = {}): MemoryStorage {
     const files = new Map<string, string>()
     const dirs = new Set<string>()
     const reads: string[] = []
@@ -167,10 +179,21 @@ function memoryStorage(baseDir = "/mem/dcp-message"): MemoryStorage {
                 .filter((file) => file.startsWith(`${path}/`))
                 .map((file) => file.slice(path.length + 1)),
     }
-    return { storage: { baseDir, io }, files, dirs, reads, writes }
+    return {
+        storage: {
+            baseDir: "/mem/dcp-message",
+            io,
+            now: () => FIXED_NOW,
+            ...overrides,
+        },
+        files,
+        dirs,
+        reads,
+        writes,
+    }
 }
 
-function fakePrompts() {
+function fakePrompts(compressMessage: string | undefined = "Fake message prompt") {
     const calls = { reload: 0, runtime: 0 }
     const prompts = {
         reload() {
@@ -178,7 +201,7 @@ function fakePrompts() {
         },
         getRuntimePrompts() {
             calls.runtime += 1
-            return { compressMessage: "Fake message prompt", compressRange: "" }
+            return { compressMessage, compressRange: "" }
         },
     }
     return { prompts: prompts as any, calls }
@@ -204,11 +227,18 @@ function fakeLogger() {
     return { logger: logger as any, entries }
 }
 
-function createHarness(sessionID: string) {
+interface HarnessOptions {
+    compressMessage?: string
+    workspace?: WorkspaceRoots
+}
+
+function createHarness(sessionID: string, options: HarnessOptions = {}) {
     const rawMessages = buildMessages(sessionID)
     const state = createSessionState()
-    const memory = memoryStorage()
-    const prompts = fakePrompts()
+    const memory = memoryStorage(
+        options.workspace ? { baseDir: undefined, workspace: options.workspace } : {},
+    )
+    const prompts = fakePrompts(options.compressMessage)
     const logger = fakeLogger()
     const progress: unknown[] = []
     const asked: unknown[] = []
@@ -230,6 +260,7 @@ function createHarness(sessionID: string) {
             return rawMessages
         },
         storage: memory.storage,
+        now: () => FIXED_NOW,
     } as any
 
     const descriptor = createCompressMessageDescriptor(ctx)
@@ -333,6 +364,7 @@ test("message descriptor executes a batch through injected prompts, progress and
         assert.equal(block.mode, "message")
         assert.equal(block.batchTopic, "Batch stale notes")
         assert.equal(block.compressMessageId, "msg-compress-message")
+        assert.equal(block.createdAt, FIXED_NOW)
         // The tool context `id` is persisted as the compression call ID.
         assert.equal(block.compressCallId, "call-compress-message")
     }
@@ -346,6 +378,48 @@ test("message descriptor executes a batch through injected prompts, progress and
     assert.equal(persisted.prune.messages.nextRunId, 2)
     assert.deepEqual(Object.keys(persisted.prune.messages.blocksById), ["1", "2"])
     assert.deepEqual(persisted.prune.messages.activeBlockIds, [1, 2])
+    assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
+    // Both serialized blocks must retain the call ID; dropping it in
+    // persistence must fail this assertion.
+    assert.equal(persisted.prune.messages.blocksById["1"].compressCallId, "call-compress-message")
+    assert.equal(persisted.prune.messages.blocksById["2"].compressCallId, "call-compress-message")
+})
+
+test("message descriptor persists through the workspace directory when ORIGIN is undefined", async () => {
+    const workspace: WorkspaceRoots = {
+        ORIGIN: undefined,
+        directory: "/mem/dcp-origin-fallback",
+    }
+    const h = createHarness("ses_message_descriptor_origin_fallback", { workspace })
+
+    await h.execute(
+        [
+            {
+                messageId: "m0002",
+                topic: "Origin fallback",
+                summary: "Captured the workspace-directory fallback behavior.",
+            },
+        ],
+        "Origin fallback",
+    )
+
+    const statePath = `/mem/dcp-origin-fallback/${h.sessionID}.json`
+    assert.deepEqual(h.memory.writes, [statePath])
+    const persisted = JSON.parse(h.memory.files.get(statePath) ?? "")
+    assert.equal(persisted.prune.messages.blocksById["1"].compressCallId, "call-compress-message")
+    assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
+})
+
+test("descriptor treats an empty runtime instruction as absent", () => {
+    const trimmed = createHarness("ses_message_descriptor_trimmed_instruction", {
+        compressMessage: "   ",
+    })
+    assert.match(trimmed.descriptor.description, /^\nTHE FORMAT OF COMPRESS/)
+    assert.equal(trimmed.descriptor.description.startsWith("\nTHE FORMAT"), true)
+
+    assert.equal(trimOptionalInstruction(undefined), undefined)
+    assert.equal(trimOptionalInstruction("   "), undefined)
+    assert.equal(trimOptionalInstruction("  keep this  "), "keep this")
 })
 
 test("message descriptor reports skipped issues alongside a processed batch", async () => {
@@ -396,4 +470,173 @@ test("message descriptor rejects a batch with no resolvable plans", async () => 
 
     assert.equal(h.state.prune.messages.blocksById.size, 0)
     assert.equal(h.memory.writes.length, 0)
+})
+
+test("compression-state primitives normalize counters, durations and empty summaries", () => {
+    const state = createSessionState()
+    state.prune.messages.nextBlockId = 0
+    state.prune.messages.nextRunId = 1.5
+
+    assert.equal(allocateBlockId(state), 1)
+    assert.equal(state.prune.messages.nextBlockId, 2)
+    assert.equal(allocateRunId(state), 1)
+    assert.equal(state.prune.messages.nextRunId, 2)
+
+    state.prune.messages.nextBlockId = 4
+    assert.equal(allocateBlockId(state), 4)
+    assert.equal(state.prune.messages.nextBlockId, 5)
+
+    assert.equal(attachCompressionDuration(state.prune.messages, "message", "call", Number.NaN), 0)
+    const emptySummary = wrapCompressedSummary(3, "   ")
+    assert.match(emptySummary, /^\[Compressed conversation section\]\n/)
+    assert.doesNotMatch(emptySummary, /undefined/)
+})
+
+test("compression-state apply handles consumed blocks, gaps and fixed clocks", () => {
+    const state = createSessionState()
+    const messages = state.prune.messages
+    const baseBlock = {
+        active: true,
+        deactivatedByUser: false,
+        compressedTokens: 0,
+        summaryTokens: 1,
+        durationMs: 0,
+        mode: "range",
+        topic: "old",
+        batchTopic: "old",
+        startId: "m0001",
+        endId: "m0001",
+        compressMessageId: "msg-old",
+        compressCallId: "call-old",
+        includedBlockIds: [],
+        consumedBlockIds: [],
+        parentBlockIds: [],
+        directMessageIds: [],
+        directToolIds: [],
+        createdAt: 1,
+        summary: "old",
+    }
+    messages.blocksById.set(1, {
+        ...baseBlock,
+        blockId: 1,
+        anchorMessageId: "msg-a",
+        effectiveMessageIds: ["msg-a", "msg-b", "msg-ghost"],
+        effectiveToolIds: ["tool-a"],
+    } as any)
+    messages.blocksById.set(4, {
+        ...baseBlock,
+        blockId: 4,
+        anchorMessageId: "msg-x",
+        effectiveMessageIds: [],
+        effectiveToolIds: [],
+    } as any)
+    messages.blocksById.set(3, {
+        ...baseBlock,
+        blockId: 3,
+        active: false,
+        anchorMessageId: "msg-a",
+        effectiveMessageIds: [],
+        effectiveToolIds: [],
+    } as any)
+    messages.blocksById.set(6, {
+        ...baseBlock,
+        blockId: 6,
+        anchorMessageId: "msg-other",
+        effectiveMessageIds: [],
+        effectiveToolIds: [],
+    } as any)
+    messages.byMessageId.set("msg-a", {
+        tokenCount: 10,
+        allBlockIds: [1, 2],
+        activeBlockIds: [1, 2],
+    })
+    messages.byMessageId.set("msg-b", {
+        tokenCount: 5,
+        allBlockIds: [],
+        activeBlockIds: [],
+    })
+    messages.activeBlockIds.add(1)
+    messages.activeBlockIds.add(3)
+    messages.activeBlockIds.add(42)
+    messages.activeByAnchorMessageId.set("msg-a", 1)
+    messages.activeByAnchorMessageId.set("msg-x", 42)
+    messages.activeByAnchorMessageId.set("msg-other", 6)
+
+    const selection = {
+        startReference: { kind: "message", rawIndex: 0 },
+        endReference: { kind: "message", rawIndex: 1 },
+        messageIds: ["msg-a"],
+        messageTokenById: new Map([["msg-a", 10]]),
+        toolIds: ["tool-a"],
+        requiredBlockIds: [1],
+    }
+
+    const result = applyCompressionState(
+        state,
+        {
+            topic: "new",
+            batchTopic: "batch",
+            startId: "m0001",
+            endId: "m0002",
+            mode: "range",
+            runId: 2,
+            compressMessageId: "msg-new",
+            compressCallId: "call-new",
+            summaryTokens: 7,
+            now: () => FIXED_NOW,
+        },
+        selection as any,
+        "msg-a",
+        2,
+        "summary",
+        [1, 4, 6, 99],
+    )
+
+    const block = messages.blocksById.get(2)!
+    assert.equal(block.createdAt, FIXED_NOW)
+    assert.deepEqual(block.consumedBlockIds, [1, 4, 6, 99])
+    assert.equal(messages.blocksById.get(1)!.active, false)
+    assert.equal(messages.blocksById.get(1)!.deactivatedAt, FIXED_NOW)
+    assert.deepEqual(messages.blocksById.get(1)!.parentBlockIds, [2])
+    assert.equal(messages.activeByAnchorMessageId.get("msg-a"), 2)
+    assert.equal(messages.activeByAnchorMessageId.has("msg-x"), true)
+    assert.equal(messages.activeByAnchorMessageId.has("msg-other"), false)
+    assert.equal(messages.activeBlockIds.has(42), true)
+    assert.deepEqual(messages.byMessageId.get("msg-a")!.activeBlockIds, [2])
+    assert.deepEqual(messages.byMessageId.get("msg-b")!.allBlockIds, [2])
+    assert.deepEqual(messages.byMessageId.get("msg-b")!.activeBlockIds, [2])
+    assert.ok(result.newlyCompressedMessageIds.includes("msg-b"))
+    assert.equal(result.newlyCompressedMessageIds.includes("msg-a"), false)
+
+    const second = applyCompressionState(
+        state,
+        {
+            topic: "newer",
+            batchTopic: "batch",
+            startId: "m0001",
+            endId: "m0002",
+            mode: "range",
+            runId: 3,
+            compressMessageId: "msg-newer",
+            compressCallId: "call-newer",
+            summaryTokens: 7,
+        },
+        { ...selection, messageIds: ["msg-a", "msg-new"] } as any,
+        "msg-a",
+        2,
+        "summary",
+        [],
+    )
+    assert.equal(second.compressedTokens, 0)
+    assert.deepEqual(messages.byMessageId.get("msg-a")!.allBlockIds, [1, 2])
+})
+
+test("resolveWorkspaceRoot prefers a non-empty ORIGIN and falls back to directory", () => {
+    assert.equal(
+        resolveWorkspaceRoot({ ORIGIN: "  /origin  ", directory: "/directory" }),
+        "/origin",
+    )
+    assert.equal(resolveWorkspaceRoot({ ORIGIN: "   ", directory: " /directory " }), "/directory")
+    assert.equal(resolveWorkspaceRoot({}), undefined)
+    assert.equal(resolveWorkspaceRoot(undefined), undefined)
 })

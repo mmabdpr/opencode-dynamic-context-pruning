@@ -23,6 +23,7 @@ import {
     allocateBlockId,
     allocateRunId,
     applyCompressionState,
+    trimOptionalInstruction,
     wrapCompressedSummary,
 } from "./state"
 import type { CompressRangeToolArgs } from "./types"
@@ -74,7 +75,12 @@ export function createCompressRangeDescriptor(
 
     return {
         name: "compress",
-        description: runtimePrompts.compressRange + rangeFormat(ctx.state.idFormat),
+        description: [
+            trimOptionalInstruction(runtimePrompts.compressRange),
+            rangeFormat(ctx.state.idFormat),
+        ]
+            .filter((part): part is string => Boolean(part))
+            .join(""),
         input: buildSchema(ctx.state.idFormat),
         async execute(args, toolCtx) {
             const input = args as CompressRangeToolArgs
@@ -221,6 +227,7 @@ export function createCompressRangeDescriptor(
                         compressMessageId: toolCtx.messageID,
                         compressCallId: callId,
                         summaryTokens,
+                        now: workingCtx.now,
                     },
                     preparedPlan.selection,
                     preparedPlan.anchorMessageId,

@@ -49,6 +49,15 @@ export function attachCompressionDuration(
     return updates
 }
 
+/**
+ * Prompt overrides may be empty or whitespace-only. Treat that as an absent
+ * instruction so a descriptor never forwards `""` as if it were user text.
+ */
+export function trimOptionalInstruction(value: string | undefined): string | undefined {
+    const trimmed = value?.trim()
+    return trimmed ? trimmed : undefined
+}
+
 export function wrapCompressedSummary(
     blockId: number,
     summary: string,
@@ -112,7 +121,8 @@ export function applyCompressionState(
         }
     }
 
-    const createdAt = Date.now()
+    const now = input.now ?? Date.now
+    const createdAt = now()
     const block: CompressionBlock = {
         blockId,
         runId: input.runId,
@@ -144,7 +154,7 @@ export function applyCompressionState(
     messagesState.activeBlockIds.add(blockId)
     messagesState.activeByAnchorMessageId.set(anchorMessageId, blockId)
 
-    const deactivatedAt = Date.now()
+    const deactivatedAt = now()
     for (const consumedBlockId of consumed) {
         const consumedBlock = messagesState.blocksById.get(consumedBlockId)
         if (!consumedBlock || !consumedBlock.active) {

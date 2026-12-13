@@ -10,6 +10,7 @@ import {
     allocateBlockId,
     allocateRunId,
     applyCompressionState,
+    trimOptionalInstruction,
     wrapCompressedSummary,
 } from "./state"
 import type { CompressMessageToolArgs } from "./types"
@@ -59,7 +60,12 @@ export function createCompressMessageDescriptor(
 
     return {
         name: "compress",
-        description: runtimePrompts.compressMessage + messageFormat(ctx.state.idFormat),
+        description: [
+            trimOptionalInstruction(runtimePrompts.compressMessage),
+            messageFormat(ctx.state.idFormat),
+        ]
+            .filter((part): part is string => Boolean(part))
+            .join(""),
         input: buildSchema(ctx.state.idFormat),
         async execute(args, toolCtx) {
             const input = args as CompressMessageToolArgs
@@ -139,6 +145,7 @@ export function createCompressMessageDescriptor(
                         compressMessageId: toolCtx.messageID,
                         compressCallId: callId,
                         summaryTokens,
+                        now: ctx.now,
                     },
                     plan.selection,
                     plan.anchorMessageId,

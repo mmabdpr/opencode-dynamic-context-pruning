@@ -1,21 +1,21 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { join } from "node:path"
-import { tmpdir } from "node:os"
-import { mkdirSync } from "node:fs"
 import { createCompressRangeTool } from "../lib/tools/legacy-tools"
-import { createSessionState, type WithParts } from "../lib/state"
+import {
+    createSessionState,
+    type StorageIo,
+    type StorageOptions,
+    type WithParts,
+} from "../lib/state"
 import type { PluginConfig } from "../lib/config"
-import { Logger } from "../lib/logger"
 
-const testDataHome = join(tmpdir(), `opencode-dcp-tests-${process.pid}`)
-const testConfigHome = join(tmpdir(), `opencode-dcp-config-tests-${process.pid}`)
+/**
+ * Unit-only range-mode suites. Persistence, logging, prompts, the session SDK
+ * and the clock are injected, so these tests never touch the real filesystem,
+ * XDG directories, the home directory or the prompt store.
+ */
 
-process.env.XDG_DATA_HOME = testDataHome
-process.env.XDG_CONFIG_HOME = testConfigHome
-
-mkdirSync(testDataHome, { recursive: true })
-mkdirSync(testConfigHome, { recursive: true })
+const FIXED_NOW = 1_700_000_000_000
 
 function buildConfig(): PluginConfig {
     return {
@@ -124,63 +124,195 @@ function buildMessages(sessionID: string): WithParts[] {
     ]
 }
 
-test("compress range rebuilds subagent message refs after session state was reset", async () => {
-    const sessionID = `ses_subagent_compress_${Date.now()}`
-    const rawMessages = buildMessages(sessionID)
-    const state = createSessionState()
-    state.sessionId = "ses_other"
-    state.messageIds.byRawId.set("other-message", "m0001")
-    state.messageIds.byRef.set("m0001", "other-message")
-    state.messageIds.nextRef = 2
+interface MemoryStorage {
+    storage: StorageOptions
+    files: Map<string, string>
+    dirs: Set<string>
+    reads: string[]
+    writes: string[]
+}
 
-    const logger = new Logger(false)
+function memoryStorage(overrides: Partial<StorageOptions> = {}): MemoryStorage {
+    const files = new Map<string, string>()
+    const dirs = new Set<string>()
+    const reads: string[] = []
+    const writes: string[] = []
+    const io: StorageIo = {
+        existsSync: (path) => files.has(path) || dirs.has(path),
+        mkdir: async (path) => {
+            dirs.add(path)
+        },
+        readFile: async (path) => {
+            const content = files.get(path)
+            if (content === undefined) {
+                throw new Error(`ENOENT: ${path}`)
+            }
+            reads.push(path)
+            return content
+        },
+        writeFile: async (path, content) => {
+            writes.push(path)
+            files.set(path, content)
+        },
+        readdir: async (path) =>
+            [...files.keys()]
+                .filter((file) => file.startsWith(`${path}/`))
+                .map((file) => file.slice(path.length + 1)),
+    }
+    return {
+        storage: {
+            baseDir: "/mem/dcp-range",
+            io,
+            now: () => FIXED_NOW,
+            ...overrides,
+        },
+        files,
+        dirs,
+        reads,
+        writes,
+    }
+}
+
+function fakeLogger() {
+    const entries: Array<{ level: string; message: string; extra?: unknown }> = []
+    const logger = {
+        info(message: string, extra?: unknown) {
+            entries.push({ level: "info", message, extra })
+        },
+        debug(message: string, extra?: unknown) {
+            entries.push({ level: "debug", message, extra })
+        },
+        warn(message: string, extra?: unknown) {
+            entries.push({ level: "warn", message, extra })
+        },
+        error(message: string, extra?: unknown) {
+            entries.push({ level: "error", message, extra })
+        },
+        async saveContext() {},
+    }
+    return { logger: logger as any, entries }
+}
+
+function fakePrompts(compressRange: string = "") {
+    const prompts = {
+        reload() {},
+        getRuntimePrompts() {
+            return { compressRange, compressMessage: "" }
+        },
+    }
+    return { prompts: prompts as any }
+}
+
+interface HarnessOptions {
+    config?: PluginConfig
+    parentID?: string | null
+    showToast?: (input: { body: { message: string } }) => Promise<void>
+    compressRange?: string
+    storage?: StorageOptions
+    assertOwnership?: () => void
+}
+
+function createHarness(sessionID: string, rawMessages: WithParts[], options: HarnessOptions = {}) {
+    const state = createSessionState()
+    const memory = options.storage
+        ? {
+              storage: options.storage,
+              files: new Map<string, string>(),
+              dirs: new Set<string>(),
+              reads: [],
+              writes: [],
+          }
+        : memoryStorage()
+    const logger = fakeLogger()
+    const prompts = fakePrompts(options.compressRange)
+    const metadataCalls: unknown[] = []
+    const askCalls: unknown[] = []
+
+    const client: any = {
+        session: {
+            messages: async () => ({ data: rawMessages }),
+            get: async () => ({ data: { parentID: options.parentID ?? null } }),
+        },
+    }
+    if (options.showToast) {
+        client.tui = { showToast: options.showToast }
+    }
+
     const tool = createCompressRangeTool({
-        client: {
-            session: {
-                messages: async () => ({ data: rawMessages }),
-                get: async () => ({ data: { parentID: "ses_parent" } }),
-            },
-        },
+        client,
         state,
-        logger,
-        config: buildConfig(),
-        prompts: {
-            reload() {},
-            getRuntimePrompts() {
-                return { compressRange: "", compressMessage: "" }
-            },
-        },
+        logger: logger.logger,
+        config: options.config ?? buildConfig(),
+        prompts: prompts.prompts,
+        storage: memory.storage,
+        now: () => FIXED_NOW,
+        assertOwnership: options.assertOwnership,
     } as any)
 
-    const result = await tool.execute(
-        {
-            topic: "Subagent race fix",
-            content: [
-                {
-                    startId: "m0001",
-                    endId: "m0002",
-                    summary: "Captured the initial investigation and follow-up request.",
-                },
-            ],
-        },
-        {
-            ask: async () => {},
-            metadata: () => {},
+    const execute = (
+        content: Array<{ startId: string; endId: string; summary: string }>,
+        topic: string,
+        context: { messageID?: string; callID?: string } = {},
+    ) =>
+        tool.execute({ topic, content }, {
             sessionID,
-            messageID: "msg-compress",
-        },
+            agent: "build",
+            messageID: context.messageID ?? "msg-compress-range",
+            callID: context.callID ?? "call-compress-range",
+            metadata: (update: unknown) => {
+                metadataCalls.push(update)
+            },
+            ask: async (input: unknown) => {
+                askCalls.push(input)
+            },
+        } as any)
+
+    return {
+        tool,
+        execute,
+        state,
+        memory,
+        logger,
+        metadataCalls,
+        askCalls,
+        sessionID,
+    }
+}
+
+test("compress range rebuilds subagent message refs after session state was reset", async () => {
+    const sessionID = "ses_subagent_compress"
+    const rawMessages = buildMessages(sessionID)
+    const h = createHarness(sessionID, rawMessages, { parentID: "ses_parent" })
+    h.state.sessionId = "ses_other"
+    h.state.messageIds.byRawId.set("other-message", "m0001")
+    h.state.messageIds.byRef.set("m0001", "other-message")
+    h.state.messageIds.nextRef = 2
+
+    const result = await h.execute(
+        [
+            {
+                startId: "m0001",
+                endId: "m0002",
+                summary: "Captured the initial investigation and follow-up request.",
+            },
+        ],
+        "Subagent race fix",
     )
 
     assert.equal(result, "Compressed 2 messages into [Compressed conversation section].")
-    assert.equal(state.sessionId, sessionID)
-    assert.equal(state.isSubAgent, true)
-    assert.equal(state.messageIds.byRef.get("m0001"), "msg-assistant-1")
-    assert.equal(state.messageIds.byRef.get("m0002"), "msg-user-2")
-    assert.equal(state.prune.messages.blocksById.size, 1)
+    assert.equal(h.state.sessionId, sessionID)
+    assert.equal(h.state.isSubAgent, true)
+    assert.equal(h.state.messageIds.byRef.get("m0001"), "msg-assistant-1")
+    assert.equal(h.state.messageIds.byRef.get("m0002"), "msg-user-2")
+    assert.equal(h.state.prune.messages.blocksById.size, 1)
+    const block = Array.from(h.state.prune.messages.blocksById.values())[0]
+    assert.equal(block?.createdAt, FIXED_NOW)
+    const persisted = JSON.parse(h.memory.files.get(`/mem/dcp-range/${sessionID}.json`) ?? "")
+    assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
 })
 
 test("compress range mode appends protected prompt info", async () => {
-    const sessionID = `ses_range_protect_tag_${Date.now()}`
+    const sessionID = "ses_range_protect_tag"
     const rawMessages: WithParts[] = [
         {
             info: {
@@ -214,49 +346,22 @@ test("compress range mode appends protected prompt info", async () => {
             parts: [textPart("msg-assistant-1", sessionID, "part-assistant-1", "I checked it")],
         },
     ]
-
-    const state = createSessionState()
-    const logger = new Logger(false)
     const config = buildConfig()
     config.compress.protectTags = true
-    const tool = createCompressRangeTool({
-        client: {
-            session: {
-                messages: async () => ({ data: rawMessages }),
-                get: async () => ({ data: { parentID: null } }),
-            },
-        },
-        state,
-        logger,
-        config,
-        prompts: {
-            reload() {},
-            getRuntimePrompts() {
-                return { compressRange: "", compressMessage: "" }
-            },
-        },
-    } as any)
+    const h = createHarness(sessionID, rawMessages, { config })
 
-    await tool.execute(
-        {
-            topic: "Protected range",
-            content: [
-                {
-                    startId: "m0001",
-                    endId: "m0002",
-                    summary: "Captured release investigation.",
-                },
-            ],
-        },
-        {
-            ask: async () => {},
-            metadata: () => {},
-            sessionID,
-            messageID: "msg-compress-range-protect-tag",
-        },
+    await h.execute(
+        [
+            {
+                startId: "m0001",
+                endId: "m0002",
+                summary: "Captured release investigation.",
+            },
+        ],
+        "Protected range",
     )
 
-    const block = Array.from(state.prune.messages.blocksById.values())[0]
+    const block = Array.from(h.state.prune.messages.blocksById.values())[0]
     assert.match(
         block?.summary || "",
         /The following protected prompt information was included in this conversation verbatim:/,
@@ -265,64 +370,38 @@ test("compress range mode appends protected prompt info", async () => {
 })
 
 test("compress range mode batches multiple ranges into one notification", async () => {
-    const sessionID = `ses_range_compress_batch_${Date.now()}`
+    const sessionID = "ses_range_compress_batch"
     const rawMessages = buildMessages(sessionID)
-    const state = createSessionState()
-    const logger = new Logger(false)
     const config = buildConfig()
     config.pruneNotification = "detailed"
     config.pruneNotificationType = "toast"
-
     const toastCalls: string[] = []
-    const tool = createCompressRangeTool({
-        client: {
-            session: {
-                messages: async () => ({ data: rawMessages }),
-                get: async () => ({ data: { parentID: "ses_parent" } }),
-            },
-            tui: {
-                showToast: async ({ body }: { body: { message: string } }) => {
-                    toastCalls.push(body.message)
-                },
-            },
-        },
-        state,
-        logger,
+    const h = createHarness(sessionID, rawMessages, {
         config,
-        prompts: {
-            reload() {},
-            getRuntimePrompts() {
-                return { compressRange: "", compressMessage: "" }
-            },
+        parentID: "ses_parent",
+        showToast: async ({ body }) => {
+            toastCalls.push(body.message)
         },
-    } as any)
+    })
 
-    const result = await tool.execute(
-        {
-            topic: "Batch stale notes",
-            content: [
-                {
-                    startId: "m0001",
-                    endId: "m0001",
-                    summary: "Captured the initial assistant investigation.",
-                },
-                {
-                    startId: "m0002",
-                    endId: "m0002",
-                    summary: "Captured the follow-up user request.",
-                },
-            ],
-        },
-        {
-            ask: async () => {},
-            metadata: () => {},
-            sessionID,
-            messageID: "msg-compress-range-batch",
-        },
+    const result = await h.execute(
+        [
+            {
+                startId: "m0001",
+                endId: "m0001",
+                summary: "Captured the initial assistant investigation.",
+            },
+            {
+                startId: "m0002",
+                endId: "m0002",
+                summary: "Captured the follow-up user request.",
+            },
+        ],
+        "Batch stale notes",
     )
 
     assert.equal(result, "Compressed 2 messages into [Compressed conversation section].")
-    assert.equal(state.prune.messages.blocksById.size, 2)
+    assert.equal(h.state.prune.messages.blocksById.size, 2)
     assert.equal(toastCalls.length, 1)
     assert.match(toastCalls[0] || "", /▣ DCP \| -[^,\n]+ removed, \+[^\s\n]+ summary/)
     assert.match(toastCalls[0] || "", /Compression #1/)
@@ -332,60 +411,35 @@ test("compress range mode batches multiple ranges into one notification", async 
 })
 
 test("compress range mode rejects overlapping batched ranges", async () => {
-    const sessionID = `ses_range_compress_overlap_${Date.now()}`
+    const sessionID = "ses_range_compress_overlap"
     const rawMessages = buildMessages(sessionID)
-    const state = createSessionState()
-    const logger = new Logger(false)
-    const tool = createCompressRangeTool({
-        client: {
-            session: {
-                messages: async () => ({ data: rawMessages }),
-                get: async () => ({ data: { parentID: "ses_parent" } }),
-            },
-        },
-        state,
-        logger,
-        config: buildConfig(),
-        prompts: {
-            reload() {},
-            getRuntimePrompts() {
-                return { compressRange: "", compressMessage: "" }
-            },
-        },
-    } as any)
+    const h = createHarness(sessionID, rawMessages, { parentID: "ses_parent" })
 
     await assert.rejects(
-        tool.execute(
-            {
-                topic: "Overlapping ranges",
-                content: [
-                    {
-                        startId: "m0001",
-                        endId: "m0002",
-                        summary: "Captured the initial investigation and follow-up request.",
-                    },
-                    {
-                        startId: "m0002",
-                        endId: "m0002",
-                        summary: "Captured the follow-up request again.",
-                    },
-                ],
-            },
-            {
-                ask: async () => {},
-                metadata: () => {},
-                sessionID,
-                messageID: "msg-compress-range-overlap",
-            },
+        h.execute(
+            [
+                {
+                    startId: "m0001",
+                    endId: "m0002",
+                    summary: "Captured the initial investigation and follow-up request.",
+                },
+                {
+                    startId: "m0002",
+                    endId: "m0002",
+                    summary: "Captured the follow-up request again.",
+                },
+            ],
+            "Overlapping ranges",
         ),
         /Overlapping ranges cannot be compressed in the same batch/,
     )
 
-    assert.equal(state.prune.messages.blocksById.size, 0)
+    assert.equal(h.state.prune.messages.blocksById.size, 0)
+    assert.deepEqual(h.memory.writes, [])
 })
 
 test("compress range rejects a summary larger than the content it replaces", async () => {
-    const sessionID = `ses_range_summary_guard_${Date.now()}`
+    const sessionID = "ses_range_summary_guard"
     const rawMessages = buildMessages(sessionID)
     rawMessages[0]!.parts[0] = textPart(
         "msg-subagent-prompt",
@@ -399,46 +453,101 @@ test("compress range rejects a summary larger than the content it replaces", asy
         "part-2",
         "word ".repeat(2000),
     )
-    const state = createSessionState()
-    const logger = new Logger(false)
-    const tool = createCompressRangeTool({
-        client: {
-            session: {
-                messages: async () => ({ data: rawMessages }),
-                get: async () => ({ data: { parentID: "ses_parent" } }),
-            },
-        },
-        state,
-        logger,
-        config: buildConfig(),
-        prompts: {
-            reload() {},
-            getRuntimePrompts() {
-                return { compressRange: "", compressMessage: "" }
-            },
-        },
-    } as any)
+    const h = createHarness(sessionID, rawMessages, { parentID: "ses_parent" })
 
     await assert.rejects(
-        tool.execute(
-            {
-                topic: "Oversized summary",
-                content: [
-                    {
-                        startId: "m0001",
-                        endId: "m0002",
-                        summary: "word ".repeat(10000),
-                    },
-                ],
-            },
-            {
-                ask: async () => {},
-                metadata: () => {},
-                sessionID,
-                messageID: "msg-compress-summary-guard",
-            },
+        h.execute(
+            [
+                {
+                    startId: "m0001",
+                    endId: "m0002",
+                    summary: "word ".repeat(10000),
+                },
+            ],
+            "Oversized summary",
+            { messageID: "msg-compress-summary-guard" },
         ),
         /summary is too large/,
     )
-    assert.equal(state.prune.messages.blocksById.size, 0)
+    assert.equal(h.state.prune.messages.blocksById.size, 0)
+    assert.deepEqual(h.memory.writes, [])
+})
+
+test("compress range replaces an active block with a token-bearing summary", async () => {
+    const sessionID = "ses_range_block_replacement"
+    const rawMessages = buildMessages(sessionID)
+    const h = createHarness(sessionID, rawMessages, { parentID: "ses_parent" })
+
+    h.state.prune.messages.blocksById.set(1, {
+        blockId: 1,
+        runId: 1,
+        active: true,
+        deactivatedByUser: false,
+        compressedTokens: 10,
+        summaryTokens: 1500,
+        durationMs: 0,
+        mode: "range",
+        topic: "Seed",
+        batchTopic: "Seed",
+        startId: "m0001",
+        endId: "m0002",
+        anchorMessageId: "msg-assistant-1",
+        compressMessageId: "msg-seed",
+        compressCallId: "call-seed",
+        includedBlockIds: [],
+        consumedBlockIds: [],
+        parentBlockIds: [],
+        directMessageIds: [],
+        directToolIds: [],
+        effectiveMessageIds: ["msg-assistant-1"],
+        effectiveToolIds: [],
+        createdAt: 1,
+        summary: "Seed summary",
+    })
+    h.state.prune.messages.activeBlockIds.add(1)
+    h.state.prune.messages.activeByAnchorMessageId.set("msg-assistant-1", 1)
+    h.state.prune.messages.nextBlockId = 2
+    h.state.sessionId = sessionID
+
+    const result = await h.execute(
+        [{ startId: "b1", endId: "b1", summary: "Replacement summary." }],
+        "Block replacement",
+        { messageID: "msg-compress-block-replacement" },
+    )
+
+    assert.equal(result, "Compressed 1 messages into [Compressed conversation section].")
+    const replacement = h.state.prune.messages.blocksById.get(2)
+    assert.deepEqual(replacement?.consumedBlockIds, [1])
+    assert.equal(h.state.prune.messages.blocksById.get(1)?.active, false)
+    const persisted = JSON.parse(h.memory.files.get(`/mem/dcp-range/${sessionID}.json`) ?? "")
+    assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
+})
+
+test("compress range publishes a staged clone only after ownership checks", async () => {
+    const sessionID = "ses_range_staged_publish"
+    const rawMessages = buildMessages(sessionID)
+    let ownershipChecks = 0
+    const h = createHarness(sessionID, rawMessages, {
+        parentID: "ses_parent",
+        assertOwnership: () => {
+            ownershipChecks += 1
+        },
+    })
+
+    const result = await h.execute(
+        [
+            {
+                startId: "m0001",
+                endId: "m0001",
+                summary: "Captured the staged assistant investigation.",
+            },
+        ],
+        "Staged publish",
+    )
+
+    assert.equal(result, "Compressed 1 messages into [Compressed conversation section].")
+    assert.ok(ownershipChecks >= 2)
+    assert.equal(h.state.prune.messages.blocksById.size, 1)
+    const persisted = JSON.parse(h.memory.files.get(`/mem/dcp-range/${sessionID}.json`) ?? "")
+    assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
 })
