@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Plugin } from "@opencode/plugin/tui"
 import entry from "../tui"
+import type { ConfigOptions } from "../lib/config"
 
 /**
  * Entry-level contract suite. The fake TUI context registers the slot and
@@ -11,11 +12,29 @@ import entry from "../tui"
 
 type DialogCall = { kind: "set"; value: unknown } | { kind: "show"; render: () => unknown }
 
+const GLOBAL_CONFIG = "/mem/home/.config/opencode/dcp.jsonc"
+
+function configSeam(data?: Record<string, unknown>): ConfigOptions {
+    const content = data === undefined ? undefined : JSON.stringify(data)
+    return {
+        env: {},
+        homeDir: "/mem/home",
+        exists: (path) => content !== undefined && path === GLOBAL_CONFIG,
+        readFile: (path) => {
+            assert.equal(path, GLOBAL_CONFIG)
+            return content ?? ""
+        },
+        writeFile: () => {},
+        mkdir: () => {},
+    }
+}
+
 function createHarness() {
     const calls = {
         status: [] as Array<{ input: unknown; options: unknown }>,
         snapshot: [] as Array<{ input: unknown; options: unknown }>,
         dialogs: [] as DialogCall[],
+        toasts: [] as unknown[],
     }
     let slot: any
     let layer: any
@@ -60,6 +79,11 @@ function createHarness() {
             router: {
                 current: () => ({ type: "session", sessionID: "ses_entry" }),
             },
+            toast: {
+                show: (value: unknown) => {
+                    calls.toasts.push(value)
+                },
+            },
             slot: (claim: any) => {
                 slot = claim
                 return () => {}
@@ -75,9 +99,13 @@ function createHarness() {
     return { ctx, calls, slot: () => slot, layer: () => layer }
 }
 
-async function boot() {
+async function boot(config: ConfigOptions = configSeam()) {
     const harness = createHarness()
-    await entry.setup(harness.ctx as unknown as Plugin.Context)
+    const setup = entry.setup as (
+        ctx: Plugin.Context,
+        options: { config: ConfigOptions },
+    ) => Promise<void>
+    await setup(harness.ctx as unknown as Plugin.Context, { config })
     return harness
 }
 
@@ -102,6 +130,20 @@ test("the V2 entry setup registers the app slot and the DCP keymap command", asy
     assert.equal(command.palette, true)
     assert.deepEqual(command.slash, { name: "dcp", arguments: true })
     assert.equal(typeof command.run, "function")
+})
+
+test("a disabled DCP config registers no slot, palette, or slash command", async () => {
+    const harness = await boot(configSeam({ enabled: false }))
+
+    assert.equal(harness.slot(), undefined)
+    assert.equal(harness.layer(), undefined)
+})
+
+test("disabled commands register no slot, palette, or slash command", async () => {
+    const harness = await boot(configSeam({ commands: { enabled: false } }))
+
+    assert.equal(harness.slot(), undefined)
+    assert.equal(harness.layer(), undefined)
 })
 
 test("the registered handler opens the panel through the V2 TUI context", async () => {

@@ -1,10 +1,16 @@
 /** @jsxImportSource @opentui/solid */
 import type { Plugin } from "@opencode/plugin/tui"
+import { getConfig, type ConfigOptions } from "../config"
 import { ContextDialog, PanelDialog, StatsDialog, StatusDialog } from "../tui/dialogs"
 import type { ViewApi, StatsReport } from "../tui/types"
 import type { analyzeContextTokens } from "../commands/context"
 import { rpc } from "./rpc"
 import { panelTheme } from "./theme"
+
+/** Overrides for the config side effects; unit tests inject a fake filesystem. */
+export interface SetupOptions {
+    config?: ConfigOptions
+}
 
 /** Results are portable JSON Schema, so the client returns untyped payloads. */
 type StatusResult = { enabled: boolean; version: string; commit: string }
@@ -16,7 +22,19 @@ type SnapshotResult = {
     stats: StatsReport
 }
 
-export async function setup(ctx: Plugin.Context) {
+export async function setup(ctx: Plugin.Context, seams: SetupOptions = {}) {
+    const config = getConfig(
+        {
+            directory: (ctx.location ?? ctx.data.location.default()).directory,
+            client: { tui: { showToast: (input) => ctx.ui.toast.show(input.body) } },
+        },
+        seams.config,
+    )
+    // The V1 TUI entry returned before registering anything when DCP or its
+    // commands were disabled. Keep that gate here: the server does not
+    // register the "dcp" command when commands are off, so a palette or slash
+    // entry would only fail with an error dialog.
+    if (!config.enabled || !config.commands.enabled) return
     const client = ctx.client.rpc(rpc)
     const options = () => ({ location: ctx.location ?? ctx.data.location.default() })
     const api: ViewApi = {
