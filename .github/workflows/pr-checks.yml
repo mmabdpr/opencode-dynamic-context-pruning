@@ -31,6 +31,9 @@ jobs:
             - name: Build
               run: npm run build
 
+            - name: Verify package
+              run: npm run verify:package
+
             - name: Test
               run: npm test
 
