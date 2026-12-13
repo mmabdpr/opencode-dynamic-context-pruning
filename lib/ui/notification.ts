@@ -17,14 +17,14 @@ export const PRUNE_REASON_LABELS: Record<PruneReason, string> = {
     extraction: "Extraction",
 }
 
-interface CompressionNotificationEntry {
+export interface CompressionNotificationEntry {
     blockId: number
     runId: number
     summary: string
     summaryTokens: number
 }
 
-function buildMinimalMessage(state: SessionState, reason: PruneReason | undefined): string {
+export function buildMinimalMessage(state: SessionState, reason: PruneReason | undefined): string {
     const reasonSuffix = reason ? ` — ${PRUNE_REASON_LABELS[reason]}` : ""
     return (
         formatStatsHeader(state.stats.totalPruneTokens, state.stats.pruneTokenCounter) +
@@ -32,7 +32,7 @@ function buildMinimalMessage(state: SessionState, reason: PruneReason | undefine
     )
 }
 
-function buildDetailedMessage(
+export function buildDetailedMessage(
     state: SessionState,
     reason: PruneReason | undefined,
     pruneToolIds: string[],
@@ -56,7 +56,7 @@ function buildDetailedMessage(
 const TOAST_BODY_MAX_LINES = 12
 const TOAST_SUMMARY_MAX_CHARS = 600
 
-function truncateToastBody(body: string, maxLines: number = TOAST_BODY_MAX_LINES): string {
+export function truncateToastBody(body: string, maxLines: number = TOAST_BODY_MAX_LINES): string {
     const lines = body.split("\n")
     if (lines.length <= maxLines) {
         return body
@@ -66,14 +66,17 @@ function truncateToastBody(body: string, maxLines: number = TOAST_BODY_MAX_LINES
     return kept.join("\n") + `\n... and ${remaining} more`
 }
 
-function truncateToastSummary(summary: string, maxChars: number = TOAST_SUMMARY_MAX_CHARS): string {
+export function truncateToastSummary(
+    summary: string,
+    maxChars: number = TOAST_SUMMARY_MAX_CHARS,
+): string {
     if (summary.length <= maxChars) {
         return summary
     }
     return summary.slice(0, maxChars - 3) + "..."
 }
 
-function truncateExtractedSection(
+export function truncateExtractedSection(
     message: string,
     maxChars: number = TOAST_SUMMARY_MAX_CHARS,
 ): string {
@@ -135,12 +138,12 @@ export async function sendUnifiedNotification(
     return true
 }
 
-function buildCompressionSummary(
+export function buildCompressionSummary(
     entries: CompressionNotificationEntry[],
     state: SessionState,
 ): string {
     if (entries.length === 1) {
-        return entries[0]?.summary ?? ""
+        return entries[0].summary
     }
 
     return entries
@@ -152,7 +155,7 @@ function buildCompressionSummary(
         .join("\n\n")
 }
 
-function getCompressionLabel(entries: CompressionNotificationEntry[]): string {
+export function getCompressionLabel(entries: CompressionNotificationEntry[]): string {
     const runId = entries[0]?.runId
     if (runId === undefined) {
         return "Compression"
@@ -161,7 +164,7 @@ function getCompressionLabel(entries: CompressionNotificationEntry[]): string {
     return `Compression #${runId}`
 }
 
-function formatCompressionMetrics(removedTokens: number, summaryTokens: number): string {
+export function formatCompressionMetrics(removedTokens: number, summaryTokens: number): string {
     const metrics = [`-${formatTokenCount(removedTokens, true)} removed`]
     if (summaryTokens > 0) {
         metrics.push(`+${formatTokenCount(summaryTokens, true)} summary`)
@@ -237,8 +240,7 @@ export async function sendCompressNotification(
     const topic =
         batchTopic ??
         (entries.length === 1
-            ? (state.prune.messages.blocksById.get(entries[0]?.blockId ?? -1)?.topic ??
-              "(unknown topic)")
+            ? (state.prune.messages.blocksById.get(entries[0].blockId)?.topic ?? "(unknown topic)")
             : "(unknown topic)")
 
     const totalActiveSummaryTkns = getActiveSummaryTokenUsage(state)
