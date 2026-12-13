@@ -7,6 +7,9 @@ import {
     loadAllSessionStats,
     loadManualModeSetting,
     loadSessionState,
+    loadSessionStateResult,
+    PersistedBaselineChangedError,
+    persistedStateToken,
     PublicationGuardTimeoutError,
     resolveStorageDirectory,
     saveManualModeSetting,
@@ -18,7 +21,12 @@ import {
     type StorageIo,
     type StorageOptions,
 } from "../lib/state/persistence"
-import { applyPersistedState, createSessionState, isEmptyPersistedState } from "../lib/state/state"
+import {
+    applyPersistedState,
+    createSessionState,
+    isEmptyPersistedState,
+    stageSessionState,
+} from "../lib/state/state"
 import {
     checkSession,
     ensureSessionInitialized,
@@ -341,6 +349,199 @@ test("loadSessionState returns null for missing, invalid and malformed files", a
 
     memory.unreadable.add(sessionFile("/mem/dcp", "ses_unreadable"))
     assert.equal(await loadSessionState("ses_unreadable", logger, options), null)
+})
+
+test("staging distinguishes a missing state file from an inconclusive probe", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const file = sessionFile("/mem/dcp", "ses_probe")
+
+    // A definitive ENOENT is the only outcome that stages an empty state.
+    assert.deepEqual(await loadSessionStateResult("ses_probe", logger, options), {
+        kind: "missing",
+    })
+
+    // A failed lookup must stay a failed read, never "missing".
+    memory.unreadable.add(file)
+    const denied = await loadSessionStateResult("ses_probe", logger, options)
+    assert.equal(denied.kind, "failed")
+    assert.deepEqual(
+        await stageSessionState({} as any, "ses_probe", logger, [], false, false, options),
+        { kind: "read-failed" },
+    )
+
+    // A lookup failure without an errno code is inconclusive too.
+    memory.unreadable.delete(file)
+    memory.failures.readFile = new Error("probe failed")
+    assert.equal((await loadSessionStateResult("ses_probe", logger, options)).kind, "failed")
+
+    // Truncated JSON stays a failed read instead of becoming an empty baseline.
+    memory.failures.readFile = undefined
+    memory.files.set(file, "{")
+    assert.equal((await loadSessionStateResult("ses_probe", logger, options)).kind, "failed")
+})
+
+test("a migration save revalidates its baseline under the publication guard", async () => {
+    const memory = memoryIo()
+    const options = await seedSession(memory, "ses_baseline", 1)
+    const file = sessionFile("/mem/dcp", "ses_baseline")
+    const loaded = await loadSessionStateResult("ses_baseline", logger, options)
+    assert.equal(loaded.kind, "loaded")
+    const token = persistedStateToken(loaded.kind === "loaded" ? loaded.state : null)
+
+    // The unchanged record accepts the migration and publishes one fresh
+    // record in a single guarded section.
+    await saveSessionState(stagedState("ses_baseline", 9), logger, undefined, {
+        ...options,
+        expectedPersistedBaseline: { token },
+    })
+    assert.equal(
+        (JSON.parse(memory.files.get(file)!) as PersistedSessionState).stats.totalPruneTokens,
+        9,
+    )
+
+    // The in-memory pending marker must not be persisted when the unchanged
+    // baseline still carries the boolean manual-mode flag.
+    const markerBaseline = await loadSessionStateResult("ses_baseline", logger, options)
+    assert.equal(markerBaseline.kind, "loaded")
+    const marker = stagedState("ses_baseline", 12)
+    marker.manualMode = "compress-pending"
+    await saveSessionState(marker, logger, undefined, {
+        ...options,
+        expectedPersistedBaseline: {
+            token: persistedStateToken(
+                markerBaseline.kind === "loaded" ? markerBaseline.state : null,
+            ),
+        },
+    })
+    const markerPersisted = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+    assert.equal(markerPersisted.manualMode, false)
+    assert.equal(markerPersisted.stats.totalPruneTokens, 12)
+
+    // Another publisher commits after the projection was staged: the stale
+    // baseline must be rejected without a temp write or rename.
+    const current = await loadSessionStateResult("ses_baseline", logger, options)
+    assert.equal(current.kind, "loaded")
+    const staleToken = persistedStateToken(current.kind === "loaded" ? current.state : null)
+    const external = JSON.stringify(
+        validPersisted({ stats: { pruneTokenCounter: 0, totalPruneTokens: 777 } }),
+    )
+    memory.files.set(file, external)
+    const writesBefore = memory.writes.length
+    const renamesBefore = memory.renames.length
+    await assert.rejects(
+        saveSessionState(stagedState("ses_baseline", 10), logger, undefined, {
+            ...options,
+            throwOnError: true,
+            expectedPersistedBaseline: { token: staleToken },
+        }),
+        (error: unknown) => {
+            assert.ok(error instanceof PersistedBaselineChangedError)
+            assert.equal(error.reason, "changed")
+            return true
+        },
+    )
+    assert.equal(memory.files.get(file), external)
+    assert.equal(memory.writes.length, writesBefore, "a stale migration must not stage a temp")
+    assert.equal(memory.renames.length, renamesBefore)
+
+    // An inconclusive re-read is refused for the same reason.
+    memory.unreadable.add(file)
+    await assert.rejects(
+        saveSessionState(stagedState("ses_baseline", 11), logger, undefined, {
+            ...options,
+            throwOnError: true,
+            expectedPersistedBaseline: { token: staleToken },
+        }),
+        (error: unknown) => {
+            assert.ok(error instanceof PersistedBaselineChangedError)
+            assert.equal(error.reason, "unreadable")
+            return true
+        },
+    )
+    assert.equal(memory.writes.length, writesBefore)
+})
+
+test("a missing baseline token and a partial adapter still revalidate the migration", async () => {
+    const memory = memoryIo()
+    const options = await seedSession(memory, "ses_baseline_missing", 1)
+    memory.files.clear()
+    memory.dirs.clear()
+
+    // `null` is the expectation for a session that was never saved.
+    assert.equal(persistedStateToken(null), null)
+    await saveSessionState(stagedState("ses_baseline_missing", 4), logger, undefined, {
+        ...options,
+        expectedPersistedBaseline: { token: null },
+    })
+    const file = sessionFile("/mem/dcp", "ses_baseline_missing")
+    assert.equal(
+        (JSON.parse(memory.files.get(file)!) as PersistedSessionState).stats.totalPruneTokens,
+        4,
+    )
+
+    // A partial adapter has no publication guard: re-read and compare right
+    // before the in-place write, and fail closed when the record moved.
+    const partial = memoryIo()
+    const partialIo: StorageIo = { ...partial.io }
+    Reflect.deleteProperty(partialIo, "renameSync")
+    Reflect.deleteProperty(partialIo, "unlink")
+    Reflect.deleteProperty(partialIo, "acquirePublicationGuard")
+    Reflect.deleteProperty(partialIo, "releasePublicationGuard")
+    const partialOptions: StorageOptions = {
+        baseDir: "/mem/dcp",
+        io: partialIo,
+        now: fixedNow,
+        throwOnError: true,
+    }
+    const partialFile = sessionFile("/mem/dcp", "ses_baseline_partial")
+    partial.files.set(
+        partialFile,
+        JSON.stringify(validPersisted({ stats: { pruneTokenCounter: 0, totalPruneTokens: 12 } })),
+    )
+    const seeded = await loadSessionStateResult("ses_baseline_partial", logger, partialOptions)
+    assert.equal(seeded.kind, "loaded")
+    const partialToken = persistedStateToken(seeded.kind === "loaded" ? seeded.state : null)
+
+    await saveSessionState(stagedState("ses_baseline_partial", 5), logger, undefined, {
+        ...partialOptions,
+        expectedPersistedBaseline: { token: partialToken },
+    })
+    assert.equal(
+        (JSON.parse(partial.files.get(partialFile)!) as PersistedSessionState).stats
+            .totalPruneTokens,
+        5,
+    )
+
+    const external = JSON.stringify(
+        validPersisted({ stats: { pruneTokenCounter: 0, totalPruneTokens: 888 } }),
+    )
+    partial.files.set(partialFile, external)
+    await assert.rejects(
+        saveSessionState(stagedState("ses_baseline_partial", 6), logger, undefined, {
+            ...partialOptions,
+            expectedPersistedBaseline: { token: partialToken },
+        }),
+        (error: unknown) => {
+            assert.ok(error instanceof PersistedBaselineChangedError)
+            assert.equal(error.reason, "changed")
+            return true
+        },
+    )
+    assert.equal(partial.files.get(partialFile), external)
+
+    partial.unreadable.add(partialFile)
+    await assert.rejects(
+        saveSessionState(stagedState("ses_baseline_partial", 7), logger, undefined, {
+            ...partialOptions,
+            expectedPersistedBaseline: { token: partialToken },
+        }),
+        (error: unknown) => {
+            assert.ok(error instanceof PersistedBaselineChangedError)
+            assert.equal(error.reason, "unreadable")
+            return true
+        },
+    )
 })
 
 test("loadSessionState filters malformed nudge anchors and dedupes the rest", async () => {
@@ -1211,7 +1412,7 @@ test("saveSessionState checks ownership before creating and before writing state
             checks += 1
         },
     })
-    assert.equal(checks, 2)
+    assert.equal(checks, 3, "entry, temp-write boundary, and commit all recheck ownership")
 
     memory.dirs.clear()
     memory.files.clear()
@@ -2760,10 +2961,12 @@ test("staged publication writes under a unique attributed temp and renames once"
     // The run id is attribution; the nonce makes the attempt unique.
     assert.equal(memory.writes[0], `${file}.tmp-run-1-11111111-1111-4111-8111-111111111111`)
     // Cancellation is observed before the temp exists, after staging, and
-    // inside the guard; the ownership fence runs inside the guard too.
+    // inside the guard; the ownership fence runs inside the guard and again
+    // at the temp-write boundary.
     assert.deepEqual(events, [
         "fence",
         "abort",
+        "fence",
         "abort",
         "write",
         "abort",
@@ -2919,12 +3122,34 @@ test("losing ownership while staging is pending never renames", async () => {
     releaseWrite.resolve()
     await assert.rejects(savePromise, /ownership lost/)
 
-    assert.equal(checks, 2)
+    assert.equal(checks, 3)
     assert.equal(memory.renames.length, 1)
     assert.deepEqual(memory.unlinks, [memory.writes[1]])
     assert.equal(memory.files.has(memory.writes[1]), false)
     assert.equal(memory.files.get(file), before)
     assert.equal(memory.guards.size, 0)
+})
+
+test("a revoked run writes no temp file before the commit fence can refuse it", async () => {
+    const memory = memoryIo()
+    let checks = 0
+    await assert.rejects(
+        saveSessionState(stagedState("ses_revoked_temp", 1), logger, undefined, {
+            ...memOptions(memory),
+            throwOnError: true,
+            assertOwnership: () => {
+                checks += 1
+                if (checks > 1) {
+                    throw new Error("ownership revoked")
+                }
+            },
+        }),
+        /ownership revoked/,
+    )
+
+    assert.equal(checks, 2, "the temp-write boundary must recheck ownership")
+    assert.deepEqual(memory.writes, [], "a revoked run must not stage a temp file")
+    assert.deepEqual(memory.renames, [])
 })
 
 test("a cancelled publication never renames and removes only its own temp", async () => {
@@ -3263,7 +3488,7 @@ test("cancellation dispatched at the commit check cannot interleave with the swa
         signal: controller.signal,
         assertOwnership: () => {
             checks += 1
-            if (checks === 2) {
+            if (checks === 3) {
                 events.push("fence")
                 // Dispatch an abort at the first real yield point. Both the
                 // re-check and the swap are synchronous, so it must land only

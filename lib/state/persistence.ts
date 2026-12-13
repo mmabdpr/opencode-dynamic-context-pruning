@@ -94,6 +94,16 @@ export interface PublicationGuardHandle {
     close(): Promise<void>
 }
 
+/**
+ * The exact persisted baseline a staged save was derived from. A token is the
+ * canonical serialization of the record that was read (`null` means the record
+ * was absent), so a save can prove the on-disk state has not moved before it
+ * publishes a migration on top of it.
+ */
+export interface PersistedBaselineExpectation {
+    token: string | null
+}
+
 export interface StorageOptions {
     /** Overrides the resolved storage directory (tests). */
     baseDir?: string
@@ -151,6 +161,13 @@ export interface StorageOptions {
      * overlapping saves of the same run never share or remove each other's temp.
      */
     publicationId?: string
+    /**
+     * Revalidate a staged read-modify-write against the exact record it was
+     * built from. The save re-reads the persisted state under the publication
+     * guard and refuses (PersistedBaselineChangedError, no write) when another
+     * publisher committed in between or the re-read is inconclusive (R-0009).
+     */
+    expectedPersistedBaseline?: PersistedBaselineExpectation
 }
 
 /**
@@ -212,6 +229,25 @@ export class PublicationGuardTimeoutError extends Error {
     }
 }
 
+/**
+ * A staged save expected one persisted record and found another (or could not
+ * read it). The write is refused so a migration built from a stale baseline
+ * can never replace a state another publisher committed in the meantime.
+ */
+export class PersistedBaselineChangedError extends Error {
+    readonly reason: "changed" | "unreadable"
+
+    constructor(reason: "changed" | "unreadable") {
+        super(
+            reason === "unreadable"
+                ? "The persisted session baseline could not be read before publication."
+                : "The persisted session baseline changed before publication.",
+        )
+        this.name = "PersistedBaselineChangedError"
+        this.reason = reason
+    }
+}
+
 /** Content of a guard file. A torn or unrecognized record is never reclaimed. */
 interface PublicationGuardRecord {
     host: string
@@ -264,6 +300,38 @@ function throwIfAborted(signal?: AbortSignal): void {
 
 function isErrnoCode(error: unknown, code: string): boolean {
     return (error as NodeJS.ErrnoException | null | undefined)?.code === code
+}
+
+/**
+ * A probe that could not see the file is only `missing` when the filesystem
+ * says so. Any other lookup failure is inconclusive and must stay a failed
+ * read, never an empty state that would later be published.
+ */
+function isMissingFileError(error: unknown): boolean {
+    if (isErrnoCode(error, "ENOENT")) {
+        return true
+    }
+    const message = (error as Error | null | undefined)?.message
+    return typeof message === "string" && message.startsWith("ENOENT")
+}
+
+/** Canonical token for a persisted record; `null` identifies an absent file. */
+export function persistedStateToken(state: PersistedSessionState | null): string | null {
+    return state === null ? null : JSON.stringify(state)
+}
+
+function assertExpectedBaseline(
+    result: SessionStateLoadResult,
+    expected: PersistedBaselineExpectation,
+): PersistedSessionState | null {
+    if (result.kind === "failed") {
+        throw new PersistedBaselineChangedError("unreadable")
+    }
+    const state = result.kind === "loaded" ? result.state : null
+    if (persistedStateToken(state) !== expected.token) {
+        throw new PersistedBaselineChangedError("changed")
+    }
+    return state
 }
 
 /**
@@ -577,6 +645,9 @@ async function stagePublication(
     content: string,
     options?: StorageOptions,
 ): Promise<void> {
+    // A revoked run must not create a temp file either: the commit check alone
+    // would only stop the rename after the temp write already happened.
+    options?.assertOwnership?.()
     throwIfAborted(options?.signal)
     await atomic.writeFile(tempPath, content, "utf-8", { signal: options?.signal })
     throwIfAborted(options?.signal)
@@ -724,6 +795,7 @@ async function mutatePersistedStateUnderGuard(
     target: PublicationTarget,
     atomic: AtomicStorageIo,
     mutate: (existing: PersistedSessionState | null) => PersistedSessionState,
+    expectedBaseline?: PersistedBaselineExpectation,
 ): Promise<void> {
     options?.assertOwnership?.()
     throwIfAborted(options?.signal)
@@ -731,7 +803,11 @@ async function mutatePersistedStateUnderGuard(
     const guard = await acquireGuard(target, atomic, options)
     try {
         const result = await loadSessionStateResult(sessionId, logger, options)
-        const existing = result.kind === "loaded" ? result.state : null
+        const existing = expectedBaseline
+            ? assertExpectedBaseline(result, expectedBaseline)
+            : result.kind === "loaded"
+              ? result.state
+              : null
         await publishLocked(target, atomic, sessionId, mutate(existing), logger, options)
     } finally {
         await releaseGuard(atomic, guard, logger, sessionId)
@@ -785,6 +861,49 @@ export async function saveSessionState(
         // omit the field entirely so the next load keeps the configured
         // default instead of silently persisting "off".
         const markerActive = sessionState.manualMode === "compress-pending"
+        const expectedBaseline = options?.expectedPersistedBaseline
+        if (expectedBaseline) {
+            // A migration save is a read-modify-write: the record it was built
+            // from must still be the record on disk when it publishes. The
+            // re-read, comparison, and write share one guarded critical
+            // section, so a concurrent in-band commit is never overwritten by
+            // the stale migration (R-0009).
+            const target = publicationTarget(sessionState.sessionId, options)
+            const build = (existing: PersistedSessionState | null) =>
+                buildPersistedSessionState(
+                    sessionState,
+                    sessionName,
+                    markerActive && typeof existing?.manualMode === "boolean"
+                        ? existing.manualMode
+                        : undefined,
+                    markerActive,
+                    options,
+                )
+            if (target.atomic) {
+                await mutatePersistedStateUnderGuard(
+                    sessionState.sessionId,
+                    logger,
+                    options,
+                    target,
+                    target.atomic,
+                    build,
+                    expectedBaseline,
+                )
+                return
+            }
+            // A partial adapter has no guard. Re-read and compare immediately
+            // before the in-place write, and fail closed on an inconclusive
+            // probe instead of publishing over an unknown record.
+            const current = await loadSessionStateResult(sessionState.sessionId, logger, options)
+            const existing = assertExpectedBaseline(current, expectedBaseline)
+            await writePersistedSessionState(
+                sessionState.sessionId,
+                build(existing),
+                logger,
+                options,
+            )
+            return
+        }
         if (markerActive) {
             const target = publicationTarget(sessionState.sessionId, options)
             const atomic = target.atomic
@@ -858,11 +977,18 @@ export async function loadSessionStateResult(
     try {
         const filePath = getSessionFilePath(resolveStorageDir(options), sessionId)
 
-        if (!io.existsSync(filePath)) {
-            return { kind: "missing" }
+        // Read directly instead of probing with existsSync: a failed lookup
+        // must not be mistaken for a missing file, which would stage an empty
+        // state over a committed one. Only a definitive ENOENT is missing.
+        let content: string
+        try {
+            content = await io.readFile(filePath, "utf-8")
+        } catch (error) {
+            if (isMissingFileError(error)) {
+                return { kind: "missing" }
+            }
+            throw error
         }
-
-        const content = await io.readFile(filePath, "utf-8")
         const state = JSON.parse(content) as PersistedSessionState
 
         const hasPruneTools = state?.prune?.tools && typeof state.prune.tools === "object"

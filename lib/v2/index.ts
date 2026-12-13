@@ -14,6 +14,8 @@ import {
     ensureSessionInitialized,
     checkSession,
     loadSessionStateResult,
+    persistedStateToken,
+    PersistedBaselineChangedError,
     saveSessionState,
     sessionStateOutranks,
     stageSessionState,
@@ -555,6 +557,14 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         deferSave?: (task: () => Promise<void>) => void,
     ) {
         const messages = mergeContextMessages(fullContext.get(sessionID), history(entries, session))
+        // Capture the exact persisted baseline this projection is built from.
+        // A migration save revalidates it under the publication guard, so an
+        // in-band commit that lands while the migration awaits the parent is
+        // never overwritten by the stale projection (R-0009).
+        const baseline = await loadSessionStateResult(sessionID, logger, storage)
+        if (baseline.kind === "failed") {
+            throw new OobPublicationBlockedError("validation-failed")
+        }
         const staged = await stageSessionState(
             client,
             sessionID,
@@ -576,9 +586,24 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         if (cached) {
             carryVolatileSessionState(state, cached)
         }
-        await persistStagedSessionState(sessions, sessionID, staged, fence, () =>
-            saveSessionState(state, logger, undefined, storage),
-        )
+        await persistStagedSessionState(sessions, sessionID, staged, fence, async () => {
+            try {
+                await saveSessionState(state, logger, undefined, {
+                    ...storage,
+                    throwOnError: true,
+                    expectedPersistedBaseline: {
+                        token: persistedStateToken(
+                            baseline.kind === "loaded" ? baseline.state : null,
+                        ),
+                    },
+                })
+            } catch (error) {
+                if (error instanceof PersistedBaselineChangedError) {
+                    throw new OobPublicationBlockedError("validation-failed")
+                }
+                throw error
+            }
+        })
         await checkSession(
             client,
             state,
@@ -790,6 +815,19 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         // now carries a parentID) can never be persisted.
         state.sessionId = session.id
         state.isSubAgent = Boolean(session.parentID)
+        // Seed the projection from the same copied ref allocation the writer
+        // preserves across a staged publication. Without it a warm cache whose
+        // refs differ from raw history order would advertise one ref while the
+        // write path resolves it to another message. The copy is local to this
+        // throwaway state and is never saved.
+        const cached = sessions.get(sessionID)
+        if (cached) {
+            state.messageIds = {
+                byRawId: new Map(cached.messageIds.byRawId),
+                byRef: new Map(cached.messageIds.byRef),
+                nextRef: cached.messageIds.nextRef,
+            }
+        }
         // Derive the same compaction watermark, turn count, and nudge anchors
         // the write-capable load builds. Without it a completed compaction
         // leaves this plan at lastCompaction 0, so overview publishes a

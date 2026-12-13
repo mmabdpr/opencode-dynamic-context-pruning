@@ -2324,6 +2324,133 @@ test("an overview, read, and write on a compacted target share one revision", as
     }
 })
 
+test("a warm cache keeps read-only and write-path message refs identical", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_warm_ref_parity"
+    const baseEntries = [
+        { id: "u0", type: "user", text: "archived opening", time: { created: 1 } },
+        { id: "u1", type: "user", text: "first request", time: { created: 2 } },
+        {
+            id: "a1",
+            type: "assistant",
+            agent: "build",
+            time: { created: 3 },
+            content: [{ type: "text", text: "first answer" }],
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+    ]
+    let entries: any[] = baseEntries
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        // The first write-capable load warms the live cache: u0=@1@,
+        // u1=@2@, a1=@3@.
+        h.ctx.session.wait = async () => {}
+        const first = (await h.handlers.compress!(
+            { sessionID },
+            rpcCallContext(),
+        )) as CompressResult
+        assert.equal(failureType(first), undefined, JSON.stringify(first))
+        assert.equal(first.stopped, "completed")
+
+        // The archived opening disappears and a live request arrives. A fresh
+        // history-order allocation would renumber u1 to @1@, but the writer
+        // preserves the cached refs; the read-only overview and read must
+        // advertise the same refs the write path resolves.
+        entries = [
+            baseEntries[1],
+            baseEntries[2],
+            { id: "u2", type: "user", text: "live question", time: { created: 4 } },
+        ]
+        let overviewOutput = ""
+        let workerError: unknown
+        h.ctx.session.wait = async () => {
+            const child = h.created.at(-1)!
+            const toolContext = {
+                sessionID: child,
+                messageID: "a1",
+                id: "call-parity",
+                progress: () => {},
+            }
+            const overview = h.tools.get("dcp_oob_overview")!
+            const read = h.tools.get("dcp_oob_read")!
+            const compress = h.tools.get("dcp_oob_compress")!
+            try {
+                overviewOutput = (await overview.execute({}, toolContext)).output
+                const startRef = overviewOutput.match(/- startRef: (@\d+@)/)?.[1]
+                const endRef = overviewOutput.match(/endRef: (@\d+@)/)?.[1]
+                assert.ok(startRef && endRef, overviewOutput)
+                await read.execute({ startRef, endRef }, toolContext)
+                await compress.execute(
+                    {
+                        topic: "warm refs",
+                        startId: startRef,
+                        endId: endRef,
+                        summary: "Trimmed the archived opening.",
+                    },
+                    toolContext,
+                )
+            } catch (error) {
+                workerError = error
+                throw error
+            }
+        }
+
+        const second = (await h.handlers.compress!(
+            { sessionID },
+            rpcCallContext(),
+        )) as CompressResult
+        assert.equal(
+            failureType(second),
+            undefined,
+            `${JSON.stringify(second)} workerError=${String(workerError)} overview=${overviewOutput}`,
+        )
+        assert.equal(second.stopped, "completed")
+        const candidateRefs = [
+            ...overviewOutput.matchAll(/- startRef: (@\d+@) \| endRef: (@\d+@)/g),
+        ].map((match) => `${match[1]}..${match[2]}`)
+        assert.deepEqual(
+            candidateRefs,
+            ["@2@..@3@"],
+            "the overview must advertise the refs the writer preserves from the warm cache",
+        )
+        const persisted = JSON.parse(
+            h.memory.files.get(join("/mem/dcp", `${sessionID}.json`))!,
+        ) as { prune: { messages: { blocksById: Record<string, unknown> } } }
+        assert.equal(
+            Object.keys(persisted.prune.messages.blocksById).length,
+            1,
+            "the write path must resolve the refs the overview advertised",
+        )
+    } finally {
+        await cleanup()
+    }
+})
+
 test("a write-capable loader that resolves after the run ends publishes nothing", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_late_loader_fenced"
@@ -2459,6 +2586,147 @@ test("a write-capable loader that resolves after the run ends publishes nothing"
             777,
             "the late loader must not publish its older snapshot into the cache",
         )
+    } finally {
+        await cleanup()
+    }
+})
+
+test("a staged migration refuses to overwrite a baseline committed while it awaited the parent", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_migration_stale"
+    const parentID = "ses_rpc_migration_stale_parent"
+    const memory = memoryStorage()
+    const stateFile = join("/mem/dcp", `${sessionID}.json`)
+    const parentStateFile = join("/mem/dcp", `${parentID}.json`)
+    const persisted = (
+        totalPruneTokens: number,
+        tools: Record<string, number>,
+        byMessageId: Record<
+            string,
+            { tokenCount: number; allBlockIds: number[]; activeBlockIds: number[] }
+        > = {},
+    ) =>
+        JSON.stringify({
+            manualMode: false,
+            prune: {
+                tools,
+                messages: {
+                    byMessageId,
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: [],
+            },
+            stats: { pruneTokenCounter: 0, totalPruneTokens },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        })
+    // The fork's own file is empty, so the staged load must migrate the
+    // parent's committed prune state.
+    memory.files.set(stateFile, persisted(0, {}))
+    memory.files.set(
+        parentStateFile,
+        persisted(
+            5,
+            { "parent-tool": 1 },
+            { "u-1": { tokenCount: 1, allBlockIds: [], activeBlockIds: [] } },
+        ),
+    )
+    const entriesFor = (id: string) =>
+        id === sessionID || id === parentID
+            ? [
+                  { id: "u-1", type: "user", text: "hello", time: { created: 1 } },
+                  {
+                      id: "a-1",
+                      type: "assistant",
+                      agent: "build",
+                      time: { created: 2 },
+                      content: [{ type: "text", text: "done" }],
+                  },
+              ]
+            : []
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                    fork: { sessionID: parentID },
+                } as FakeSessionInfo,
+            ],
+            [
+                parentID,
+                {
+                    id: parentID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: entriesFor,
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: memory.storage,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const baseContext = h.ctx.session.context
+        let contextCalls = 0
+        let releaseLoad!: () => void
+        const loadGate = new Promise<void>((resolve) => {
+            releaseLoad = resolve
+        })
+        let stalled = false
+        h.ctx.session.context = async (input: { sessionID: string }) => {
+            contextCalls += 1
+            // Call 4 is the fork-migration parent lookup inside the staged
+            // write load, after it read the persisted baseline.
+            if (contextCalls === 4) {
+                stalled = true
+                await loadGate
+            }
+            return baseContext(input)
+        }
+        h.ctx.session.wait = async () => {}
+
+        const run = h.handlers.compress!({ sessionID }, rpcCallContext())
+        while (!stalled) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+
+        // Another process commits in-band state while the migration awaits the
+        // parent. Its record must survive, and the stale migration must be
+        // refused instead of overwriting it.
+        const committed = persisted(777, { "in-band-tool": 1 })
+        memory.files.set(stateFile, committed)
+        const writesBefore = memory.writes.length
+        releaseLoad()
+
+        const output = (await run) as CompressResult
+        assert.equal(failureType(output), "runFailed", JSON.stringify(output))
+        assert.equal(h.created.length, 0, "a refused migration must not start a worker")
+        assert.equal(memory.files.get(stateFile), committed, "the in-band commit must survive")
+        assert.equal(memory.writes.length, writesBefore, "the stale migration must not write")
     } finally {
         await cleanup()
     }
@@ -3013,6 +3281,333 @@ test("a staged load persists its fork migration once before publishing", async (
             stats: { totalPruneTokens: number }
         }
         assert.equal(stored.stats.totalPruneTokens, 5, "the migrated parent baseline must be kept")
+    } finally {
+        await cleanup()
+    }
+})
+
+test("a fork migration from a missing baseline saves under a null token", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_missing_migration"
+    const parentID = "ses_rpc_missing_migration_parent"
+    const stateFile = join("/mem/dcp", `${sessionID}.json`)
+    const memory = memoryStorage()
+    const persisted = JSON.stringify({
+        manualMode: false,
+        prune: {
+            tools: { "parent-tool": 1 },
+            messages: {
+                byMessageId: {
+                    "u-1": { tokenCount: 1, allBlockIds: [], activeBlockIds: [] },
+                },
+                blocksById: {},
+                activeBlockIds: [],
+                activeByAnchorMessageId: {},
+                nextBlockId: 1,
+                nextRunId: 1,
+            },
+        },
+        nudges: {
+            contextLimitAnchors: [],
+            turnNudgeAnchors: [],
+            iterationNudgeAnchors: [],
+        },
+        stats: { pruneTokenCounter: 0, totalPruneTokens: 5 },
+        lastUpdated: "2026-01-01T00:00:00.000Z",
+    })
+    memory.files.set(join("/mem/dcp", `${parentID}.json`), persisted)
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                    fork: { sessionID: parentID },
+                } as FakeSessionInfo,
+            ],
+            [
+                parentID,
+                {
+                    id: parentID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID || id === parentID
+                ? [
+                      { id: "u-1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a-1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: memory.storage,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        h.ctx.session.wait = async () => {}
+
+        const output = (await h.handlers.compress!(
+            { sessionID },
+            rpcCallContext(),
+        )) as CompressResult
+        assert.equal(failureType(output), undefined, JSON.stringify(output))
+        assert.equal(output.stopped, "completed")
+        // No baseline existed, so the migration compared against a null token
+        // and created the target state file itself.
+        const stored = JSON.parse(memory.files.get(stateFile)!) as {
+            stats: { totalPruneTokens: number }
+        }
+        assert.equal(stored.stats.totalPruneTokens, 5)
+    } finally {
+        await cleanup()
+    }
+})
+
+test("an unreadable staging read after the baseline read fails closed before any write", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_staging_read_failure"
+    const stateFile = join("/mem/dcp", `${sessionID}.json`)
+    const memory = memoryStorage()
+    const persistedState = JSON.stringify({
+        manualMode: false,
+        prune: {
+            tools: {},
+            messages: {
+                byMessageId: {},
+                blocksById: {},
+                activeBlockIds: [],
+                activeByAnchorMessageId: {},
+                nextBlockId: 1,
+                nextRunId: 1,
+            },
+        },
+        nudges: {
+            contextLimitAnchors: [],
+            turnNudgeAnchors: [],
+            iterationNudgeAnchors: [],
+        },
+        stats: { pruneTokenCounter: 0, totalPruneTokens: 3 },
+        lastUpdated: "2026-01-01T00:00:00.000Z",
+    })
+    memory.files.set(stateFile, persistedState)
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: memory.storage,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const io = memory.storage.io!
+        const read = io.readFile.bind(io)
+        let stateReads = 0
+        io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
+            if (args[0] === stateFile) {
+                stateReads += 1
+                // The write load's own baseline read succeeds; the staging
+                // read that follows must fail closed instead of staging empty.
+                if (stateReads >= 4) {
+                    throw new Error("EIO: staging read failure")
+                }
+            }
+            return read(...args)
+        }
+        h.ctx.session.wait = async () => {}
+
+        const writesBefore = memory.writes.length
+        const output = (await h.handlers.compress!(
+            { sessionID },
+            rpcCallContext(),
+        )) as CompressResult
+        assert.equal(failureType(output), "runFailed", JSON.stringify(output))
+        assert.equal(stateReads, 4, "the pre-read must succeed before the staging read fails")
+        assert.equal(h.created.length, 0, "a failed staging read must not start a worker")
+        assert.equal(memory.writes.length, writesBefore)
+        assert.equal(memory.files.get(stateFile), persistedState)
+    } finally {
+        await cleanup()
+    }
+})
+
+test("a failed migration save surfaces as a typed failure without starting a worker", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_migration_write_failure"
+    const parentID = "ses_rpc_migration_write_failure_parent"
+    const stateFile = join("/mem/dcp", `${sessionID}.json`)
+    const memory = memoryStorage()
+    const persisted = JSON.stringify({
+        manualMode: false,
+        prune: {
+            tools: {},
+            messages: {
+                byMessageId: {},
+                blocksById: {},
+                activeBlockIds: [],
+                activeByAnchorMessageId: {},
+                nextBlockId: 1,
+                nextRunId: 1,
+            },
+        },
+        nudges: {
+            contextLimitAnchors: [],
+            turnNudgeAnchors: [],
+            iterationNudgeAnchors: [],
+        },
+        stats: { pruneTokenCounter: 0, totalPruneTokens: 5 },
+        lastUpdated: "2026-01-01T00:00:00.000Z",
+    })
+    const empty = JSON.stringify({
+        ...JSON.parse(persisted),
+        stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+    })
+    // The fork's own file is empty, so the staged load migrates the parent and
+    // must persist that migration; that write is the one failing here.
+    memory.files.set(stateFile, empty)
+    memory.files.set(
+        join("/mem/dcp", `${parentID}.json`),
+        JSON.stringify({
+            ...JSON.parse(persisted),
+            prune: {
+                ...JSON.parse(persisted).prune,
+                tools: { "parent-tool": 1 },
+                messages: {
+                    ...JSON.parse(persisted).prune.messages,
+                    byMessageId: {
+                        "u-1": { tokenCount: 1, allBlockIds: [], activeBlockIds: [] },
+                    },
+                },
+            },
+        }),
+    )
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                    fork: { sessionID: parentID },
+                } as FakeSessionInfo,
+            ],
+            [
+                parentID,
+                {
+                    id: parentID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID || id === parentID
+                ? [
+                      { id: "u-1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a-1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: memory.storage,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const io = memory.storage.io!
+        const writeAttempts: number[] = []
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === stateFile) {
+                writeAttempts.push(h.created.length)
+                throw new Error("EIO: migration write failure")
+            }
+        }
+        h.ctx.session.wait = async () => {}
+
+        const writesBefore = memory.writes.length
+        const output = (await h.handlers.compress!(
+            { sessionID },
+            rpcCallContext(),
+        )) as CompressResult
+        assert.equal(failureType(output), "runFailed", JSON.stringify(output))
+        assert.equal(
+            h.created.length,
+            0,
+            `a failed migration save must not start a worker; writes=${JSON.stringify(writeAttempts)}`,
+        )
+        assert.equal(memory.writes.length, writesBefore)
+        assert.equal(memory.files.get(stateFile), empty)
     } finally {
         await cleanup()
     }
