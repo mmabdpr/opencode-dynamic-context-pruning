@@ -5334,6 +5334,181 @@ test("a native command initializes its session through the injected storage adap
     }
 })
 
+test("a native command reads handler-time stats through the forwarded storage adapter", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_stats_storage"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    const stateFile = join("/mem/dcp", `${sessionID}.json`)
+    const baseIo = h.storage.io!
+    // Seed one persisted session file so the stats handler's storage scan has a
+    // real session to read through commandCtx.storage, and create the directory
+    // so the scan enumerates it instead of short-circuiting on existsSync.
+    await baseIo.mkdir("/mem/dcp", { recursive: true })
+    h.memory.files.set(
+        stateFile,
+        JSON.stringify({
+            manualMode: false,
+            prune: {
+                tools: { "session-tool": 1 },
+                messages: {
+                    byMessageId: {},
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: [],
+            },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 11 },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        }),
+    )
+    // Count every surface either adapter could touch, so a dropped forwarding
+    // argument surfaces as a non-empty fallback list rather than a silent
+    // real-filesystem probe.
+    const forwarded = {
+        existsSync: [] as string[],
+        readdir: [] as string[],
+        readFile: [] as string[],
+        writeFile: [] as string[],
+    }
+    const forwardedStorage: StorageOptions = {
+        ...h.storage,
+        io: {
+            ...baseIo,
+            existsSync: (path) => {
+                forwarded.existsSync.push(path)
+                return baseIo.existsSync(path)
+            },
+            readdir: async (path) => {
+                forwarded.readdir.push(path)
+                return baseIo.readdir(path)
+            },
+            readFile: async (path) => {
+                forwarded.readFile.push(path)
+                return baseIo.readFile(path, "utf-8")
+            },
+            writeFile: async (path, content, encoding, options) => {
+                forwarded.writeFile.push(path)
+                return baseIo.writeFile(path, content, encoding, options)
+            },
+        },
+    }
+    const fallback = {
+        existsSync: [] as string[],
+        readdir: [] as string[],
+        readFile: [] as string[],
+        writeFile: [] as string[],
+    }
+    const fallbackFiles = new Map<string, string>()
+    setCommandStorageDefault({
+        baseDir: "/mem/fallback",
+        now: () => 1,
+        defaultIo: {
+            existsSync: (path) => {
+                fallback.existsSync.push(path)
+                return fallbackFiles.has(path)
+            },
+            mkdir: async () => {},
+            readdir: async (path) => {
+                fallback.readdir.push(path)
+                return [...fallbackFiles.keys()]
+            },
+            readFile: async (path) => {
+                fallback.readFile.push(path)
+                const content = fallbackFiles.get(path)
+                if (content === undefined) {
+                    const error = new Error(`ENOENT: ${path}`) as NodeJS.ErrnoException
+                    error.code = "ENOENT"
+                    throw error
+                }
+                return content
+            },
+            writeFile: async (path, content) => {
+                fallback.writeFile.push(path)
+                fallbackFiles.set(path, content)
+            },
+        },
+    })
+    let cleanup: Awaited<ReturnType<typeof setup>> | undefined
+    try {
+        cleanup = await setup(h.ctx as any, {
+            storage: forwardedStorage,
+            lock: h.lock,
+            config: h.config.options,
+            prompts: h.promptStore,
+            logger: h.logger,
+        })
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        // Warm the session cache. The next execute's pre-handler load finds an
+        // already-initialized state and early-returns, so the only read of the
+        // exact session file left is the stats handler's commandCtx.storage.
+        await command.execute({ sessionID, prompt: { text: "stats" }, delivery: "prompt" })
+        forwarded.existsSync.length = 0
+        forwarded.readdir.length = 0
+        forwarded.readFile.length = 0
+        forwarded.writeFile.length = 0
+        assert.deepEqual(fallback.existsSync, [])
+        assert.deepEqual(fallback.readFile, [])
+
+        await command.execute({ sessionID, prompt: { text: "stats" }, delivery: "prompt" })
+
+        // The handler itself - not the pre-handler load - enumerates the
+        // forwarded directory and reads the exact session path through
+        // commandCtx.storage.
+        assert.ok(
+            forwarded.existsSync.includes("/mem/dcp"),
+            "the stats handler must scan the forwarded storage directory",
+        )
+        // Exactly one read proves the pre-handler load early-returned on the
+        // warmed session: the only session-file access is the handler's.
+        assert.deepEqual(
+            forwarded.readFile,
+            [stateFile],
+            "the stats handler must read the exact session path through the forwarded adapter",
+        )
+        // Every fallback surface stays untouched: deleting the 8th argument to
+        // createCommandExecuteHandler routes the same scan here and fails one
+        // of these assertions.
+        assert.deepEqual(fallback.existsSync, [])
+        assert.deepEqual(fallback.readdir, [])
+        assert.deepEqual(fallback.readFile, [])
+        assert.deepEqual(fallback.writeFile, [])
+        assert.deepEqual(forwarded.writeFile, [], "the stats command must not write")
+        assert.equal(h.memory.writes.length, 0, "the stats command must not write")
+        assert.ok(
+            !h.synthetics.some((notice) => notice.includes("DCP command failed")),
+            "the command must not fail",
+        )
+    } finally {
+        await cleanup?.()
+        setCommandStorageDefault(undefined)
+    }
+})
+
 test("the registered command dispatch runs OOB through the same session adapter", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_command_oob"
