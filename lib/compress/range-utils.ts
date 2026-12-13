@@ -81,9 +81,6 @@ export function validateNonOverlapping(plans: ResolvedRangeCompression[]): void 
     for (let index = 1; index < sortedPlans.length; index++) {
         const previous = sortedPlans[index - 1]
         const current = sortedPlans[index]
-        if (!previous || !current) {
-            continue
-        }
 
         if (current.selection.startReference.rawIndex > previous.selection.endReference.rawIndex) {
             continue
@@ -113,9 +110,6 @@ export function parseBlockPlaceholders(
         const full = match[0]
         const blockIdPart = match[1] || match[2]
         const parsed = Number.parseInt(blockIdPart, 10)
-        if (!Number.isInteger(parsed)) {
-            continue
-        }
 
         placeholders.push({
             raw: full,

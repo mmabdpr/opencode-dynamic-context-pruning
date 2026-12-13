@@ -12,14 +12,23 @@ import type {
     SearchContext,
 } from "./types"
 
+type SkippedKind =
+    | "blocked"
+    | "invalid-format"
+    | "block-id"
+    | "not-in-context"
+    | "protected"
+    | "already-compressed"
+    | "duplicate"
+
 interface SkippedIssue {
-    kind: string
+    kind: SkippedKind
     messageId: string
 }
 
 class SoftIssue extends Error {
     constructor(
-        public readonly kind: string,
+        public readonly kind: SkippedKind,
         public readonly messageId: string,
         message: string,
     ) {
@@ -80,7 +89,7 @@ export function formatIssues(skippedIssues: string[], skippedCount: number): str
     return `Unable to compress any messages. Found ${skippedCount} ${issueNoun}:\n${issueLines}`
 }
 
-function issueTemplates(format: IdFormat): Record<string, [singular: string, plural: string]> {
+function issueTemplates(format: IdFormat): Record<SkippedKind, [singular: string, plural: string]> {
     const message = format === "compact" ? "@4@" : "mNNNN"
     const block = format === "compact" ? "@b1@" : "bN"
     return {
@@ -115,22 +124,18 @@ function issueTemplates(format: IdFormat): Record<string, [singular: string, plu
     }
 }
 
-function formatSkippedGroup(kind: string, messageIds: string[], format: IdFormat): string {
+function formatSkippedGroup(kind: SkippedKind, messageIds: string[], format: IdFormat): string {
     const templates = issueTemplates(format)[kind]
     const ids = messageIds.join(", ")
     const single = messageIds.length === 1
     const prefix = single ? "messageId" : "messageIds"
 
-    if (!templates) {
-        return `${prefix} ${ids}: unknown issue.`
-    }
-
     return `${prefix} ${ids} ${single ? templates[0] : templates[1]}`
 }
 
 function groupSkippedIssues(issues: SkippedIssue[], format: IdFormat): string[] {
-    const groups = new Map<string, string[]>()
-    const order: string[] = []
+    const groups = new Map<SkippedKind, string[]>()
+    const order: SkippedKind[] = []
 
     for (const issue of issues) {
         let ids = groups.get(issue.kind)
