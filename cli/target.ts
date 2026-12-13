@@ -78,7 +78,9 @@ export interface LoadedTarget {
  */
 export async function fetchSession(client: SdkClient, sessionID: string): Promise<SessionV2Info> {
     const result = await client.v2.session.get({ sessionID })
-    if (!result.data) {
+    // SDK envelopes carry either `data` or `error`; an error envelope is a
+    // failure even when the generated type leaves both fields optional.
+    if (result.error !== undefined || !result.data) {
         throw new Error(`OpenCode returned no session for ${sessionID}`)
     }
     return result.data
@@ -169,7 +171,7 @@ export async function loadTarget(input: LoadTargetInput): Promise<LoadedTarget> 
         sessionPromise,
         input.client.v2.session.context({ sessionID: input.sessionID }),
     ])
-    if (!Array.isArray(contextResult.data)) {
+    if (contextResult.error !== undefined || !Array.isArray(contextResult.data)) {
         throw new Error(`OpenCode returned no context for ${input.sessionID}`)
     }
 
@@ -180,6 +182,9 @@ export async function loadTarget(input: LoadTargetInput): Promise<LoadedTarget> 
     const agentsResult = await input.client.v2.agent.list({
         location: { directory: session.location.directory },
     })
+    if (agentsResult.error !== undefined) {
+        throw new Error(`OpenCode did not return agent ${agentID}`)
+    }
     const agent = agentsResult.data?.find((candidate) => candidate.id === agentID)
     if (!agent) {
         throw new Error(`OpenCode did not return agent ${agentID}`)
