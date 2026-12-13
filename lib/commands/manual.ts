@@ -12,6 +12,7 @@ import type { SessionState, WithParts } from "../state"
 import type { PluginConfig } from "../config"
 import { sendIgnoredMessage } from "../ui/notification"
 import { saveManualModeSetting, type StorageOptions } from "../state/persistence"
+import { OobPublicationBlockedError } from "../state/publication-error"
 import { getCurrentParams } from "../token-utils"
 import { buildCompressedBlockGuidance } from "../prompts/extensions/nudge"
 import { isIgnoredUserMessage } from "../messages/query"
@@ -19,6 +20,9 @@ import { isIgnoredUserMessage } from "../messages/query"
 const MANUAL_MODE_ON = "Manual mode is now ON. Use /dcp-compress to trigger context tools manually."
 
 const MANUAL_MODE_OFF = "Manual mode is now OFF."
+
+const MANUAL_MODE_SAVE_FAILED =
+    "Manual mode could not be saved because the stored session state could not be read. Repair or remove the session state file and try again."
 
 const COMPRESS_TRIGGER_PROMPT = [
     "<compress triggered manually>",
@@ -72,6 +76,19 @@ export async function handleManualToggleCommand(
     }
 
     const params = getCurrentParams(state, messages, logger)
+    try {
+        await saveManualModeSetting(sessionId, !!state.manualMode, logger, storage)
+    } catch (error) {
+        if (!(error instanceof OobPublicationBlockedError)) {
+            throw error
+        }
+        logger.error("Manual mode could not be persisted", {
+            sessionId,
+            reason: error.reason,
+        })
+        await sendIgnoredMessage(client, sessionId, MANUAL_MODE_SAVE_FAILED, params, logger)
+        return
+    }
     await sendIgnoredMessage(
         client,
         sessionId,
@@ -79,7 +96,6 @@ export async function handleManualToggleCommand(
         params,
         logger,
     )
-    await saveManualModeSetting(sessionId, !!state.manualMode, logger, storage)
 
     logger.info("Manual mode toggled", { manualMode: state.manualMode })
 }

@@ -22,6 +22,7 @@ import {
     type StorageOptions,
 } from "../lib/state/persistence"
 import { OobPublicationBlockedError } from "../lib/compress/oob"
+import { OobPublicationBlockedError as LeafOobPublicationBlockedError } from "../lib/state/publication-error"
 import {
     applyPersistedState,
     createSessionState,
@@ -1522,6 +1523,92 @@ test("a marker save refuses to publish over an unreadable record", async () => {
 
     assert.equal(memory.writes.length, 0)
     assert.equal(memory.renames.length, 0)
+    assert.equal(memory.files.has(file), false)
+    assert.equal(memory.guards.size, 0, "the guard must be released after the refusal")
+})
+
+test("the leaf publication error keeps instanceof identity through the OOB re-export", () => {
+    assert.equal(LeafOobPublicationBlockedError, OobPublicationBlockedError)
+    const leaf = new LeafOobPublicationBlockedError("validation-failed")
+    assert.ok(leaf instanceof OobPublicationBlockedError)
+    const oob = new OobPublicationBlockedError("validation-timeout")
+    assert.ok(oob instanceof LeafOobPublicationBlockedError)
+    assert.equal(oob.name, "OobPublicationBlockedError")
+    assert.equal(oob.reason, "validation-timeout")
+})
+
+test("a partial-adapter marker save refuses an unreadable record and keeps a readable mode", async () => {
+    const memory = memoryIo()
+    const partialIo: StorageIo = { ...memory.io }
+    Reflect.deleteProperty(partialIo, "renameSync")
+    Reflect.deleteProperty(partialIo, "unlink")
+    Reflect.deleteProperty(partialIo, "acquirePublicationGuard")
+    Reflect.deleteProperty(partialIo, "releasePublicationGuard")
+    const options: StorageOptions = {
+        baseDir: "/mem/dcp",
+        io: partialIo,
+        now: fixedNow,
+        throwOnError: true,
+    }
+
+    // A readable record keeps its stored manual mode instead of being reduced
+    // to the transient marker state.
+    const file = sessionFile("/mem/dcp", "ses_pending_partial")
+    memory.files.set(file, JSON.stringify(validPersisted({ manualMode: true })))
+    const pending = createSessionState()
+    pending.sessionId = "ses_pending_partial"
+    pending.manualMode = "compress-pending"
+    await saveSessionState(pending, logger, undefined, options)
+    const preserved = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+    assert.equal(preserved.manualMode, true)
+
+    // A record without a stored mode omits the field, matching the atomic path.
+    const noModeFile = sessionFile("/mem/dcp", "ses_pending_partial_nomode")
+    memory.files.set(noModeFile, JSON.stringify(validPersisted({ manualMode: undefined })))
+    const noMode = createSessionState()
+    noMode.sessionId = "ses_pending_partial_nomode"
+    noMode.manualMode = "compress-pending"
+    await saveSessionState(noMode, logger, undefined, options)
+    const omitted = JSON.parse(memory.files.get(noModeFile)!) as PersistedSessionState
+    assert.equal("manualMode" in omitted, false)
+
+    // An inconclusive read must refuse before the in-place write. Without the
+    // refusal the empty baseline would overwrite the unknown record.
+    const before = memory.files.get(file)
+    memory.unreadable.add(file)
+    const writesBefore = memory.writes.length
+    const renamesBefore = memory.renames.length
+    await assert.rejects(
+        saveSessionState(pending, logger, undefined, options),
+        (error: unknown) => {
+            assert.ok(error instanceof OobPublicationBlockedError)
+            assert.equal(error.reason, "validation-failed")
+            return true
+        },
+    )
+    assert.equal(memory.writes.length, writesBefore)
+    assert.equal(memory.renames.length, renamesBefore)
+    assert.equal(memory.files.get(file), before)
+})
+
+test("saveManualModeSetting refuses an unreadable atomic record without publishing", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const file = sessionFile("/mem/dcp", "ses_manual_unreadable")
+    memory.unreadable.add(file)
+    const writesBefore = memory.writes.length
+    const renamesBefore = memory.renames.length
+
+    await assert.rejects(
+        saveManualModeSetting("ses_manual_unreadable", true, logger, options),
+        (error: unknown) => {
+            assert.ok(error instanceof OobPublicationBlockedError)
+            assert.equal(error.reason, "validation-failed")
+            return true
+        },
+    )
+    assert.equal(memory.writes.length, writesBefore)
+    assert.equal(memory.renames.length, renamesBefore)
     assert.equal(memory.files.has(file), false)
     assert.equal(memory.guards.size, 0, "the guard must be released after the refusal")
 })

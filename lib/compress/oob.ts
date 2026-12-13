@@ -6,6 +6,7 @@ import { assignMessageRefs, formatBlockRef, parseBoundaryId } from "../message-i
 import { isIgnoredUserMessage } from "../messages/query"
 import { syncCompressionBlocks } from "../messages"
 import { isMessageCompacted } from "../state/utils"
+import { OobPublicationBlockedError } from "../state/publication-error"
 import { countAllMessageTokens, countTokens, getCurrentParams } from "../token-utils"
 import { analyzeContextTokens } from "../commands/context"
 import { history } from "../v2/messages"
@@ -163,19 +164,7 @@ export class OobChildDisposalError extends Error {
     }
 }
 
-/**
- * Cleanup could not re-validate the target, so this process must not publish
- * the run's state. The RPC layer reports a typed failure and never saves.
- */
-export class OobPublicationBlockedError extends Error {
-    readonly reason: "validation-timeout" | "validation-failed"
-
-    constructor(reason: "validation-timeout" | "validation-failed") {
-        super("The compressed session state could not be published.")
-        this.name = "OobPublicationBlockedError"
-        this.reason = reason
-    }
-}
+export { OobPublicationBlockedError }
 
 /**
  * Ownership token captured when the run acquires the lock. Tool writes and
