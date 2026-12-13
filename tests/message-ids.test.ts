@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { join } from "node:path"
 import test from "node:test"
 import { Logger } from "../lib/logger"
 import {
@@ -11,6 +12,46 @@ import {
     parseMessageRef,
 } from "../lib/message-ids"
 import { checkSession, createSessionState, type WithParts } from "../lib/state"
+import type { StorageIo, StorageOptions } from "../lib/state/persistence"
+
+interface MemoryStorage {
+    options: StorageOptions
+    files: Map<string, string>
+}
+
+/**
+ * In-memory storage seam so session-state saves triggered by `checkSession`
+ * are recorded by the test instead of falling through to the real data home.
+ */
+function memoryStorage(baseDir: string): MemoryStorage {
+    const files = new Map<string, string>()
+    const dirs = new Set<string>()
+    const io: StorageIo = {
+        existsSync: (path) => files.has(path) || dirs.has(path),
+        mkdir: async (path) => {
+            dirs.add(path)
+        },
+        readFile: async (path) => {
+            const content = files.get(path)
+            if (content === undefined) {
+                throw new Error(`ENOENT: ${path}`)
+            }
+            return content
+        },
+        writeFile: async (path, content) => {
+            files.set(path, content)
+        },
+        readdir: async (path) =>
+            [...files.keys()]
+                .filter((file) => file.startsWith(`${path}/`))
+                .map((file) => file.slice(path.length + 1)),
+    }
+    return { options: { baseDir, io }, files }
+}
+
+function flushAsyncWrites(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve))
+}
 
 function textPart(messageID: string, sessionID: string, id: string, text: string) {
     return {
@@ -75,6 +116,7 @@ test("checkSession resets message id aliases after native compaction", async () 
     const messages = buildCompactedMessages(sessionID)
     const state = createSessionState()
     const logger = new Logger(false)
+    const storage = memoryStorage("/virtual/message-ids")
 
     state.sessionId = sessionID
     state.messageIds.byRawId.set("old-message-9998", "m9998")
@@ -83,12 +125,15 @@ test("checkSession resets message id aliases after native compaction", async () 
     state.messageIds.byRef.set("m9999", "old-message-9999")
     state.messageIds.nextRef = 9999
 
-    await checkSession({} as any, state, logger, messages, false)
+    await checkSession({} as any, state, logger, messages, false, storage.options)
+    await flushAsyncWrites()
 
     assert.equal(state.lastCompaction, 2)
     assert.equal(state.messageIds.byRawId.size, 0)
     assert.equal(state.messageIds.byRef.size, 0)
     assert.equal(state.messageIds.nextRef, 1)
+    // The compaction save must go through the injected writer, never the real data home.
+    assert.ok(storage.files.has(join("/virtual/message-ids", `${sessionID}.json`)))
 
     const assigned = assignMessageRefs(state, messages)
 
@@ -107,17 +152,21 @@ test("checkSession ignores failed native compaction summaries", async () => {
         const messages = buildCompactedMessages(sessionID, summaryInfo)
         const state = createSessionState()
         const logger = new Logger(false)
+        const storage = memoryStorage(`/virtual/message-ids-failed-${Date.now()}`)
 
         state.sessionId = sessionID
         state.messageIds.byRawId.set("old-message", "m0001")
         state.messageIds.byRef.set("m0001", "old-message")
         state.messageIds.nextRef = 2
 
-        await checkSession({} as any, state, logger, messages, false)
+        await checkSession({} as any, state, logger, messages, false, storage.options)
+        await flushAsyncWrites()
 
         assert.equal(state.lastCompaction, 0)
         assert.equal(state.messageIds.byRef.get("m0001"), "old-message")
         assert.equal(state.messageIds.nextRef, 2)
+        // Failed compaction summaries must not trigger a persisted save.
+        assert.equal(storage.files.size, 0)
     }
 })
 
