@@ -1006,6 +1006,95 @@ test("a worker rejection at or after the monotonic deadline is a timeout, not a 
     assert.deepEqual(interrupts, [childID])
 })
 
+test("the lock-lost stop is idempotent across overlapping heartbeats", async () => {
+    const harness = createHarness()
+    const state = harness.target.state
+    const childID = "child-lock-lost"
+    const interrupts: string[] = []
+    let beats = 0
+    let release: (stillHeld: boolean) => void = () => {}
+    const heartbeatGate = new Promise<boolean>((resolve) => {
+        release = resolve
+    })
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-lost",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
+                async heartbeat() {
+                    // Leave the first beats pending so a second interval tick
+                    // starts before any of them reports the takeover. Both then
+                    // settle false and reach the idempotency guard.
+                    beats += 1
+                    if (beats >= 2) release(false)
+                    return heartbeatGate
+                },
+                renew: async () => true,
+                async release() {},
+            }
+        },
+    }
+    const session = {
+        async create() {
+            return { id: childID }
+        },
+        async prompt() {
+            return new Promise<void>(() => {})
+        },
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
+        },
+        async synthetic() {},
+        async interrupt({ sessionID }: { sessionID: string }) {
+            interrupts.push(sessionID)
+        },
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 1000,
+        cleanupTimeoutMs: 1000,
+        lock,
+        lockHeartbeatIntervalMs: 1,
+        removeChild: async (sessionID: string) => {
+            interrupts.push(sessionID)
+        },
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "failed")
+    assert.equal(result.rounds, 1)
+    assert.ok(beats >= 2, "a second heartbeat must overlap the first takeover")
+    assert.deepEqual(interrupts, [childID], "the lost lock disposes the child exactly once")
+})
+
 test("runs an autonomous child that reads, decides, writes, and reports", async () => {
     const harness = createHarness({ maxWrites: 3 })
     const state = harness.target.state
