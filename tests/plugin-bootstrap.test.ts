@@ -132,6 +132,7 @@ function fakeContext() {
 function memoryStorageIo() {
     const files = new Map<string, string>()
     const checked: string[] = []
+    const reads: string[] = []
     const io: StorageIo = {
         existsSync: (path) => {
             checked.push(path)
@@ -139,6 +140,7 @@ function memoryStorageIo() {
         },
         mkdir: async () => {},
         readFile: async (path) => {
+            reads.push(path)
             const content = files.get(path)
             if (content === undefined) {
                 const error = new Error(`ENOENT: ${path}`) as NodeJS.ErrnoException
@@ -152,7 +154,7 @@ function memoryStorageIo() {
         },
         readdir: async () => [...files.keys()],
     }
-    return { io, files, checked }
+    return { io, files, checked, reads }
 }
 
 function buildServer(
@@ -314,12 +316,15 @@ test("the legacy V1 server command path fails closed for out-of-band compression
         )
 
         // The forwarded adapter is the only storage surface touched: session
-        // initialization checked the in-memory base directory, never the real
-        // OpenCode data directory, and the rejected command wrote nothing.
-        assert.deepEqual(forwarded.checked, ["/mem/state/session-v1-oob.json"])
+        // initialization read the in-memory base directory directly (persistence
+        // never probes existence first), never the real OpenCode data
+        // directory, and the rejected command wrote nothing.
+        assert.deepEqual(forwarded.reads, ["/mem/state/session-v1-oob.json"])
+        assert.deepEqual(forwarded.checked, [])
         assert.equal(forwarded.files.size, 0)
         // Explicit forwarding must win over the installed fallback.
         assert.deepEqual(fallback.checked, [])
+        assert.deepEqual(fallback.reads, [])
         assert.equal(fallback.files.size, 0)
     } finally {
         setCommandStorageDefault(undefined)
