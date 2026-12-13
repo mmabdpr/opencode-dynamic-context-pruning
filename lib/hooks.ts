@@ -42,7 +42,6 @@ import {
     parseOutOfBandFlag,
     resolveOutOfBandDecision,
     type OutOfBandMode,
-    type OutOfBandResult,
 } from "./compress/oob"
 import { checkSession, ensureSessionInitialized, saveSessionState, syncToolCache } from "./state"
 import { cacheSystemPromptTokens } from "./ui/utils"
@@ -184,7 +183,7 @@ export interface CommandHost {
         sessionID: string
         instruction: string
         messages: WithParts[]
-    }) => Promise<OutOfBandResult | undefined>
+    }) => Promise<unknown>
     /** V2 has no writable session.prompt; send command output as a synthetic message. */
     sendMessage?: (input: {
         sessionID: string

@@ -22,8 +22,10 @@ import { setup, type SetupOptions } from "./lib/v2"
 
 /**
  * Structural V1 host context retained for the legacy server factory. The V2
- * entry no longer types against the legacy plugin package; T-0031 removes this
- * path together with the rest of the V1 registration surface.
+ * entry no longer types against the legacy plugin package. The factory stays
+ * only as a compatibility shim while the V1 surface is removed; it is not the
+ * shipped plugin entry and has no V2 command host, so `/dcp-compress --oob`
+ * fails closed with `Out-of-band compression is not available`.
  */
 export interface LegacyServerContext {
     directory: string

@@ -237,6 +237,35 @@ test("bootstrap omits the compress tool when permission is denied", async () => 
     assert.deepEqual(output.permission, { compress: "deny" })
 })
 
+test("the legacy V1 server command path fails closed for out-of-band compression", async () => {
+    const config = buildConfig({
+        compress: { ...buildConfig().compress, mode: "range", permission: "allow" },
+    })
+    const h = buildServer(config)
+    const ctx = fakeContext()
+    ctx.client = {
+        session: {
+            messages: async () => ({ data: [] }),
+        },
+    }
+    const hooks: any = await h.server(ctx)
+
+    // The V1 server factory has no V2 command host to delegate to. This is the
+    // documented removal: /dcp-compress --oob through the legacy ./server
+    // subpath rejects instead of silently doing nothing.
+    await assert.rejects(
+        hooks["command.execute.before"](
+            {
+                command: "dcp-compress",
+                sessionID: "session-v1-oob",
+                arguments: "--oob keep auth decisions",
+            },
+            { parts: [] },
+        ),
+        /Out-of-band compression is not available/,
+    )
+})
+
 test("bootstrap wires the range-mode compress tool with range arguments", async () => {
     const config = buildConfig({ compress: { ...buildConfig().compress, mode: "range" } })
     const h = buildServer(config)
