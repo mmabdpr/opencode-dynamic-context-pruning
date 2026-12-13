@@ -1014,7 +1014,7 @@ test("a guard from another host is never reclaimed or probed", async () => {
 
 test("torn or malformed guard records fail closed", async () => {
     const malformed = [
-        "{\"host\":\"host-a\",\"pid\":",
+        '{"host":"host-a","pid":',
         "null",
         JSON.stringify(7),
         JSON.stringify({ pid: 4242, start: 99, token: "owner-token" }),
@@ -2758,10 +2758,7 @@ test("staged publication writes under a unique attributed temp and renames once"
         7,
     )
     // The run id is attribution; the nonce makes the attempt unique.
-    assert.equal(
-        memory.writes[0],
-        `${file}.tmp-run-1-11111111-1111-4111-8111-111111111111`,
-    )
+    assert.equal(memory.writes[0], `${file}.tmp-run-1-11111111-1111-4111-8111-111111111111`)
     // Cancellation is observed before the temp exists, after staging, and
     // inside the guard; the ownership fence runs inside the guard too.
     assert.deepEqual(events, [
@@ -3166,9 +3163,7 @@ test("adapters with omitted atomic capabilities fall back to one in-place write"
                 },
             }
             const options: StorageOptions =
-                surface === "io"
-                    ? { ...common, io: injected }
-                    : { ...common, defaultIo: injected }
+                surface === "io" ? { ...common, io: injected } : { ...common, defaultIo: injected }
 
             await saveSessionState(stagedState(sessionId, 3), logger, undefined, options)
 
@@ -3227,10 +3222,7 @@ test("the default adapter selection is injectable for unit coverage", async () =
 })
 
 test("publication nonces come from the injected UUID source, not a process counter", async () => {
-    const nonces = [
-        "22222222-2222-4222-8222-222222222222",
-        "33333333-3333-4333-8333-333333333333",
-    ]
+    const nonces = ["22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"]
 
     for (const [index, nonce] of nonces.entries()) {
         const memory = memoryIo()

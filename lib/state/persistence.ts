@@ -235,11 +235,7 @@ function parsePublicationGuardRecord(content: string): PublicationGuardRecord | 
     if (typeof record.host !== "string" || record.host.length === 0) {
         return undefined
     }
-    if (
-        typeof record.pid !== "number" ||
-        !Number.isInteger(record.pid) ||
-        record.pid <= 0
-    ) {
+    if (typeof record.pid !== "number" || !Number.isInteger(record.pid) || record.pid <= 0) {
         return undefined
     }
     if (typeof record.start !== "number") {
@@ -374,10 +370,7 @@ export function createNodeStorageIo(overrides: NodeStorageIoDependencies = {}): 
         if (!current || current.token !== record.token) {
             return false
         }
-        if (
-            firstIdentity.dev !== secondIdentity.dev ||
-            firstIdentity.ino !== secondIdentity.ino
-        ) {
+        if (firstIdentity.dev !== secondIdentity.dev || firstIdentity.ino !== secondIdentity.ino) {
             return false
         }
         try {
