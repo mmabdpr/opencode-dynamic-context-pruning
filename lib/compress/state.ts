@@ -49,6 +49,26 @@ export function attachCompressionDuration(
     return updates
 }
 
+/**
+ * Prompt overrides may be empty or whitespace-only. Treat only blank input as
+ * absent; a non-blank instruction is returned verbatim so its trailing newline
+ * still separates it from the appended format section.
+ */
+export function trimOptionalInstruction(value: string | undefined): string | undefined {
+    if (value === undefined || value.trim().length === 0) {
+        return undefined
+    }
+    return value
+}
+
+/** Select an injected clock or a caller-supplied fallback without reading it. */
+export function selectCompressionClock(
+    now: (() => number) | undefined,
+    fallback: () => number,
+): () => number {
+    return now ?? fallback
+}
+
 export function wrapCompressedSummary(
     blockId: number,
     summary: string,
@@ -112,7 +132,8 @@ export function applyCompressionState(
         }
     }
 
-    const createdAt = Date.now()
+    const now = selectCompressionClock(input.now, Date.now)
+    const createdAt = now()
     const block: CompressionBlock = {
         blockId,
         runId: input.runId,
@@ -144,7 +165,7 @@ export function applyCompressionState(
     messagesState.activeBlockIds.add(blockId)
     messagesState.activeByAnchorMessageId.set(anchorMessageId, blockId)
 
-    const deactivatedAt = Date.now()
+    const deactivatedAt = now()
     for (const consumedBlockId of consumed) {
         const consumedBlock = messagesState.blocksById.get(consumedBlockId)
         if (!consumedBlock || !consumedBlock.active) {
