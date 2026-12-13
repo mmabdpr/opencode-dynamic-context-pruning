@@ -1122,6 +1122,173 @@ test("a non-expiry worker rejection at the exact deadline fails instead of repor
     assert.doesNotMatch(notices[0], /wall-clock limit/)
 })
 
+test("an unrelated rejection after a recorded deadline rejection stays a failure", async () => {
+    const harness = createHarness()
+    const state = harness.target.state
+    const childID = "child-recorded-expiry-then-failure"
+    const notices: string[] = []
+    const interrupts: string[] = []
+    const deadline = 60_000
+    let clock = 0
+    let recorded: unknown
+    const originalNow = Date.now
+    const frozenNow = Date.now()
+    // Freeze the real clock so the worker guard sees exact expiry equality.
+    Date.now = () => frozenNow
+    try {
+        const session = {
+            async create() {
+                return { id: childID }
+            },
+            async prompt({ sessionID }: { sessionID: string }) {
+                const run = harness.runtime.runs.get(sessionID)
+                if (!run) {
+                    throw new Error("the run must be registered before the prompt")
+                }
+                run.expiresAt = frozenNow
+                // Reach the monotonic deadline so the real tool guard records
+                // this run's own deadline rejection before it rejects.
+                clock = deadline
+                try {
+                    await harness.call("dcp_oob_overview", {}, sessionID)
+                } catch (error) {
+                    recorded = error
+                }
+                assert.ok(recorded instanceof Error, "the guard must reject the tool call")
+                assert.equal(
+                    run.deadlineRejection,
+                    recorded,
+                    "the guard must record its own rejection on the run",
+                )
+                // A different rejection after the recorded evidence must stay
+                // a failure: identity covers only the exact recorded rejection.
+                throw new Error("worker transport failed after the recorded expiry")
+            },
+            async wait() {},
+            async context() {
+                return []
+            },
+            async get() {
+                return {
+                    id: childID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    outcome: "succeeded",
+                }
+            },
+            async synthetic(input: any) {
+                notices.push(input.text)
+            },
+            async interrupt() {},
+        }
+
+        const result = await runOutOfBandAgent({
+            session: session as any,
+            host: harness.host,
+            state,
+            messages: harness.target.messages,
+            sessionID: harness.target.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            deadlineAt: deadline,
+            now: () => clock,
+            cleanupTimeoutMs: 10,
+            lock: harness.host.lock,
+            removeChild: async (sessionID: string) => {
+                interrupts.push(sessionID)
+            },
+        })
+
+        assert.equal(
+            result.stopped,
+            "failed",
+            "a recorded deadline rejection must not classify a different rejection as a timeout",
+        )
+        assert.equal(result.rounds, 1)
+        assert.equal(result.chunks, 0)
+        assert.equal(result.publication.kind, "skipped", "a failed round must not publish")
+        assert.equal(harness.legacyCalls.length, 0)
+        assert.deepEqual(interrupts, [childID])
+        assert.equal(notices.length, 1)
+        assert.match(notices[0], /Stop: a worker round failed/)
+        assert.match(notices[0], /worker transport failed after the recorded expiry/)
+        assert.doesNotMatch(notices[0], /wall-clock limit/)
+    } finally {
+        Date.now = originalNow
+    }
+})
+
+test("a deadline error two cause levels deep is not deadline evidence", async () => {
+    const harness = createHarness()
+    const state = harness.target.state
+    const childID = "child-depth-two-deadline"
+    const notices: string[] = []
+    const interrupts: string[] = []
+    // Only one level of SDK wrapping proves the deadline caused the rejection.
+    // A deeper cause chain is incidental transport structure and must fail.
+    const wrapped = Object.assign(new Error("outer transport failure"), {
+        cause: Object.assign(new Error("inner transport failure"), {
+            cause: new OobDeadlineExceededError(),
+        }),
+    })
+    const session = {
+        async create() {
+            return { id: childID }
+        },
+        async prompt() {},
+        wait() {
+            return Promise.reject(wrapped)
+        },
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
+        },
+        async synthetic(input: any) {
+            notices.push(input.text)
+        },
+        async interrupt() {},
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 60_000,
+        now: () => 0,
+        cleanupTimeoutMs: 10,
+        lock: harness.host.lock,
+        removeChild: async (sessionID: string) => {
+            interrupts.push(sessionID)
+        },
+    })
+
+    assert.equal(
+        result.stopped,
+        "failed",
+        "a depth-2 cause must not be classified as deadline evidence",
+    )
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0)
+    assert.equal(result.publication.kind, "skipped", "a failed round must not publish")
+    assert.equal(harness.legacyCalls.length, 0)
+    assert.deepEqual(interrupts, [childID])
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /Stop: a worker round failed/)
+    assert.match(notices[0], /Error: outer transport failure/)
+    assert.doesNotMatch(notices[0], /wall-clock limit/)
+})
+
 test("the lock-lost stop is idempotent across overlapping heartbeats", async () => {
     const harness = createHarness()
     const state = harness.target.state
@@ -1663,7 +1830,12 @@ test("a takeover observed after the round re-read still fails the run", async ()
     assert.doesNotMatch(notices[0], /wall-clock limit/)
 })
 
-test("a worker creation rejection during the startup timeout fails closed", async () => {
+test("a worker creation rejection during the startup timeout fails closed", async (t) => {
+    // No rejection from the clock seam may escape the runner unhandled.
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => unhandled.push(reason)
+    process.on("unhandledRejection", onUnhandled)
+    t.after(() => process.off("unhandledRejection", onUnhandled))
     // An Error and a non-Error rejection must both fail the run: the first
     // keeps its message, the second is stringified for the notice.
     for (const rejection of [
@@ -1677,14 +1849,23 @@ test("a worker creation rejection during the startup timeout fails closed", asyn
         const writes: string[] = []
         let releases = 0
 
-        let createStarted: () => void = () => {}
-        const createStartedPromise = new Promise<void>((resolve) => {
-            createStarted = resolve
-        })
+        let createStarted = false
+        let createRejected = false
         let rejectCreate: (error: unknown) => void = () => {}
         const createGate = new Promise<never>((_resolve, reject) => {
             rejectCreate = reject
         })
+        // Reject the pending create from the injected clock instead of a real
+        // sleep. The runner calls `now()` again only inside `settleLateChild`,
+        // which it reaches solely after the startup timeout won the create
+        // race, so this rejection ordering is deterministic under c8.
+        const now = () => {
+            if (createStarted && !createRejected) {
+                createRejected = true
+                rejectCreate(rejection)
+            }
+            return 0
+        }
 
         const lock: OobSessionLock = {
             directory: "/locks",
@@ -1730,7 +1911,7 @@ test("a worker creation rejection during the startup timeout fails closed", asyn
         }
         const session = {
             create() {
-                createStarted()
+                createStarted = true
                 return createGate
             },
             async prompt() {
@@ -1756,6 +1937,9 @@ test("a worker creation rejection during the startup timeout fails closed", asyn
             },
         }
 
+        const timeoutCount = () =>
+            process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length
+        const timeoutsBefore = timeoutCount()
         const running = runOutOfBandAgent({
             session: session as any,
             host: harness.host,
@@ -1765,9 +1949,10 @@ test("a worker creation rejection during the startup timeout fails closed", asyn
             directory: "/tmp/project",
             instruction: "compress",
             // The frozen clock leaves the startup timer as the only live path;
-            // it wins the create race while the rejection is still in cleanup.
+            // it wins the create race, then the injected clock rejects the
+            // pending create during bounded cleanup.
             deadlineAt: 10,
-            now: () => 0,
+            now,
             cleanupTimeoutMs: 200,
             lock,
             lockHeartbeatIntervalMs: 1000,
@@ -1777,11 +1962,16 @@ test("a worker creation rejection during the startup timeout fails closed", asyn
             },
         })
 
-        await createStartedPromise
-        // Let the startup timer win the race before the create rejects.
-        await new Promise((resolve) => setTimeout(resolve, 20))
-        rejectCreate(rejection)
         const result = await running
+        // Drain the event loop so a rejected promise with no handler would be
+        // reported before the assertions below.
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        assert.equal(createRejected, true, "the clock seam must reject the pending create")
+        assert.equal(unhandled.length, 0, "the rejected create must stay handled")
+        assert.ok(
+            timeoutCount() <= timeoutsBefore,
+            "the startup and cleanup timers must be cleared before the run returns",
+        )
 
         assert.equal(
             result.stopped,

@@ -3123,9 +3123,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
 
     // The heartbeat is stopped and `runReleased` is set, so no in-flight beat
     // can observe a takeover from here on. A loss recorded at this boundary is
-    // therefore final: it outranks every outcome, including a completed round
-    // whose cleanup publication was skipped, and must surface as the takeover
-    // failure rather than a success.
+    // therefore final for the returned result: it outranks every outcome,
+    // including a completed round whose cleanup publication was skipped, and
+    // must surface as the takeover failure rather than a success. It does not
+    // suppress the typed cleanup failures below: those throw instead of
+    // returning, so the caller sees the cleanup error and never observes a
+    // returned takeover result.
     if (lockLost) {
         stopped = "failed"
         stopDetail = "the out-of-band compression lock was taken over by another process"
