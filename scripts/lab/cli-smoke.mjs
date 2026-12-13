@@ -18,8 +18,11 @@
  *   # Real server on the host, explicit binary (no Docker):
  *   DCP_SMOKE_OPENCODE_BIN=/absolute/path/to/opencode2 node scripts/lab/cli-smoke.mjs --host
  *
- *   # Reuse an existing build:
+ *   # Reuse an existing build (prerequisites are still checked first):
  *   node scripts/lab/cli-smoke.mjs --built
+ *
+ *   # Script-only self-test (no Docker, binary, CLI, or plugin needed):
+ *   DCP_SMOKE_SELFTEST=1 node tests/lab/cli-smoke.mjs
  *
  * Options:
  *   --built            Do not rebuild; require dist/cli/main.js
@@ -29,6 +32,9 @@
  *   -h, --help         Show this help
  *
  * Exit codes: 0 proof passed, 1 harness failure, 2 prerequisites missing (SKIP).
+ * Prerequisites (Docker daemon/image or the host binary) are checked before the
+ * build, so a SKIP never wastes a build. A failed run always keeps and prints
+ * the temporary root; a successful run removes it unless --keep is given.
  */
 
 import { execFileSync, spawnSync } from "node:child_process"
@@ -65,8 +71,14 @@ if (help) {
             "Host path (no Docker):",
             "  DCP_SMOKE_OPENCODE_BIN=/absolute/path/to/opencode2 node scripts/lab/cli-smoke.mjs --host",
             "",
+            "Self-test (no Docker, binary, CLI, or plugin needed):",
+            "  DCP_SMOKE_SELFTEST=1 node tests/lab/cli-smoke.mjs",
+            "",
             "The offline deterministic fallback is:",
             "  npm run build && node --import tsx tests/lab/cli-fixture.mjs",
+            "",
+            "Exit 2 (SKIPPED) when Docker/binary prerequisites are missing; they",
+            "are checked before any build. Failures keep and print the temp root.",
         ].join("\n"),
     )
     process.exit(0)
@@ -107,33 +119,20 @@ const isolated = join(root, "isolated")
 mkdirSync(artifacts, { recursive: true })
 mkdirSync(isolated, { recursive: true })
 
-try {
-    if (!built) {
-        console.log("Building DCP and the thin CLI…")
-        run("npm", ["run", "build"], { stdio: "inherit" })
-    }
-    if (!existsSync(join(repo, "dist/cli/main.js")))
-        throw new Error("dist/cli/main.js is missing; run npm run build or omit --built")
+const hostMode = useHost || Boolean(process.env.DCP_SMOKE_OPENCODE_BIN)
+const hostBinary = process.env.DCP_SMOKE_OPENCODE_BIN
+let failed = false
 
-    if (useHost || process.env.DCP_SMOKE_OPENCODE_BIN) {
-        const binary = process.env.DCP_SMOKE_OPENCODE_BIN
-        if (!binary)
+try {
+    // Check every prerequisite before doing any expensive work. A missing
+    // Docker daemon, image, or host binary means SKIP (exit 2), not a build.
+    if (hostMode) {
+        if (!hostBinary)
             skip(
                 "--host requires DCP_SMOKE_OPENCODE_BIN=/absolute/path/to/opencode2; refusing to guess a binary",
             )
-        const result = spawnSync(process.execPath, [runner], {
-            cwd: repo,
-            stdio: "inherit",
-            env: {
-                ...process.env,
-                DCP_SMOKE_OPENCODE_BIN: binary,
-                DCP_SMOKE_CLI: join(repo, "dist/cli/main.js"),
-                DCP_SMOKE_PLUGIN: repo,
-                DCP_SMOKE_ROOT: isolated,
-                DCP_SMOKE_KEEP: keep ? "1" : process.env.DCP_SMOKE_KEEP || "",
-            },
-        })
-        process.exitCode = result.status ?? 1
+        if (hostBinary.includes("/") && !existsSync(hostBinary))
+            skip(`DCP_SMOKE_OPENCODE_BIN=${hostBinary} does not exist`)
     } else {
         if (!dockerAvailable())
             skip(
@@ -147,7 +146,31 @@ try {
                 `Docker image ${image} is missing. Build it with: docker build -t ${image} tests/lab`,
             )
         }
+    }
 
+    if (!built) {
+        console.log("Building DCP and the thin CLI…")
+        run("npm", ["run", "build"], { stdio: "inherit" })
+    }
+    if (!existsSync(join(repo, "dist/cli/main.js")))
+        throw new Error("dist/cli/main.js is missing; run npm run build or omit --built")
+
+    if (hostMode) {
+        const result = spawnSync(process.execPath, [runner], {
+            cwd: repo,
+            stdio: "inherit",
+            env: {
+                ...process.env,
+                DCP_SMOKE_OPENCODE_BIN: hostBinary,
+                DCP_SMOKE_CLI: join(repo, "dist/cli/main.js"),
+                DCP_SMOKE_PLUGIN: repo,
+                DCP_SMOKE_ROOT: isolated,
+                DCP_SMOKE_KEEP: keep ? "1" : process.env.DCP_SMOKE_KEEP || "",
+            },
+        })
+        process.exitCode = result.status ?? 1
+        if (process.exitCode !== 0) failed = true
+    } else {
         console.log("Packing DCP for the lab container…")
         run("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", artifacts])
         const tarball = readdirSync(artifacts).find((name) => name.endsWith(".tgz"))
@@ -185,16 +208,21 @@ try {
             env: { ...process.env },
         })
         process.exitCode = result.status ?? 1
+        if (process.exitCode !== 0) failed = true
     }
 } catch (error) {
     if (error.skip) {
         console.error(`SKIPPED: ${error.message}`)
         process.exitCode = 2
     } else {
+        failed = true
         console.error(`cli-smoke: ${error.message}`)
         process.exitCode = 1
     }
 } finally {
+    // A failure must leave the artifacts on disk: the runner keeps its own
+    // root, and deleting this parent would destroy it. Print the exact path.
     if (keep || process.env.DCP_SMOKE_KEEP === "1") console.error(`kept temporary root: ${root}`)
+    else if (failed) console.error(`cli-smoke failed; kept temporary root: ${root}`)
     else rmSync(root, { recursive: true, force: true })
 }
