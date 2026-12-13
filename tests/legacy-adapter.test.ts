@@ -8,7 +8,7 @@ import {
     type LegacyToolFactoryInput,
     type ZodToolDescriptor,
 } from "../lib/tools/legacy-adapter"
-import { createCompressMessageTool, createCompressRangeTool } from "../lib/tools/legacy-tools"
+import { createCompressMessageTool, createCompressRangeTool } from "../lib/compress"
 
 function captureFactory() {
     const built: LegacyToolFactoryInput[] = []
