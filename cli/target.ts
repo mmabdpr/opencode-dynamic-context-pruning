@@ -70,6 +70,20 @@ export interface LoadedTarget {
 }
 
 /**
+ * The V2 SDK's generated `RequestResult` returns the parsed HTTP body in
+ * `result.data`; for the v2 endpoints that body is itself enveloped as
+ * `{ data: <payload> }` (`V2SessionGetResponses`, `V2SessionContextResponses`,
+ * `V2AgentListResponses`). `cli/types.ts` narrows the transport seam to the
+ * payload, but the cast cannot change the runtime shape, so unwrap once here.
+ */
+function envelope<T>(body: unknown): T | undefined {
+    if (body === null || typeof body !== "object") {
+        return undefined
+    }
+    return (body as { data?: T }).data
+}
+
+/**
  * Fetch one session or throw the CLI's stable error.
  *
  * `@opencode-ai/sdk`'s generated `SessionV2Info` type is older than the live
@@ -78,12 +92,13 @@ export interface LoadedTarget {
  */
 export async function fetchSession(client: SdkClient, sessionID: string): Promise<SessionV2Info> {
     const result = await client.v2.session.get({ sessionID })
-    // SDK envelopes carry either `data` or `error`; an error envelope is a
-    // failure even when the generated type leaves both fields optional.
-    if (result.error !== undefined || !result.data) {
+    // A transport `error` envelope is a failure even when a contradictory body
+    // is present, and an empty `{ data: undefined }` body is not a session.
+    const session = result.error === undefined ? envelope<SessionV2Info>(result.data) : undefined
+    if (!session) {
         throw new Error(`OpenCode returned no session for ${sessionID}`)
     }
-    return result.data
+    return session
 }
 
 function sessionPermissionRules(session: SessionV2Info): PermissionRule[] {
@@ -101,20 +116,24 @@ export function legacySessionClient(client: SdkClient): any {
             client.v2.session.get({ sessionID }),
             client.v2.session.context({ sessionID }),
         ])
-        return { session, context }
+        return {
+            session:
+                session.error === undefined ? envelope<SessionV2Info>(session.data) : undefined,
+            context:
+                context.error === undefined ? envelope<SessionMessage[]>(context.data) : undefined,
+        }
     }
     return {
         session: {
-            get: async ({ path }: { path: { id: string } }) => {
-                const { session } = await load(path.id)
-                return session
-            },
+            get: async ({ path }: { path: { id: string } }) => ({
+                data: (await load(path.id)).session,
+            }),
             messages: async ({ path }: { path: { id: string } }) => {
                 const { session, context } = await load(path.id)
-                if (!session.data || !context.data) {
+                if (!session || !context) {
                     return { data: [] }
                 }
-                return { data: history(context.data as any, session.data as any) }
+                return { data: history(context as any, session as any) }
             },
         },
     }
@@ -171,21 +190,27 @@ export async function loadTarget(input: LoadTargetInput): Promise<LoadedTarget> 
         sessionPromise,
         input.client.v2.session.context({ sessionID: input.sessionID }),
     ])
-    if (contextResult.error !== undefined || !Array.isArray(contextResult.data)) {
+    const context =
+        contextResult.error === undefined
+            ? envelope<SessionMessage[]>(contextResult.data)
+            : undefined
+    if (!Array.isArray(context)) {
         throw new Error(`OpenCode returned no context for ${input.sessionID}`)
     }
 
-    const entries = contextResult.data
+    const entries = context
     const agentID = selectAgent(session, entries, input.agentID)
 
     // Agents are directory-scoped, so list them for the session's directory.
     const agentsResult = await input.client.v2.agent.list({
         location: { directory: session.location.directory },
     })
-    if (agentsResult.error !== undefined) {
+    const agents =
+        agentsResult.error === undefined ? envelope<AgentV2Info[]>(agentsResult.data) : undefined
+    if (!Array.isArray(agents)) {
         throw new Error(`OpenCode did not return agent ${agentID}`)
     }
-    const agent = agentsResult.data?.find((candidate) => candidate.id === agentID)
+    const agent = agents.find((candidate) => candidate.id === agentID)
     if (!agent) {
         throw new Error(`OpenCode did not return agent ${agentID}`)
     }

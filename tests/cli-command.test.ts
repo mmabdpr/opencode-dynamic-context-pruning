@@ -78,35 +78,28 @@ function sdk(input: {
     agentError?: unknown
     onAgentList?: (value: any) => void
 }): SdkClient {
+    // The real SDK returns the parsed body in `data`, and the V2 success bodies
+    // are enveloped as `{ data: payload }`; mirror that so these tests exercise
+    // the same contract as the server.
+    const envelope = (payload: unknown, error: unknown) =>
+        error === undefined ? { data: { data: payload } } : { error }
     return {
         v2: {
             session: {
-                get: async () => ({
-                    ...(input.sessionError !== undefined ? { error: input.sessionError } : {}),
-                    ...(input.sessionError === undefined
-                        ? { data: input.session ?? sessionInfo() }
-                        : {}),
-                }),
-                context: async () => ({
-                    ...(input.contextError !== undefined ? { error: input.contextError } : {}),
-                    ...(input.contextError === undefined
-                        ? { data: input.entries ?? [userEntry()] }
-                        : {}),
-                }),
+                get: async () => envelope(input.session ?? sessionInfo(), input.sessionError),
+                context: async () => envelope(input.entries ?? [userEntry()], input.contextError),
             },
             agent: {
                 list: async (value?: any) => {
                     input.onAgentList?.(value)
-                    return {
-                        ...(input.agentError !== undefined ? { error: input.agentError } : {}),
-                        ...(input.agentError === undefined
-                            ? { data: input.agents ?? [{ id: "build", permissions: [] }] }
-                            : {}),
-                    }
+                    return envelope(
+                        input.agents ?? [{ id: "build", permissions: [] }],
+                        input.agentError,
+                    )
                 },
             },
         },
-    }
+    } as unknown as SdkClient
 }
 
 function loadedTarget(overrides: Record<string, any> = {}): any {
