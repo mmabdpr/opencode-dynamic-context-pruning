@@ -47,7 +47,12 @@ export interface StorageIo {
     existsSync(path: string): boolean
     mkdir(path: string, options: { recursive: boolean }): Promise<void>
     readFile(path: string, encoding: "utf-8"): Promise<string>
-    writeFile(path: string, content: string, encoding: "utf-8"): Promise<void>
+    writeFile(
+        path: string,
+        content: string,
+        encoding: "utf-8",
+        options?: { signal?: AbortSignal },
+    ): Promise<void>
     readdir(path: string): Promise<string[]>
 }
 
@@ -56,6 +61,25 @@ export interface StorageOptions {
     baseDir?: string
     /** Overrides any subset of the filesystem seam. */
     io?: Partial<StorageIo>
+    /**
+     * Rethrow write failures instead of swallowing them. Callers that must
+     * report a failed save (compression RPC) opt in; every legacy caller keeps
+     * the best-effort behavior.
+     */
+    throwOnError?: boolean
+    /**
+     * Cancels an outstanding write when a caller's bounded cleanup decides the
+     * run no longer owns the target. The real adapter forwards it to
+     * `fs.writeFile`; in-memory fakes can reject or skip a cancelled write.
+     */
+    signal?: AbortSignal
+    /**
+     * Publication fence. Invoked immediately before the authoritative file
+     * write (and before creating the storage directory) so a caller that has
+     * lost ownership can throw instead of committing stale state. Throwing is
+     * a no-write signal; `throwOnError` decides whether the caller observes it.
+     */
+    assertOwnership?: () => void
 }
 
 const nodeStorageIo: StorageIo = {
@@ -64,7 +88,8 @@ const nodeStorageIo: StorageIo = {
         await fs.mkdir(path, options)
     },
     readFile: (path, encoding) => fs.readFile(path, encoding),
-    writeFile: (path, content, encoding) => fs.writeFile(path, content, encoding),
+    writeFile: (path, content, encoding, options) =>
+        fs.writeFile(path, content, { encoding, signal: options?.signal }),
     readdir: (path) => fs.readdir(path),
 }
 
@@ -98,11 +123,15 @@ async function writePersistedSessionState(
 ): Promise<void> {
     const io = resolveStorageIo(options)
     const dir = resolveStorageDir(options)
+    options?.assertOwnership?.()
     await ensureStorageDir(io, dir)
 
     const filePath = getSessionFilePath(dir, sessionId)
     const content = JSON.stringify(state, null, 2)
-    await io.writeFile(filePath, content, "utf-8")
+    // Re-check at the commit point: losing ownership between the check above
+    // and this call must never publish state for a lock another run holds.
+    options?.assertOwnership?.()
+    await io.writeFile(filePath, content, "utf-8", { signal: options?.signal })
 
     logger.info("Saved session state to disk", {
         sessionId,
@@ -121,9 +150,19 @@ export async function saveSessionState(
             return
         }
 
+        // The in-memory "compress-pending" marker is an internal bypass, not a
+        // user toggle. Persist only the user's real choice: when the marker is
+        // active keep whatever manual mode was already stored instead of
+        // turning the temporary bypass into "manual on". With no stored value,
+        // omit the field entirely so the next load keeps the configured
+        // default instead of silently persisting "off".
+        const markerActive = sessionState.manualMode === "compress-pending"
+        const persistedManualMode = markerActive
+            ? await loadManualModeSetting(sessionState.sessionId, logger, options)
+            : undefined
+
         const state: PersistedSessionState = {
             sessionName: sessionName,
-            manualMode: !!sessionState.manualMode,
             prune: {
                 tools: Object.fromEntries(sessionState.prune.tools),
                 messages: serializePruneMessagesState(sessionState.prune.messages),
@@ -136,6 +175,11 @@ export async function saveSessionState(
             stats: sessionState.stats,
             lastUpdated: new Date().toISOString(),
         }
+        if (persistedManualMode !== undefined) {
+            state.manualMode = persistedManualMode
+        } else if (!markerActive) {
+            state.manualMode = sessionState.manualMode === "active"
+        }
 
         await writePersistedSessionState(sessionState.sessionId, state, logger, options)
     } catch (error: any) {
@@ -143,20 +187,34 @@ export async function saveSessionState(
             sessionId: sessionState.sessionId,
             error: error?.message,
         })
+        if (options?.throwOnError) {
+            throw error
+        }
     }
 }
 
-export async function loadSessionState(
+export type SessionStateLoadResult =
+    | { kind: "missing" }
+    | { kind: "loaded"; state: PersistedSessionState }
+    | { kind: "failed"; error: unknown }
+
+/**
+ * Read persisted session state while preserving the difference between a
+ * session that was never saved and a read/parse failure. A caller that
+ * publishes state must treat `failed` as a no-write terminal outcome instead
+ * of assuming an empty state.
+ */
+export async function loadSessionStateResult(
     sessionId: string,
     logger: Logger,
     options?: StorageOptions,
-): Promise<PersistedSessionState | null> {
+): Promise<SessionStateLoadResult> {
     const io = resolveStorageIo(options)
     try {
         const filePath = getSessionFilePath(resolveStorageDir(options), sessionId)
 
         if (!io.existsSync(filePath)) {
-            return null
+            return { kind: "missing" }
         }
 
         const content = await io.readFile(filePath, "utf-8")
@@ -176,7 +234,7 @@ export async function loadSessionState(
             logger.warn("Invalid session state file, ignoring", {
                 sessionId: sessionId,
             })
-            return null
+            return { kind: "failed", error: new Error("Invalid session state file") }
         }
 
         const rawContextLimitAnchors = Array.isArray(state.nudges.contextLimitAnchors)
@@ -231,14 +289,23 @@ export async function loadSessionState(
             sessionId: sessionId,
         })
 
-        return state
+        return { kind: "loaded", state }
     } catch (error: any) {
         logger.warn("Failed to load session state", {
             sessionId: sessionId,
             error: error?.message,
         })
-        return null
+        return { kind: "failed", error }
     }
+}
+
+export async function loadSessionState(
+    sessionId: string,
+    logger: Logger,
+    options?: StorageOptions,
+): Promise<PersistedSessionState | null> {
+    const result = await loadSessionStateResult(sessionId, logger, options)
+    return result.kind === "loaded" ? result.state : null
 }
 
 function emptyPersistedState(manualMode: boolean): PersistedSessionState {
