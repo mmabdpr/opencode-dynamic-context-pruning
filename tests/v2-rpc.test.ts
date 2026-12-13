@@ -7464,8 +7464,15 @@ test("out-of-band hooks isolate worker tools and cache the session classificatio
             messages: [],
             tools: { compress: {}, dcp_oob_read: {} },
         }
-        await contextHook({ ...event, tools: { ...event.tools } })
-        await contextHook({ ...event, tools: { ...event.tools } })
+        const lookupsBefore = h.sessionGets()
+        const first = { ...event, tools: { ...event.tools } }
+        await contextHook(first)
+        assert.deepEqual(Object.keys(first.tools), ["dcp_oob_read"])
+        assert.equal(h.sessionGets(), lookupsBefore + 1)
+        const second = { ...event, tools: { ...event.tools } }
+        await contextHook(second)
+        assert.deepEqual(Object.keys(second.tools), ["dcp_oob_read"])
+        assert.equal(h.sessionGets(), lookupsBefore + 1, "the classification is cached")
     } finally {
         await cleanup()
     }
