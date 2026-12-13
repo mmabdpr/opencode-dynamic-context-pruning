@@ -185,25 +185,30 @@ test("setup builds the default lock through the injected factory", async () => {
 test("lock resolution prefers an injected lock, then a factory, then the default", () => {
     const injected = lockSeam()
     const fromFactory = lockSeam()
+    const fromDefault = lockSeam()
+    let defaultCalls = 0
+    const createDefaultLock = () => {
+        defaultCalls += 1
+        return fromDefault
+    }
+
     assert.equal(
-        resolveOobLock({ lock: injected, createLock: () => fromFactory }, () => lockSeam()),
+        resolveOobLock({ lock: injected, createLock: () => fromFactory }, createDefaultLock),
         injected,
         "an injected lock wins and no factory runs",
     )
+    assert.equal(defaultCalls, 0, "an injected lock must not evaluate the default factory")
 
     assert.equal(
-        resolveOobLock({ createLock: () => fromFactory }, () => lockSeam()),
+        resolveOobLock({ createLock: () => fromFactory }, createDefaultLock),
         fromFactory,
         "the injected factory wins over the default",
     )
+    assert.equal(defaultCalls, 0, "an injected factory must not evaluate the default factory")
 
-    let defaultCalls = 0
     assert.equal(
-        resolveOobLock({}, () => {
-            defaultCalls += 1
-            return fromFactory
-        }),
-        fromFactory,
+        resolveOobLock({}, createDefaultLock),
+        fromDefault,
         "the default factory is used only when nothing is injected",
     )
     assert.equal(defaultCalls, 1)
