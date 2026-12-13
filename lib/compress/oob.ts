@@ -10,7 +10,7 @@ import { countAllMessageTokens, countTokens, getCurrentParams } from "../token-u
 import { analyzeContextTokens } from "../commands/context"
 import { history } from "../v2/messages"
 import type { CompressRangeToolArgs } from "./types"
-import { defineTool, z, type ToolDefinition } from "./tool-spec"
+import type { ToolDescriptor, ToolExecutionContext } from "./tool-spec"
 import {
     allocateBlockId,
     allocateRunId,
@@ -76,7 +76,7 @@ export type LoadTarget = (
 export type OobSerialize = <T>(sessionID: string, operation: () => Promise<T>) => Promise<T>
 
 export interface LegacyRangeExecutor {
-    execute(args: CompressRangeToolArgs, toolCtx: any): Promise<string>
+    execute(args: CompressRangeToolArgs, toolCtx: ToolExecutionContext): Promise<unknown>
 }
 
 export interface LegacyRangeHooks {
@@ -1245,20 +1245,13 @@ function sliceByTokenBudget(
 }
 
 /**
- * V2-facing descriptor for a worker tool. The legacy definition remains the
- * internal implementation for the shared V1 executor, but the plugin
- * registration consumes only this portable schema/executor pair.
+ * Neutral descriptor for a worker tool: a portable input schema plus a
+ * V2-context executor. Registration consumes only this schema/executor pair.
  */
-export interface OutOfBandToolDefinition {
+export interface OutOfBandToolDefinition
+    extends ToolDescriptor<Record<string, unknown>, Record<string, unknown>> {
     name: (typeof OOB_TOOL_NAMES)[number]
-    description: string
-    input: Record<string, unknown>
     output: Record<string, unknown>
-    execute(
-        input: Record<string, unknown>,
-        context: { sessionID: string },
-    ): Promise<{ output: string }>
-    definition: ToolDefinition
 }
 
 function toolSchema(
@@ -1344,54 +1337,15 @@ function outOfBandInputSchema(name: (typeof OOB_TOOL_NAMES)[number]): Record<str
     )
 }
 
-/**
- * Typed V2 executor over the shared worker implementation. Errors propagate
- * unchanged, and the established string result is exposed as the V2 output.
- */
-function outOfBandExecutor(definition: ToolDefinition): OutOfBandToolDefinition["execute"] {
-    return async (input, context) =>
-        (await definition.execute(
-            input as never,
-            {
-                sessionID: context.sessionID,
-            } as never,
-        )) as { output: string }
-}
-
-function outOfBandDefinition(
-    name: (typeof OOB_TOOL_NAMES)[number],
-    definition: ToolDefinition,
-): OutOfBandToolDefinition {
-    return {
-        name,
-        description: definition.description,
-        input: outOfBandInputSchema(name),
-        output: { type: "string" },
-        execute: outOfBandExecutor(definition),
-        definition,
-    }
-}
-
 export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefinition[] {
-    const overview = defineTool({
+    const overview: OutOfBandToolDefinition = {
+        name: "dcp_oob_overview",
         description:
             "Inspect the target session bound to this out-of-band run: projected context, model limit, active compressed blocks with block refs and summary sizes, and paginated uncompressed candidate ranges. Never returns a full transcript.",
-        args: {
-            cursor: z
-                .number()
-                .int()
-                .min(0)
-                .optional()
-                .describe("Candidate-range cursor returned as nextCursor by a previous call."),
-            limit: z
-                .number()
-                .int()
-                .min(1)
-                .max(25)
-                .optional()
-                .describe("Maximum number of candidate ranges to return (default 8)."),
-        },
-        async execute(args, toolCtx) {
+        input: outOfBandInputSchema("dcp_oob_overview"),
+        output: { type: "string" },
+        async execute(input, toolCtx) {
+            const args = input as { cursor?: number; limit?: number }
             const run = requireRun(host, toolCtx.sessionID)
             const { state, messages } = await loadRunTarget(host, run)
             const modelLimit = state.modelContextLimit ?? 0
@@ -1475,36 +1429,21 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
             )
             return { output: lines.join("\n") }
         },
-    })
+    }
 
-    const read = defineTool({
+    const read: OutOfBandToolDefinition = {
+        name: "dcp_oob_read",
         description:
             "Read a bounded, resumable part of one uncompressed raw message range or one active compressed block summary in the bound target session. Returns nextCursor when unread content remains; never silently truncates.",
-        args: {
-            startRef: z
-                .string()
-                .describe("Message ref from overview, or a single active block ref."),
-            endRef: z
-                .string()
-                .optional()
-                .describe("Optional end message ref for a raw range. Defaults to startRef."),
-            cursor: z
-                .number()
-                .int()
-                .min(0)
-                .optional()
-                .describe("Character cursor returned as nextCursor by a previous read."),
-            maxTokens: z
-                .number()
-                .int()
-                .min(1)
-                .max(OOB_MAX_READ_TOKENS)
-                .optional()
-                .describe(
-                    `Maximum tokens for this read (default ${OOB_DEFAULT_READ_TOKENS}). The plugin also enforces a cumulative read budget.`,
-                ),
-        },
-        async execute(args, toolCtx) {
+        input: outOfBandInputSchema("dcp_oob_read"),
+        output: { type: "string" },
+        async execute(input, toolCtx) {
+            const args = input as {
+                startRef: string
+                endRef?: string
+                cursor?: number
+                maxTokens?: number
+            }
             const run = requireRun(host, toolCtx.sessionID)
             const { state, messages } = await loadRunTarget(host, run)
             const start = parseBoundaryId(args.startRef, state.idFormat)
@@ -1617,26 +1556,21 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
             ]
             return { output: lines.join("\n") }
         },
-    })
+    }
 
-    const compress = defineTool({
+    const compress: OutOfBandToolDefinition = {
+        name: "dcp_oob_compress",
         description:
             "Compress one raw message range, or replace one active compressed block summary, in the bound target session. Read the content first. Raw ranges use the normal range compressor, so protected-content preservation and summary-size guards apply.",
-        args: {
-            topic: z.string().describe("Short label (3-5 words) for the compression block."),
-            startId: z
-                .string()
-                .describe(
-                    "Start ref. Use message refs for a raw range, or the same active block ref in both startId and endId to replace one block summary.",
-                ),
-            endId: z
-                .string()
-                .describe(
-                    "End ref. Must be a message ref for a raw range, or match startId for a block.",
-                ),
-            summary: z.string().describe("Dense, faithful summary replacing the selected content."),
-        },
-        async execute(args, toolCtx) {
+        input: outOfBandInputSchema("dcp_oob_compress"),
+        output: { type: "string" },
+        async execute(input, toolCtx) {
+            const args = input as {
+                topic: string
+                startId: string
+                endId: string
+                summary: string
+            }
             const run = requireRun(host, toolCtx.sessionID)
             // The complete worker write (fresh read, revision/permission/
             // ownership validation, mutation, and save) runs inside ONE
@@ -1843,15 +1777,12 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                                 ],
                             },
                             {
+                                id: callId,
                                 sessionID: run.targetSessionID,
                                 messageID,
-                                callID: callId,
                                 agent: run.agent ?? "build",
-                                directory: run.directory,
-                                worktree: run.directory,
-                                abort: new AbortController().signal,
+                                progress: async () => {},
                                 ask: async () => {},
-                                metadata: () => {},
                             },
                         )
 
@@ -1920,13 +1851,9 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 ? host.serialize(run.targetSessionID, executeWrite)
                 : executeWrite()
         },
-    })
+    }
 
-    return [
-        outOfBandDefinition("dcp_oob_overview", overview),
-        outOfBandDefinition("dcp_oob_read", read),
-        outOfBandDefinition("dcp_oob_compress", compress),
-    ]
+    return [overview, read, compress]
 }
 
 function stopReasonFor(

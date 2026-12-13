@@ -211,7 +211,7 @@ function createHarness(
                 endId: entry.endId,
                 anchorMessageId,
                 compressMessageId: toolCtx.messageID,
-                compressCallId: toolCtx.callID,
+                compressCallId: toolCtx.id,
                 includedBlockIds: [],
                 consumedBlockIds: [],
                 parentBlockIds: [],
@@ -285,7 +285,7 @@ function createHarness(
         legacyFor: fakeLegacyFor,
     }
     const definitions = createOutOfBandTools(host)
-    const tools = new Map(definitions.map((entry) => [entry.name, entry.definition]))
+    const tools = new Map(definitions.map((entry) => [entry.name, entry]))
 
     function registerRun(overrides: Partial<OobRun> = {}): OobRun {
         const run: OobRun = {
@@ -324,10 +324,17 @@ function createHarness(
     }
 
     async function call(name: string, args: Record<string, unknown>, childID = "child-1") {
-        const definition = tools.get(name)
-        assert.ok(definition, `missing tool ${name}`)
-        const result = await definition.execute(args as any, { sessionID: childID } as any)
-        return typeof result === "string" ? result : (result as { output: string }).output
+        const descriptor = tools.get(name)
+        assert.ok(descriptor, `missing tool ${name}`)
+        const result = await descriptor.execute(args, {
+            id: "call-oob",
+            sessionID: childID,
+            agent: "build",
+            messageID: "msg-oob",
+            progress: async () => {},
+            ask: async () => {},
+        })
+        return typeof result === "string" ? result : String(result.output)
     }
 
     return { target, host, runtime, legacyCalls, registerRun, call, tools }
@@ -634,7 +641,7 @@ function rangeWriter(consumedBlockIds: number[], withCallId: boolean) {
                 endId: entry.endId,
                 anchorMessageId: "m1",
                 compressMessageId: "m1",
-                compressCallId: withCallId ? toolCtx.callID : undefined,
+                compressCallId: withCallId ? toolCtx.id : undefined,
                 includedBlockIds: [],
                 consumedBlockIds,
                 parentBlockIds: [],

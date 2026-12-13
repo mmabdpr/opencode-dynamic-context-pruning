@@ -1,4 +1,4 @@
-import { defineTool, z, type ToolDefinition } from "./tool-spec"
+import { z, type ToolDescriptor, type ToolExecutionContext } from "./tool-spec"
 import type { ToolContext } from "./types"
 import { countTokens } from "../token-utils"
 import { messageFormat } from "../prompts/extensions/tool"
@@ -13,9 +13,10 @@ import {
     wrapCompressedSummary,
 } from "./state"
 import type { CompressMessageToolArgs } from "./types"
+import { toLegacyTool, type ToolDefinition } from "../tools/legacy-adapter"
 
 function buildSchema(format: IdFormat) {
-    return {
+    return z.object({
         topic: z
             .string()
             .describe(
@@ -38,27 +39,38 @@ function buildSchema(format: IdFormat) {
                 }),
             )
             .describe("Batch of individual message summaries to create in one tool call"),
+    })
+}
+
+function runContext(toolCtx: ToolExecutionContext) {
+    return {
+        sessionID: toolCtx.sessionID,
+        ask: toolCtx.ask,
+        metadata: (input: { title: string }) => {
+            void toolCtx.progress({ title: input.title })
+        },
     }
 }
 
-export function createCompressMessageTool(ctx: ToolContext): ToolDefinition {
+export function createCompressMessageDescriptor(
+    ctx: ToolContext,
+): ToolDescriptor<ReturnType<typeof buildSchema>> {
     ctx.prompts.reload()
     const runtimePrompts = ctx.prompts.getRuntimePrompts()
 
-    return defineTool({
+    return {
+        name: "compress",
         description: runtimePrompts.compressMessage + messageFormat(ctx.state.idFormat),
-        args: buildSchema(ctx.state.idFormat),
+        input: buildSchema(ctx.state.idFormat),
         async execute(args, toolCtx) {
             const input = args as CompressMessageToolArgs
             validateArgs(input)
-            const callId =
-                typeof (toolCtx as unknown as { callID?: unknown }).callID === "string"
-                    ? (toolCtx as unknown as { callID: string }).callID
-                    : undefined
+            const callId = toolCtx.id
+            const run = runContext(toolCtx)
 
             const { rawMessages, searchContext } = await prepareSession(
                 ctx,
-                toolCtx,
+                run,
                 `Compress Message: ${input.topic}`,
             )
             const { plans, skippedIssues, skippedCount } = resolveMessages(
@@ -144,9 +156,13 @@ export function createCompressMessageTool(ctx: ToolContext): ToolDefinition {
                 })
             }
 
-            await finalizeSession(ctx, toolCtx, rawMessages, notifications, input.topic)
+            await finalizeSession(ctx, run, rawMessages, notifications, input.topic)
 
-            return formatResult(plans.length, skippedIssues, skippedCount)
+            return { content: formatResult(plans.length, skippedIssues, skippedCount) }
         },
-    })
+    }
+}
+
+export function createCompressMessageTool(ctx: ToolContext): ToolDefinition {
+    return toLegacyTool(createCompressMessageDescriptor(ctx))
 }

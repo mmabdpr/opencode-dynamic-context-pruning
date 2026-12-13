@@ -161,7 +161,7 @@ test("a range writer that creates no block fails the round without a reload or c
             },
         }),
     }
-    const tools = new Map(createOutOfBandTools(host).map((entry) => [entry.name, entry.definition]))
+    const tools = new Map(createOutOfBandTools(host).map((entry) => [entry.name, entry]))
     let run: { writes: number } | undefined
     const originalRegister = host.runtime.register.bind(host.runtime)
     host.runtime.register = (registered) => {
@@ -186,7 +186,14 @@ test("a range writer that creates no block fails the round without a reload or c
             assert.ok(read && compress)
             await read.execute(
                 { startRef: "@1@", endRef: "@3@", maxTokens: 200_000 } as any,
-                { sessionID: childSessionID } as any,
+                {
+                    id: "call-read",
+                    sessionID: childSessionID,
+                    agent: "build",
+                    messageID: "m3",
+                    progress: async () => {},
+                    ask: async () => {},
+                },
             )
             captured.reloadsBeforeWrite = reloads
             try {
@@ -197,7 +204,14 @@ test("a range writer that creates no block fails the round without a reload or c
                         endId: "@3@",
                         summary: "short summary",
                     } as any,
-                    { sessionID: childSessionID } as any,
+                    {
+                        id: "call-compress",
+                        sessionID: childSessionID,
+                        agent: "build",
+                        messageID: "m3",
+                        progress: async () => {},
+                        ask: async () => {},
+                    },
                 )
                 captured.rejection = new Error("the blockless write unexpectedly succeeded")
             } catch (error) {

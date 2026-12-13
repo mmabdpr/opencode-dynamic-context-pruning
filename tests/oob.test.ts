@@ -1658,12 +1658,12 @@ test("a worker write from an independent context queues and two publications bot
                     summaryTokens: 5,
                     durationMs: 0,
                     summary: "[Compressed conversation section]\nsummary",
-                    topic: String((toolCtx as any).callID ?? "call"),
+                    topic: String((toolCtx as any).id ?? "call"),
                     startId: "@1@",
                     endId: "@2@",
                     anchorMessageId: "m2",
                     compressMessageId: "m2",
-                    compressCallId: (toolCtx as any).callID,
+                    compressCallId: (toolCtx as any).id,
                     includedBlockIds: [],
                     consumedBlockIds: [],
                     parentBlockIds: [],
@@ -1708,7 +1708,7 @@ test("a worker write from an independent context queues and two publications bot
     host.runtime.register(run)
     const compress = createOutOfBandTools(host).find(
         (entry) => entry.name === "dcp_oob_compress",
-    )!.definition
+    )!
     const toolCtx = {
         sessionID: child,
         agent: "build",
@@ -2075,8 +2075,8 @@ test("a failing range write keeps the latest manual toggle across two rounds", a
             // The user enables manual mode after round two's marker is set,
             // then the worker's raw range write fails.
             state.manualMode = "active"
-            const read = tools.find((entry) => entry.name === "dcp_oob_read")!.definition
-            const compress = tools.find((entry) => entry.name === "dcp_oob_compress")!.definition
+            const read = tools.find((entry) => entry.name === "dcp_oob_read")!
+            const compress = tools.find((entry) => entry.name === "dcp_oob_compress")!
             const toolCtx = {
                 sessionID: childSessionID,
                 agent: "build",
@@ -3937,9 +3937,9 @@ test("a successful write followed by a stalled projection reports committed metr
         legacyFor: () => ({ execute: async () => "" }),
     }
     const tools = createOutOfBandTools(host)
-    const read = tools.find((entry) => entry.name === "dcp_oob_read")!.definition
-    const compress = tools.find((entry) => entry.name === "dcp_oob_compress")!.definition
-    const overview = tools.find((entry) => entry.name === "dcp_oob_overview")!.definition
+    const read = tools.find((entry) => entry.name === "dcp_oob_read")!
+    const compress = tools.find((entry) => entry.name === "dcp_oob_compress")!
+    const overview = tools.find((entry) => entry.name === "dcp_oob_overview")!
     let sawWrite = false
     let registered: any
     let committed: { tokens: number; blocks: number; chunks: number } | undefined
@@ -4065,7 +4065,7 @@ test("a worker persistence fence that expires reports a timeout with zero writes
     }
     const compress = createOutOfBandTools(host).find(
         (entry) => entry.name === "dcp_oob_compress",
-    )!.definition
+    )!
     const originalRegister = runtime.register.bind(runtime)
     runtime.register = (run) => {
         originalRegister(run)
@@ -4255,7 +4255,7 @@ test("a successful write whose first post-write reload stalls reports the commit
     }
     const compress = createOutOfBandTools(host).find(
         (entry) => entry.name === "dcp_oob_compress",
-    )!.definition
+    )!
     let registered: any
     const originalRegister = runtime.register.bind(runtime)
     runtime.register = (run) => {
@@ -4843,7 +4843,7 @@ test("the block replacement tool records a persistence failure on the run", asyn
         legacyFor: () => ({ execute: async () => "" }),
     }
     const tools = createOutOfBandTools(host)
-    const compress = tools.find((entry) => entry.name === "dcp_oob_compress")!.definition
+    const compress = tools.find((entry) => entry.name === "dcp_oob_compress")!
 
     await assert.rejects(
         compress.execute(
