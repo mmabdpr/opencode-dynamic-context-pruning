@@ -844,6 +844,11 @@ test("a worker write fence entered after the deadline writes nothing and the rou
     const harness = createHarness({ maxWrites: 3 })
     const state = harness.target.state
     const blocksBefore = state.prune.messages.activeBlockIds.size
+    // The worker tools carry an independent wall-clock expiry derived from the
+    // remaining monotonic budget. Keep that window far larger than this test's
+    // real runtime so the injected monotonic clock, not real elapsed time (or
+    // c8's instrumentation overhead), decides when the commit fence expires.
+    const deadline = 60_000
     let clock = 0
     const interrupts: string[] = []
     const files = new Map<string, string>()
@@ -879,7 +884,7 @@ test("a worker write fence entered after the deadline writes nothing and the rou
             await harness.call("dcp_oob_read", { startRef: "@1@", endRef: "@3@" }, sessionID)
             // Cross the run's monotonic deadline before the worker's commit
             // fence is consulted.
-            clock = 200
+            clock = deadline + 1
             await assert.rejects(
                 harness.call(
                     "dcp_oob_compress",
@@ -920,7 +925,7 @@ test("a worker write fence entered after the deadline writes nothing and the rou
         sessionID: harness.target.sessionID,
         directory: "/tmp/project",
         instruction: "compress",
-        deadlineAt: 100,
+        deadlineAt: deadline,
         now: () => clock,
         cleanupTimeoutMs: 10,
         removeChild: async (sessionID: string) => {
@@ -937,6 +942,68 @@ test("a worker write fence entered after the deadline writes nothing and the rou
     assert.equal(harness.legacyCalls.length, 0, "the fenced write must not be applied")
     assert.deepEqual(interrupts, ["child-deadline-write"])
     assert.equal(writes.length, 0, "a deadlined run must not persist")
+})
+
+test("a worker rejection at or after the monotonic deadline is a timeout, not a failure", async () => {
+    const harness = createHarness()
+    const state = harness.target.state
+    const interrupts: string[] = []
+    let clock = 0
+    const childID = "child-late-rejection"
+
+    const session = {
+        async create() {
+            return { id: childID }
+        },
+        async prompt() {
+            // A worker tool can reject through a non-typed path (for example
+            // its independent wall-clock expiry) once the run is already past
+            // its monotonic deadline. Whichever rejection reaches the runner
+            // first, the stop reason must read the deadline state.
+            clock = 200
+            throw new Error("worker tool rejected after the deadline")
+        },
+        async wait() {},
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
+        },
+        async synthetic() {},
+        async interrupt({ sessionID }: { sessionID: string }) {
+            interrupts.push(sessionID)
+        },
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 100,
+        now: () => clock,
+        cleanupTimeoutMs: 10,
+        removeChild: async (sessionID: string) => {
+            interrupts.push(sessionID)
+        },
+        lock: harness.host.lock,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0)
+    assert.equal(harness.legacyCalls.length, 0)
+    assert.deepEqual(interrupts, [childID])
 })
 
 test("runs an autonomous child that reads, decides, writes, and reports", async () => {

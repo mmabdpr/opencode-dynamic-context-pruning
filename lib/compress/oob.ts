@@ -2576,8 +2576,16 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 // `timeout` before rejecting. A prompt or wait rejection that
                 // carries the typed deadline error must be routed through the
                 // timeout path; the generic failure path would turn the fence
-                // into a failed round and drop the timeout partial.
-                if (roundError instanceof OobDeadlineExceededError || run.status === "timeout") {
+                // into a failed round and drop the timeout partial. A worker
+                // tool can also reject through its independent wall-clock
+                // expiry check before the deadline timer callback runs, so the
+                // single stop-reason decision must read the monotonic deadline
+                // state rather than whichever rejection happened to win.
+                if (
+                    roundError instanceof OobDeadlineExceededError ||
+                    run.status === "timeout" ||
+                    now() >= deadline
+                ) {
                     roundTimedOut = true
                     run.status = "timeout"
                     run.ownership.active = false
