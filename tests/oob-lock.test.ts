@@ -37,7 +37,10 @@ class FakeFileSystem implements OobLockFileSystem {
 
     now = () => Date.now()
 
-    async mkdir(): Promise<unknown> {
+    readonly mkdired: string[] = []
+
+    async mkdir(path: string): Promise<unknown> {
+        this.mkdired.push(path)
         return undefined
     }
 
@@ -583,4 +586,17 @@ test("renewal detects a replaced path before the heartbeat is consulted", async 
     assert.equal(await handle.renew(0), false)
     assert.equal(handle.isHeld(), false)
     assert.equal(await handle.renew(0), false)
+})
+
+test("the default directory falls back to the home data directory without XDG", async () => {
+    const { homedir } = await import("node:os")
+    const { join } = await import("node:path")
+    const fileSystem = new FakeFileSystem()
+    const lock = createOobSessionLock({ fileSystem, env: () => undefined })
+
+    await lock.tryAcquire("ses_home", "run-home")
+
+    assert.deepEqual(fileSystem.mkdired, [
+        join(homedir(), ".local", "share", "opencode", "storage", "plugin", "dcp", "locks"),
+    ])
 })
