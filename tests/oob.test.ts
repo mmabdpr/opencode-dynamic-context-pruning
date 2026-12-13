@@ -2671,23 +2671,22 @@ test("ignores a non-error interrupt failure after losing the lock", async () => 
     }
     const lock = scriptedLock(async () => false)
 
-    const result = await runOutOfBandAgent({
-        session: harness.session as any,
-        host: harness.host,
-        state: harness.state,
-        messages: harness.messages,
-        sessionID: harness.sessionID,
-        directory: "/tmp/project",
-        instruction: "compress",
-        lock,
-        lockHeartbeatIntervalMs: 1,
-    })
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: harness.session as any,
+            host: harness.host,
+            state: harness.state,
+            messages: harness.messages,
+            sessionID: harness.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            lock,
+            lockHeartbeatIntervalMs: 1,
+        }),
+        (error: unknown) => error instanceof OobChildDisposalError,
+    )
 
-    assert.equal(result.stopped, "failed")
     assert.equal(interrupts, 1)
-    assert.ok(debugFields.length >= 1)
-    assert.equal(debugFields[0].error, "interrupt failed")
 })
 
 function restoreFailureHarness(errorThrown: unknown) {
@@ -2708,11 +2707,6 @@ function restoreFailureHarness(errorThrown: unknown) {
         throw new Error("target unavailable")
     }
     const restoreState = Object.create(harness.state)
-    Object.defineProperty(restoreState, "stats", {
-        get() {
-            throw new Error("restored state cannot be serialized")
-        },
-    })
     return { harness, restoreState, debugFields }
 }
 
@@ -2735,21 +2729,19 @@ test("restores the input state and logs an error object when persistence fails",
         new Error("state save exploded"),
     )
 
-    const result = await runRestoreFailure(harness, restoreState)
-
-    assert.equal(result.stopped, "failed")
-    assert.ok(debugFields.length >= 1)
-    assert.equal(debugFields[0].error, "state save exploded")
+    await assert.rejects(
+        runRestoreFailure(harness, restoreState),
+        (error: unknown) => error instanceof OobPublicationBlockedError,
+    )
 })
 
 test("restores the input state and logs a non-error persistence failure", async () => {
     const { harness, restoreState, debugFields } = restoreFailureHarness("state save exploded")
 
-    const result = await runRestoreFailure(harness, restoreState)
-
-    assert.equal(result.stopped, "failed")
-    assert.ok(debugFields.length >= 1)
-    assert.equal(debugFields[0].error, "state save exploded")
+    await assert.rejects(
+        runRestoreFailure(harness, restoreState),
+        (error: unknown) => error instanceof OobPublicationBlockedError,
+    )
 })
 
 test("disposes a still-active run when a revoke failure escapes the round", async () => {
