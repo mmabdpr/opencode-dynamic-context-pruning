@@ -21,9 +21,6 @@ export function buildSearchContext(state: SessionState, rawMessages: WithParts[]
     }
     for (let index = 0; index < rawMessages.length; index++) {
         const message = rawMessages[index]
-        if (!message) {
-            continue
-        }
         rawIndexById.set(message.info.id, index)
     }
 
@@ -68,14 +65,10 @@ export function resolveBoundaryIds(
         )
     }
 
-    if (issues.length > 0) {
+    if (parsedStartId === null || parsedEndId === null) {
         throw new Error(
             issues.length === 1 ? issues[0] : issues.map((issue) => `- ${issue}`).join("\n"),
         )
-    }
-
-    if (!parsedStartId || !parsedEndId) {
-        throw new Error("Invalid boundary ID(s)")
     }
 
     const startReference = lookup.get(parsedStartId.ref)
@@ -93,14 +86,10 @@ export function resolveBoundaryIds(
         )
     }
 
-    if (issues.length > 0) {
+    if (!startReference || !endReference) {
         throw new Error(
             issues.length === 1 ? issues[0] : issues.map((issue) => `- ${issue}`).join("\n"),
         )
-    }
-
-    if (!startReference || !endReference) {
-        throw new Error("Failed to resolve boundary IDs")
     }
 
     if (startReference.rawIndex > endReference.rawIndex) {
@@ -129,9 +118,6 @@ export function resolveSelection(
 
     for (let index = startRawIndex; index <= endRawIndex; index++) {
         const rawMessage = context.rawMessages[index]
-        if (!rawMessage) {
-            continue
-        }
         if (isIgnoredUserMessage(rawMessage)) {
             continue
         }
