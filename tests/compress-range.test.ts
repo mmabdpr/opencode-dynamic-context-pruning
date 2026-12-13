@@ -9,6 +9,8 @@ import {
 } from "../lib/state"
 import { rangeFormat } from "../lib/prompts/extensions/tool"
 import { COMPRESS_RANGE } from "../lib/prompts/compress-range"
+import { wrapCompressedSummary } from "../lib/compress/state"
+import { countTokens } from "../lib/token-utils"
 import type { PluginConfig } from "../lib/config"
 
 /**
@@ -569,6 +571,76 @@ test("compress range replaces an active block with a token-bearing summary", asy
     assert.deepEqual(replacement?.consumedBlockIds, [1])
     assert.equal(h.state.prune.messages.blocksById.get(1)?.active, false)
     const persisted = JSON.parse(h.memory.files.get(`/mem/dcp-range/${sessionID}.json`) ?? "")
+    assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
+})
+
+test("compress range accepts a block-only replacement below the content budget", async () => {
+    const sessionID = "ses_range_block_only_accept"
+    const rawMessages = buildMessages(sessionID)
+    const h = createHarness(sessionID, rawMessages, { parentID: "ses_parent" })
+
+    const seeded = {
+        blockId: 1,
+        runId: 1,
+        active: true,
+        deactivatedByUser: false,
+        compressedTokens: 10,
+        summaryTokens: 1500,
+        durationMs: 0,
+        mode: "range",
+        topic: "Seed",
+        batchTopic: "Seed",
+        startId: "m0001",
+        endId: "m0002",
+        anchorMessageId: "msg-assistant-1",
+        compressMessageId: "msg-seed",
+        compressCallId: "call-seed",
+        includedBlockIds: [],
+        consumedBlockIds: [],
+        parentBlockIds: [],
+        directMessageIds: [],
+        directToolIds: [],
+        effectiveMessageIds: ["msg-assistant-1"],
+        effectiveToolIds: [],
+        createdAt: 1,
+        summary: "Seed summary",
+    }
+    h.state.prune.messages.blocksById.set(1, seeded)
+    h.state.prune.messages.activeBlockIds.add(1)
+    h.state.prune.messages.activeByAnchorMessageId.set("msg-assistant-1", 1)
+    h.state.prune.messages.nextBlockId = 2
+    h.state.sessionId = sessionID
+
+    // b1..b1 expands the consumed block at the start boundary, so the final
+    // summary is the seed summary followed by the replacement. The block budget
+    // is 1500 summary tokens plus the 6 tokens of the anchored message.
+    const summary = "word ".repeat(1200).trim()
+    const finalSummary = `Seed summary\n\n${summary}`
+    const wrappedTokens = countTokens(wrapCompressedSummary(1, finalSummary, h.state.idFormat))
+    assert.ok(
+        wrappedTokens > 1000 && wrappedTokens < 1505,
+        `expected ${wrappedTokens} wrapped tokens to fall strictly between 1000 and 1505`,
+    )
+    assert.ok(wrappedTokens < 1506)
+
+    const result = await h.execute(
+        [{ startId: "b1", endId: "b1", summary }],
+        "Accepted block replacement",
+        { messageID: "msg-compress-block-only-accept" },
+    )
+
+    assert.equal(result, "Compressed 1 messages into [Compressed conversation section].")
+    const replacement = h.state.prune.messages.blocksById.get(2)
+    assert.equal(replacement?.active, true)
+    assert.equal(replacement?.summaryTokens, wrappedTokens)
+    assert.deepEqual(replacement?.consumedBlockIds, [1])
+    assert.equal(h.state.prune.messages.blocksById.get(1)?.active, false)
+
+    const persisted = JSON.parse(h.memory.files.get(`/mem/dcp-range/${sessionID}.json`) ?? "")
+    assert.equal(persisted.prune.messages.blocksById["2"].active, true)
+    assert.equal(persisted.prune.messages.blocksById["2"].summaryTokens, wrappedTokens)
+    assert.deepEqual(persisted.prune.messages.blocksById["2"].consumedBlockIds, [1])
+    assert.equal(persisted.prune.messages.blocksById["1"].active, false)
     assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
 })
 
