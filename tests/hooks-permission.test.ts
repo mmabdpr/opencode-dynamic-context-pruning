@@ -275,6 +275,7 @@ test("command execute exits after effective permission resolves to deny", async 
 
 test("command execute initializes the session through an injected storage adapter", async () => {
     const checked: string[] = []
+    const reads: string[] = []
     const files = new Map<string, string>()
     const io: StorageIo = {
         existsSync: (path) => {
@@ -283,6 +284,7 @@ test("command execute initializes the session through an injected storage adapte
         },
         mkdir: async () => {},
         readFile: async (path) => {
+            reads.push(path)
             const content = files.get(path)
             if (content === undefined) {
                 const error = new Error(`ENOENT: ${path}`) as NodeJS.ErrnoException
@@ -318,7 +320,12 @@ test("command execute initializes the session through an injected storage adapte
         { parts: [] },
     )
 
-    assert.deepEqual(checked, ["/mem/hooks/session-storage.json"])
+    // Persistence reads the session file directly instead of probing existence
+    // first, so the injected adapter must be the surface that receives the
+    // session path. Nothing is written for a missing session.
+    assert.deepEqual(reads, ["/mem/hooks/session-storage.json"])
+    assert.deepEqual(checked, [])
+    assert.equal(files.size, 0)
     assert.equal(state.sessionId, "session-storage")
 })
 
