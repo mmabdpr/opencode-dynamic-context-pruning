@@ -47,6 +47,7 @@ function buildConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
             protectTags: false,
             protectUserMessages: false,
         },
+        autoUpdate: true,
         strategies: {
             deduplication: {
                 enabled: true,
@@ -62,7 +63,7 @@ function buildConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
     return { ...config, ...overrides }
 }
 
-function fakeLogger() {
+function fakeLogger(events: string[] = []) {
     const entries: Array<{ level: string; message: string; extra?: unknown }> = []
     const constructedWith: boolean[] = []
     class FakeLogger {
@@ -70,15 +71,19 @@ function fakeLogger() {
             constructedWith.push(enabled)
         }
         info(message: string, extra?: unknown) {
+            events.push(`info:${message}`)
             entries.push({ level: "info", message, extra })
         }
         debug(message: string, extra?: unknown) {
+            events.push(`debug:${message}`)
             entries.push({ level: "debug", message, extra })
         }
         warn(message: string, extra?: unknown) {
+            events.push(`warn:${message}`)
             entries.push({ level: "warn", message, extra })
         }
         error(message: string, extra?: unknown) {
+            events.push(`error:${message}`)
             entries.push({ level: "error", message, extra })
         }
         async saveContext() {}
@@ -129,9 +134,10 @@ function buildServer(
         secure?: boolean
         configureClientAuth?: (client: unknown) => unknown
         reportBootstrapError?: (error: unknown) => void
+        events?: string[]
     } = {},
 ) {
-    const logger = fakeLogger()
+    const logger = fakeLogger(options.events)
     const prompts = fakePromptStore()
     const startCalls: Array<{ ctx: unknown; enabled: boolean }> = []
     const authCalls: unknown[] = []
@@ -164,7 +170,8 @@ test("bootstrap wires the enabled plugin through injected dependencies", async (
     const hooks: any = await h.server(ctx)
 
     assert.equal(h.logger.entries[0]?.message, "DCP initialized")
-    assert.deepEqual(h.startCalls, [{ ctx, enabled: config.autoUpdate }])
+    assert.equal(config.autoUpdate, true)
+    assert.deepEqual(h.startCalls, [{ ctx, enabled: true }])
     assert.deepEqual(h.prompts.constructed, [{ directory: "/mem/project", customPrompts: false }])
     assert.equal(typeof hooks.config, "function")
     assert.ok(hooks.tool.compress)
@@ -223,13 +230,34 @@ test("bootstrap omits the compress tool when permission is denied", async () => 
     assert.deepEqual(output.permission, { compress: "deny" })
 })
 
-test("bootstrap wires the range-mode compress tool", async () => {
+test("bootstrap wires the range-mode compress tool with range arguments", async () => {
     const config = buildConfig({ compress: { ...buildConfig().compress, mode: "range" } })
+    const h = buildServer(config)
+    const ctx = fakeContext()
+
+    const hooks: any = await h.server(ctx)
+
+    const rangeArgs: any = hooks.tool.compress.args
+    assert.deepEqual(Object.keys(rangeArgs), ["topic", "content"])
+    assert.deepEqual(Object.keys(rangeArgs.content.element.shape), ["startId", "endId", "summary"])
+    assert.equal(typeof hooks.tool.compress.execute, "function")
+    assert.equal(config.autoUpdate, true)
+    assert.deepEqual(h.startCalls, [{ ctx, enabled: true }])
+})
+
+test("bootstrap wires the message-mode compress tool with message arguments", async () => {
+    const config = buildConfig({ compress: { ...buildConfig().compress, mode: "message" } })
     const h = buildServer(config)
 
     const hooks: any = await h.server(fakeContext())
 
-    assert.ok(hooks.tool.compress)
+    const messageArgs: any = hooks.tool.compress.args
+    assert.deepEqual(Object.keys(messageArgs), ["topic", "content"])
+    assert.deepEqual(Object.keys(messageArgs.content.element.shape), [
+        "messageId",
+        "topic",
+        "summary",
+    ])
 })
 
 test("bootstrap configures client auth only in secure mode", async () => {
@@ -310,6 +338,43 @@ test("a non-Error bootstrap rejection is rethrown by identity through the sink",
 
     assert.equal(rethrown, thrown)
     assert.deepEqual(reported, [thrown])
+})
+
+test("a throwing sink cannot replace a noncoercible bootstrap rejection", async () => {
+    const thrown = Object.create(null)
+    const events: string[] = []
+    const h = buildServer(buildConfig(), {
+        events,
+        startAutoUpdate: () => {
+            throw thrown
+        },
+        reportBootstrapError: (error) => {
+            events.push("sink")
+            assert.equal(error, thrown)
+            throw new Error("sink exploded")
+        },
+    })
+
+    let rethrown: unknown
+    await assert.rejects(h.server(fakeContext()), (error) => {
+        rethrown = error
+        return true
+    })
+
+    assert.equal(rethrown, thrown)
+    // The sink runs first, then the logger formats the noncoercible value
+    // without letting String(error) replace the original rejection.
+    assert.deepEqual(events, ["info:DCP initialized", "sink", "error:DCP bootstrap failed"])
+    assert.deepEqual(
+        h.logger.entries.filter((entry) => entry.level === "error"),
+        [
+            {
+                level: "error",
+                message: "DCP bootstrap failed",
+                extra: { error: "[object Object]" },
+            },
+        ],
+    )
 })
 
 test("the default bootstrap sink reports through the console while debug is disabled", async () => {

@@ -52,6 +52,22 @@ const bootstrapDefaults: Required<BootstrapDependencies> = {
     },
 }
 
+/**
+ * Format a bootstrap failure without ever throwing. `String(error)` throws for
+ * objects without a primitive conversion, and failure reporting must never
+ * replace the original rejection.
+ */
+function formatBootstrapError(error: unknown): string {
+    if (error instanceof Error) {
+        return error.message
+    }
+    try {
+        return String(error)
+    } catch {
+        return Object.prototype.toString.call(error)
+    }
+}
+
 export function createServer(overrides: BootstrapDependencies = {}): Plugin {
     const {
         getConfig: loadConfig,
@@ -189,9 +205,14 @@ export function createServer(overrides: BootstrapDependencies = {}): Plugin {
                 },
             }
         } catch (error) {
-            reportFailure(error)
+            try {
+                reportFailure(error)
+            } catch {
+                // Reporting is best effort: a throwing sink must not replace
+                // the original bootstrap rejection.
+            }
             logger.error("DCP bootstrap failed", {
-                error: error instanceof Error ? error.message : String(error),
+                error: formatBootstrapError(error),
             })
             throw error
         }
