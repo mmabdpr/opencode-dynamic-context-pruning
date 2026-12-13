@@ -26,7 +26,6 @@ import {
     wrapCompressedSummary,
 } from "./state"
 import type { CompressRangeToolArgs } from "./types"
-import { toLegacyTool, type ToolDefinition } from "../tools/legacy-adapter"
 
 function buildSchema(format: IdFormat) {
     return z.object({
@@ -254,8 +253,4 @@ export function createCompressRangeDescriptor(
             }
         },
     }
-}
-
-export function createCompressRangeTool(ctx: ToolContext): ToolDefinition {
-    return toLegacyTool(createCompressRangeDescriptor(ctx))
 }

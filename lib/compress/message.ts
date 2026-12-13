@@ -13,7 +13,6 @@ import {
     wrapCompressedSummary,
 } from "./state"
 import type { CompressMessageToolArgs } from "./types"
-import { toLegacyTool, type ToolDefinition } from "../tools/legacy-adapter"
 
 function buildSchema(format: IdFormat) {
     return z.object({
@@ -161,8 +160,4 @@ export function createCompressMessageDescriptor(
             return { content: formatResult(plans.length, skippedIssues, skippedCount) }
         },
     }
-}
-
-export function createCompressMessageTool(ctx: ToolContext): ToolDefinition {
-    return toLegacyTool(createCompressMessageDescriptor(ctx))
 }

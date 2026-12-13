@@ -11,13 +11,45 @@ export type { ToolDefinition }
  */
 export type ZodToolDescriptor = ToolDescriptor<z.ZodObject<z.ZodRawShape>>
 
-export function toLegacyTool(descriptor: ZodToolDescriptor): ToolDefinition {
-    return tool({
+/** The subset of the legacy V1 context this adapter reads. */
+export interface LegacyToolContext {
+    sessionID: string
+    messageID: string
+    agent: string
+    /** Older V1 hosts pass the runtime call id here. */
+    callID?: string
+    metadata(input: { title?: string; metadata?: Record<string, any> }): void
+    ask(input: {
+        permission: string
+        patterns: string[]
+        always: string[]
+        metadata: Record<string, unknown>
+    }): Promise<void>
+}
+
+/** Injected factory seam so the adapter is unit-testable without the package. */
+export interface LegacyToolFactoryInput {
+    description: string
+    args: z.ZodRawShape
+    execute(args: any, context: LegacyToolContext): Promise<any>
+}
+
+export interface LegacyToolFactory {
+    (input: LegacyToolFactoryInput): ToolDefinition
+}
+
+const defaultFactory: LegacyToolFactory = (input) => tool(input as any) as ToolDefinition
+
+export function toLegacyTool(
+    descriptor: ZodToolDescriptor,
+    factory: LegacyToolFactory = defaultFactory,
+): ToolDefinition {
+    return factory({
         description: descriptor.description,
         args: descriptor.input.shape,
         async execute(args, context) {
             const result = await descriptor.execute(args, {
-                id: (context as unknown as { callID?: string }).callID,
+                id: context.callID,
                 sessionID: context.sessionID,
                 agent: context.agent,
                 messageID: context.messageID,
