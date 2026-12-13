@@ -8,12 +8,14 @@ import {
     openPage,
     pageView,
     renderView,
+    setup,
     statusView,
     type DialogComponents,
     type DialogHost,
     type DialogView,
 } from "../lib/v2/tui"
 import { panelTheme } from "../lib/v2/theme"
+import type { ConfigOptions } from "../lib/config"
 
 /**
  * Coverage suite for the V2 TUI surface. Dialog views are plain data and the
@@ -532,4 +534,201 @@ test("openPage reports status and snapshot failures", async () => {
     await openPage("panel", snapshotFailure.host)
     assert.equal(snapshotFailure.reports.length, 1)
     assert.equal(snapshotFailure.shown.length, 0)
+})
+
+const GLOBAL_CONFIG = "/mem/home/.config/opencode/dcp.jsonc"
+
+/**
+ * Config seam with an in-memory global dcp.jsonc. `data === undefined`
+ * exercises the default-config path; any object is parsed as the config file.
+ */
+function configSeam(data?: Record<string, unknown>, overrides: ConfigOptions = {}): ConfigOptions {
+    const content = data === undefined ? undefined : JSON.stringify(data)
+    return {
+        env: {},
+        homeDir: "/mem/home",
+        exists: (path) => content !== undefined && path === GLOBAL_CONFIG,
+        readFile: (path) => {
+            assert.equal(path, GLOBAL_CONFIG)
+            return content ?? ""
+        },
+        writeFile: () => {},
+        mkdir: () => {},
+        ...overrides,
+    }
+}
+
+interface SetupHarnessOptions {
+    route?: { type: string; sessionID?: string }
+    location?: { directory: string }
+    commandError?: Error
+}
+
+function setupHarness(options: SetupHarnessOptions = {}) {
+    const calls = {
+        status: [] as Array<{ input: unknown; options: unknown }>,
+        dialogs: [] as Array<{ kind: string; value: unknown }>,
+        sessionCommands: [] as Array<Record<string, unknown>>,
+        toasts: [] as Array<Record<string, any>>,
+        layers: 0,
+        defaultLocations: 0,
+    }
+    let slot: any
+    let command: any
+    const client = {
+        status: async (input: unknown, callOptions: unknown) => {
+            calls.status.push({ input, options: callOptions })
+            return status
+        },
+        snapshot: async () => snapshot,
+        manual: async () => ({}),
+    }
+    const ctx = {
+        client: {
+            rpc: (definition: { id: string }) => {
+                assert.equal(definition.id, "dcp")
+                return client
+            },
+            session: {
+                command: async (input: Record<string, unknown>) => {
+                    calls.sessionCommands.push(input)
+                    if (options.commandError) throw options.commandError
+                },
+            },
+        },
+        location: options.location,
+        data: {
+            location: {
+                default: () => {
+                    calls.defaultLocations++
+                    return { directory: "/fallback" }
+                },
+            },
+        },
+        renderer: fakeRenderer(),
+        theme: currentTheme(),
+        ui: {
+            dialog: {
+                clear: () => {},
+                set: (value: unknown) => calls.dialogs.push({ kind: "set", value }),
+                show: (value: unknown) => calls.dialogs.push({ kind: "show", value }),
+            },
+            toast: {
+                show: (value: Record<string, any>) => {
+                    calls.toasts.push(value)
+                },
+            },
+            router: {
+                current: () => options.route ?? { type: "session", sessionID: "ses_setup" },
+            },
+            slot: (claim: any) => {
+                slot = claim
+                return () => {}
+            },
+        },
+        keymap: {
+            layer: (factory: () => { commands: any[] }) => {
+                calls.layers++
+                command = factory().commands[0]
+                return () => {}
+            },
+        },
+    }
+    return { ctx, calls, slot: () => slot, command: () => command }
+}
+
+test("setup registers the DCP command and opens the panel without RPC", async () => {
+    const harness = setupHarness()
+    await setup(harness.ctx as never, { config: configSeam() })
+
+    assert.equal(harness.slot().append, "app")
+    assert.equal(harness.slot().render(), null)
+    assert.equal(harness.calls.layers, 1)
+    assert.equal(harness.command().id, "dcp.panel")
+    assert.equal(harness.command().palette, true)
+    assert.deepEqual(harness.command().slash, { name: "dcp", arguments: true })
+    assert.equal(harness.calls.status.length, 0)
+
+    await harness.command().run()
+    assert.deepEqual(harness.calls.status, [
+        { input: {}, options: { location: { directory: "/fallback" } } },
+    ])
+    assert.deepEqual(
+        harness.calls.dialogs.map((call) => call.kind),
+        ["set", "show"],
+    )
+})
+
+test("setup returns before registering anything when DCP is disabled", async () => {
+    const harness = setupHarness()
+    await setup(harness.ctx as never, { config: configSeam({ enabled: false }) })
+
+    assert.equal(harness.slot(), undefined)
+    assert.equal(harness.calls.layers, 0)
+    assert.equal(harness.command(), undefined)
+})
+
+test("setup returns before registering anything when commands are disabled", async () => {
+    const harness = setupHarness()
+    await setup(harness.ctx as never, { config: configSeam({ commands: { enabled: false } }) })
+
+    assert.equal(harness.slot(), undefined)
+    assert.equal(harness.calls.layers, 0)
+    assert.equal(harness.command(), undefined)
+})
+
+test("setup forwards palette arguments to the server command in a session", async () => {
+    const harness = setupHarness()
+    await setup(harness.ctx as never, { config: configSeam() })
+    harness.slot().render()
+
+    await harness.command().run(" show context ")
+    assert.deepEqual(harness.calls.sessionCommands, [
+        { sessionID: "ses_setup", name: "dcp", text: " show context " },
+    ])
+})
+
+test("setup falls back to guidance outside a session and reports command failures", async () => {
+    const harness = setupHarness({ route: { type: "home" } })
+    await setup(harness.ctx as never, { config: configSeam() })
+    harness.slot().render()
+
+    await harness.command().run("ignored")
+    assert.equal(harness.calls.sessionCommands.length, 0)
+    assert.equal(harness.calls.status.length, 0)
+    assert.deepEqual(
+        harness.calls.dialogs.map((call) => call.kind),
+        ["set", "show"],
+    )
+
+    const failing = setupHarness({ commandError: new Error("command failed") })
+    await setup(failing.ctx as never, { config: configSeam() })
+    failing.slot().render()
+
+    await failing.command().run("compress")
+    assert.deepEqual(
+        failing.calls.dialogs.map((call) => call.kind),
+        ["set", "show"],
+    )
+})
+
+test("setup loads config from the selected location and surfaces config warnings", async () => {
+    const harness = setupHarness({ location: { directory: "/mem/selected" } })
+    await setup(harness.ctx as never, { config: configSeam() })
+    harness.slot().render()
+
+    await harness.command().run()
+    assert.deepEqual(harness.calls.status, [
+        { input: {}, options: { location: { directory: "/mem/selected" } } },
+    ])
+    assert.equal(harness.calls.defaultLocations, 0)
+
+    const warning = setupHarness()
+    const config = configSeam({ bogus: true }, { schedule: (callback) => callback() })
+    await setup(warning.ctx as never, { config })
+
+    assert.equal(warning.calls.toasts.length, 1)
+    assert.equal(warning.calls.toasts[0].variant, "warning")
+    assert.match(warning.calls.toasts[0].title, /config warning/)
+    assert.match(warning.calls.toasts[0].message, /Unknown keys: bogus/)
 })
