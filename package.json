@@ -63,7 +63,8 @@
     "author": "tarquinen",
     "license": "AGPL-3.0-or-later",
     "peerDependencies": {
-        "@opencode-ai/plugin": ">=1.18.29"
+        "@opencode-ai/plugin": ">=1.18.29",
+        "@opencode/plugin": ">=2.0.29"
     },
     "dependencies": {
         "@anthropic-ai/tokenizer": "^0.0.4",

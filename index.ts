@@ -1,4 +1,4 @@
-import type { Plugin } from "@opencode-ai/plugin"
+import { Plugin } from "@opencode/plugin"
 import { getConfig } from "./lib/config"
 import { createCompressMessageTool, createCompressRangeTool } from "./lib/compress"
 import {
@@ -18,8 +18,17 @@ import {
 } from "./lib/hooks"
 import { configureClientAuth, isSecureMode } from "./lib/auth"
 import { startAutoUpdate } from "./lib/update"
-import { setup } from "./lib/v2"
-import { createV1CommandHost } from "./lib/v2/command-host"
+import { setup, type SetupOptions } from "./lib/v2"
+
+/**
+ * Structural V1 host context retained for the legacy server factory. The V2
+ * entry no longer types against the legacy plugin package; T-0031 removes this
+ * path together with the rest of the V1 registration surface.
+ */
+export interface LegacyServerContext {
+    directory: string
+    client: any
+}
 
 /**
  * Injectable bootstrap seams. Production uses the real adapters; unit tests
@@ -77,7 +86,7 @@ function formatBootstrapError(error: unknown): string {
     }
 }
 
-export function createServer(overrides: BootstrapDependencies = {}): Plugin {
+export function createServer(overrides: BootstrapDependencies = {}) {
     const {
         getConfig: loadConfig,
         Logger: LoggerClass,
@@ -88,7 +97,7 @@ export function createServer(overrides: BootstrapDependencies = {}): Plugin {
         reportBootstrapError: reportFailure,
     } = { ...bootstrapDefaults, ...overrides }
 
-    return (async (ctx) => {
+    return async (ctx: LegacyServerContext) => {
         const config = loadConfig(ctx)
 
         if (!config.enabled) {
@@ -151,7 +160,6 @@ export function createServer(overrides: BootstrapDependencies = {}): Plugin {
                     config,
                     ctx.directory,
                     hostPermissions,
-                    createV1CommandHost(ctx.directory),
                 ),
                 event: createEventHandler(state, logger),
                 tool: {
@@ -162,7 +170,7 @@ export function createServer(overrides: BootstrapDependencies = {}): Plugin {
                                 : createCompressRangeTool(compressToolContext),
                     }),
                 },
-                config: async (opencodeConfig) => {
+                config: async (opencodeConfig: any) => {
                     if (
                         config.compress.permission !== "deny" &&
                         compressDisabledByOpencode(opencodeConfig.permission)
@@ -206,10 +214,9 @@ export function createServer(overrides: BootstrapDependencies = {}): Plugin {
 
                     hostPermissions.global = opencodeConfig.permission
                     hostPermissions.agents = Object.fromEntries(
-                        Object.entries(opencodeConfig.agent ?? {}).map(([name, agent]) => [
-                            name,
-                            agent?.permission,
-                        ]),
+                        Object.entries(opencodeConfig.agent ?? {}).map(
+                            ([name, agent]: [string, any]) => [name, agent?.permission],
+                        ),
                     )
                 },
             }
@@ -230,9 +237,41 @@ export function createServer(overrides: BootstrapDependencies = {}): Plugin {
             }
             throw error
         }
-    }) satisfies Plugin
+    }
 }
 
-const server: Plugin = createServer()
+export interface V2EntryDependencies {
+    /**
+     * Injects the V2 setup seam. Production uses the real `setup`; unit tests
+     * replace it to observe the cleanup contract without booting the runtime.
+     */
+    setup?: (
+        context: Plugin.Context,
+        options?: SetupOptions,
+    ) => Promise<Plugin.Cleanup | void> | Plugin.Cleanup | void
+    /** Injects V2 setup options (config, logger, prompts, storage) for tests. */
+    options?: SetupOptions
+}
 
-export default { id: "opencode-dcp", setup, server }
+/**
+ * Build the V2 plugin entry. The host invokes `setup` once and later disposes
+ * the returned cleanup; the guard keeps that cleanup single-shot even if the
+ * host disposes twice, and preserves setup's void result for a disabled plugin.
+ */
+export function createV2Plugin(deps: V2EntryDependencies = {}): Plugin.Plugin {
+    const runSetup = deps.setup ?? setup
+    return Plugin.define({
+        id: "opencode-dcp",
+        async setup(context) {
+            const cleanup = await runSetup(context, deps.options)
+            let disposed = false
+            return () => {
+                if (disposed) return
+                disposed = true
+                return cleanup?.()
+            }
+        },
+    })
+}
+
+export default createV2Plugin()
