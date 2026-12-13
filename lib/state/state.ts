@@ -146,6 +146,19 @@ export function resetSessionState(state: SessionState): void {
     state.systemPromptTokens = undefined
 }
 
+/**
+ * Derive the part of a session state that depends only on the target history:
+ * the compaction watermark, the current turn count, and the turn-nudge
+ * anchors. Read-only plans and write-capable loads must call this on the same
+ * message list so both reconstruct an identical target revision and message
+ * scope. It never reads or writes storage.
+ */
+export function applyHistoryDerivedState(state: SessionState, messages: WithParts[]): void {
+    state.lastCompaction = findLastCompactionTimestamp(messages)
+    state.currentTurn = countTurns(state, messages)
+    state.nudges.turnNudgeAnchors = collectTurnNudgeAnchors(messages)
+}
+
 export async function ensureSessionInitialized(
     client: any,
     state: SessionState,
@@ -171,9 +184,7 @@ export async function ensureSessionInitialized(
     state.isSubAgent = isSubAgent
     // logger.info("isSubAgent = " + isSubAgent)
 
-    state.lastCompaction = findLastCompactionTimestamp(messages)
-    state.currentTurn = countTurns(state, messages)
-    state.nudges.turnNudgeAnchors = collectTurnNudgeAnchors(messages)
+    applyHistoryDerivedState(state, messages)
 
     let persisted = await loadSessionState(sessionId, logger, options)
     let migrated = false
@@ -202,6 +213,77 @@ export async function ensureSessionInitialized(
     if (applied > 0 || migrated) {
         await saveSessionState(state, logger, undefined, options)
     }
+}
+
+export interface StagedSessionState {
+    state: SessionState
+    /**
+     * Initialization applied a migration or pending durations that the
+     * write-capable caller must persist once it still owns the target.
+     */
+    needsSave: boolean
+}
+
+/**
+ * Build a session state for a compression load without touching the live
+ * cache. The staged object is a throwaway projection: a loader that resumes
+ * after its run ended can only mutate this copy, never the shared state an
+ * in-band publisher may be reading. The caller publishes it after a current
+ * ownership and revision check.
+ *
+ * `isSubAgent` comes from the exact session record the caller already
+ * validated, so a write-capable load and a read-only plan agree without a
+ * second, fail-open session lookup.
+ */
+export async function stageSessionState(
+    client: any,
+    sessionId: string,
+    logger: Logger,
+    messages: WithParts[],
+    manualModeEnabled: boolean,
+    isSubAgent: boolean,
+    options?: StorageOptions,
+): Promise<StagedSessionState> {
+    const state = createSessionState("compact")
+    state.manualMode = manualModeEnabled ? "active" : false
+    state.sessionId = sessionId
+    state.isSubAgent = isSubAgent
+    applyHistoryDerivedState(state, messages)
+
+    let persisted = await loadSessionState(sessionId, logger, options)
+    let migrated = false
+
+    if ((persisted === null || isEmptyPersistedState(persisted)) && !state.isSubAgent) {
+        const forkState = await migrateForkStateForSession(
+            client,
+            sessionId,
+            messages,
+            logger,
+            options,
+        )
+        if (forkState) {
+            persisted = forkState
+            migrated = true
+        }
+    }
+
+    if (persisted !== null) {
+        applyPersistedState(state, persisted)
+    }
+
+    const applied = applyPendingCompressionDurations(state)
+    return { state, needsSave: applied > 0 || migrated }
+}
+
+/**
+ * Compare two projections of one session. A state whose compaction watermark
+ * or block sequence has advanced must never be replaced by an older snapshot.
+ */
+export function sessionStateOutranks(candidate: SessionState, staged: SessionState): boolean {
+    if (candidate.lastCompaction !== staged.lastCompaction) {
+        return candidate.lastCompaction > staged.lastCompaction
+    }
+    return candidate.prune.messages.nextBlockId > staged.prune.messages.nextBlockId
 }
 
 export function isEmptyPersistedState(persisted: PersistedSessionState): boolean {
