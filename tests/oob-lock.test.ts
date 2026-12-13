@@ -1,13 +1,18 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
+    OOB_ALREADY_RUNNING_NOTICE,
     OOB_LOCK_LEASE_MS,
     OobLockedError,
+    createNodeOobLockFileSystem,
     createOobSessionLock,
+    isOobLockedError,
+    notifyIfOobLocked,
     type OobLockFileHandle,
     type OobLockFileStat,
     type OobLockFileSystem,
     type OobLockMetadata,
+    type OobLockNodeFileSystem,
 } from "../lib/compress/oob-lock"
 
 class FakeClock {
@@ -429,6 +434,120 @@ test("an acquire whose descriptor stat fails removes its own inode", async () =>
     assert.equal(h.fileSystem.files.has(h.lockPath), true)
 })
 
+test("omitted environment and filesystem inputs fall back to their defaults", () => {
+    const lock = createOobSessionLock({ directory: "/mem/locks" })
+    assert.equal(lock.directory, "/mem/locks")
+
+    // No directory means the default environment lookup actually runs.
+    const fallback = createOobSessionLock()
+    assert.match(fallback.directory, /opencode[\\/]storage[\\/]plugin[\\/]dcp[\\/]locks$/)
+})
+
+test("only the out-of-band lock code is recognised as a lock error", () => {
+    const typed = new OobLockedError("held", "ses_test", "/mem/locks/ses_test.lock")
+    assert.equal(isOobLockedError(typed), true)
+    assert.equal(isOobLockedError({ code: "OOB_LOCKED" }), true)
+    assert.equal(isOobLockedError({ code: "EEXIST" }), false)
+    assert.equal(isOobLockedError(null), false)
+    assert.equal(isOobLockedError("OOB_LOCKED"), false)
+})
+
+test("the already-running notice is sent only for a lost lock race", async () => {
+    const sent: Array<{
+        sessionID: string
+        text: string
+        description: string
+        resume: boolean
+    }> = []
+    const session = {
+        synthetic: async (input: {
+            sessionID: string
+            text: string
+            description: string
+            resume: boolean
+        }) => {
+            sent.push(input)
+        },
+    }
+    const lockPath = "/mem/locks/ses_test.lock"
+
+    assert.equal(await notifyIfOobLocked(new Error("boom"), session, "ses_test", "> "), false)
+    assert.deepEqual(sent, [])
+
+    const typed = new OobLockedError("held", "ses_test", lockPath)
+    assert.equal(await notifyIfOobLocked(typed, session, "ses_test", "> "), true)
+    assert.deepEqual(sent, [
+        {
+            sessionID: "ses_test",
+            text: `> ${OOB_ALREADY_RUNNING_NOTICE}`,
+            description: "DCP command output",
+            resume: false,
+        },
+    ])
+})
+
+test("the node adapter forwards calls and maps descriptor identity", async () => {
+    const calls: string[] = []
+    const openedStat = { mtimeMs: 5, dev: 3, ino: 9 }
+    const handle = {
+        writeFile: async (data: string, encoding: string) => {
+            calls.push(`writeFile:${data}:${encoding}`)
+        },
+        stat: async () => ({ ...openedStat }),
+        utimes: async (atime: Date, mtime: Date) => {
+            calls.push(`utimes:${atime.getTime()}:${mtime.getTime()}`)
+        },
+        close: async () => {
+            calls.push("close")
+        },
+    }
+    const io: OobLockNodeFileSystem = {
+        mkdir: async (path, options) => {
+            calls.push(`mkdir:${path}:${String(options?.recursive)}`)
+        },
+        readFile: async (path, encoding) => {
+            calls.push(`readFile:${path}:${encoding}`)
+            return "{}"
+        },
+        open: async (path, flags) => {
+            calls.push(`open:${path}:${flags}`)
+            return handle
+        },
+        unlink: async (path) => {
+            calls.push(`unlink:${path}`)
+        },
+        stat: async (path) => {
+            calls.push(`stat:${path}`)
+            return { mtimeMs: 6, dev: 3, ino: 10 }
+        },
+    }
+
+    const fileSystem = createNodeOobLockFileSystem(io)
+    assert.equal(await fileSystem.mkdir("/locks", { recursive: true }), undefined)
+    assert.equal(await fileSystem.readFile("/locks/ses.lock", "utf8"), "{}")
+    const opened = await fileSystem.open("/locks/ses.lock", "wx")
+    await opened.write("payload")
+    assert.deepEqual(await opened.stat(), openedStat)
+    await opened.futimes(42)
+    await opened.close()
+    assert.deepEqual(await fileSystem.stat("/locks/ses.lock"), {
+        mtimeMs: 6,
+        dev: 3,
+        ino: 10,
+    })
+    assert.equal(await fileSystem.unlink("/locks/ses.lock"), undefined)
+    assert.deepEqual(calls, [
+        "mkdir:/locks:true",
+        "readFile:/locks/ses.lock:utf8",
+        "open:/locks/ses.lock:wx",
+        "writeFile:payload:utf8",
+        "utimes:42:42",
+        "close",
+        "stat:/locks/ses.lock",
+        "unlink:/locks/ses.lock",
+    ])
+})
+
 test("default options come from the process and warn through a silent default", async () => {
     const h = harness()
     const lock = createOobSessionLock({ directory: h.lock.directory, fileSystem: h.fileSystem })
@@ -451,7 +570,10 @@ test("default options come from the process and warn through a silent default", 
     await handle.release()
 })
 
-test("the default filesystem adapter owns a real lock file end to end", async () => {
+// Supplementary smoke check only: the node adapter and every lock branch are
+// covered by the injected-fake unit tests above, so this is not needed for
+// coverage and may be skipped without losing any measured path.
+test("smoke: the default filesystem adapter owns a real lock file end to end", async () => {
     const { mkdtemp, readFile: readReal, rm } = await import("node:fs/promises")
     const { tmpdir } = await import("node:os")
     const { join } = await import("node:path")

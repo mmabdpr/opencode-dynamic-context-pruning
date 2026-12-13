@@ -214,21 +214,49 @@ function nodeStat(stats: { mtimeMs: number; dev: number; ino: number }): OobLock
     return { mtimeMs: stats.mtimeMs, dev: stats.dev, ino: stats.ino }
 }
 
-const defaultFileSystem: OobLockFileSystem = {
-    mkdir: (path, options) => fsPromises.mkdir(path, options),
-    readFile: (path, encoding) => fsPromises.readFile(path, encoding),
-    open: async (path, flags) => {
-        const handle = await fsPromises.open(path, flags)
-        return {
-            write: (data) => handle.writeFile(data, "utf8"),
-            stat: async () => nodeStat(await handle.stat()),
-            futimes: (mtimeMs) => handle.utimes(new Date(mtimeMs), new Date(mtimeMs)),
-            close: () => handle.close(),
-        }
-    },
-    unlink: (path) => fsPromises.unlink(path),
-    stat: async (path) => nodeStat(await fsPromises.stat(path)),
+/** Node descriptor surface consumed by the default adapter. */
+export interface OobLockNodeFileHandle {
+    writeFile(data: string, encoding: "utf8"): Promise<unknown>
+    stat(): Promise<{ mtimeMs: number; dev: number; ino: number }>
+    utimes(atime: Date, mtime: Date): Promise<unknown>
+    close(): Promise<void>
 }
+
+/** Node filesystem surface consumed by the default adapter; tests inject a fake. */
+export interface OobLockNodeFileSystem {
+    mkdir(path: string, options?: { recursive?: boolean }): Promise<unknown>
+    readFile(path: string, encoding: "utf8"): Promise<string>
+    open(path: string, flags: "wx"): Promise<OobLockNodeFileHandle>
+    unlink(path: string): Promise<void>
+    stat(path: string): Promise<{ mtimeMs: number; dev: number; ino: number }>
+}
+
+/**
+ * Adapt the node:fs/promises shape to the minimal lock filesystem. The node
+ * surface is injected so the descriptor mapping is unit-testable without real
+ * files; production passes the default `node:fs/promises` module.
+ */
+export function createNodeOobLockFileSystem(
+    io: OobLockNodeFileSystem = fsPromises,
+): OobLockFileSystem {
+    return {
+        mkdir: (path, options) => io.mkdir(path, options),
+        readFile: (path, encoding) => io.readFile(path, encoding),
+        open: async (path, flags) => {
+            const handle = await io.open(path, flags)
+            return {
+                write: (data) => handle.writeFile(data, "utf8"),
+                stat: async () => nodeStat(await handle.stat()),
+                futimes: (mtimeMs) => handle.utimes(new Date(mtimeMs), new Date(mtimeMs)),
+                close: () => handle.close(),
+            }
+        },
+        unlink: (path) => io.unlink(path),
+        stat: async (path) => nodeStat(await io.stat(path)),
+    }
+}
+
+const defaultFileSystem: OobLockFileSystem = createNodeOobLockFileSystem()
 
 function defaultLockDirectory(env: (name: string) => string | undefined): string {
     const base = env("XDG_DATA_HOME") || join(homedir(), ".local", "share")
