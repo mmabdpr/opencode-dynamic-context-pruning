@@ -1353,6 +1353,308 @@ test("a lock takeover observed alongside the deadline reports the takeover, not 
     assert.doesNotMatch(notices[0], /wall-clock limit/, "the deadline must not mask the takeover")
 })
 
+test("a lock takeover observed while the worker disposal is pending wins over a timeout", async () => {
+    const harness = createHarness()
+    const state = harness.target.state
+    const childID = "child-takeover-during-disposal"
+    const deadline = 30
+    const notices: string[] = []
+    const interrupts: string[] = []
+    const writes: string[] = []
+    let releases = 0
+    const clock = 0
+
+    // Hold the heartbeat verdict until the round's finally is awaiting the
+    // child disposal, so the takeover is guaranteed to arrive while the
+    // deadline outcome is already settled but the interrupt has not returned.
+    let releaseHeartbeat: (stillHeld: boolean) => void = () => {}
+    const heartbeatGate = new Promise<boolean>((resolve) => {
+        releaseHeartbeat = resolve
+    })
+    let lockLostObserved: () => void = () => {}
+    const lockLostSeen = new Promise<void>((resolve) => {
+        lockLostObserved = resolve
+    })
+    const logWarn = harness.host.logger.warn.bind(harness.host.logger)
+    harness.host.logger.warn = (message: string, ...rest: unknown[]) => {
+        if (message.includes("lock was taken over")) {
+            lockLostObserved()
+        }
+        logWarn(message, ...rest)
+    }
+
+    let startDisposal: () => void = () => {}
+    const disposalStarted = new Promise<void>((resolve) => {
+        startDisposal = resolve
+    })
+    let finishDisposal: () => void = () => {}
+    const disposalGate = new Promise<void>((resolve) => {
+        finishDisposal = resolve
+    })
+
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-takeover-disposal",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
+                heartbeat() {
+                    return heartbeatGate
+                },
+                renew: async () => true,
+                async release() {
+                    releases++
+                },
+            }
+        },
+    }
+
+    const storage = {
+        baseDir: "/mem/oob-takeover-disposal",
+        throwOnError: true,
+        io: {
+            existsSync: () => false,
+            mkdir: async () => {},
+            readFile: async () => {
+                throw new Error("unexpected read")
+            },
+            writeFile: async (path: string) => {
+                writes.push(path)
+            },
+            readdir: async () => [],
+        },
+    }
+
+    const session = {
+        async create() {
+            return { id: childID }
+        },
+        async prompt() {},
+        // The child never settles, so the round's deadline timer wins the race.
+        wait() {
+            return new Promise<void>(() => {})
+        },
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
+        },
+        async synthetic(input: any) {
+            notices.push(input.text)
+        },
+        async interrupt() {
+            throw new Error("an injected removeChild must own disposal")
+        },
+    }
+
+    const running = runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: deadline,
+        now: () => clock,
+        cleanupTimeoutMs: 1000,
+        lock,
+        lockHeartbeatIntervalMs: 1,
+        storage,
+        removeChild: async (sessionID: string) => {
+            interrupts.push(sessionID)
+            startDisposal()
+            await disposalGate
+        },
+    })
+
+    // The round timed out and its finally is now blocked inside the interrupt.
+    await disposalStarted
+    releaseHeartbeat(false)
+    await lockLostSeen
+    finishDisposal()
+    const result = await running
+
+    assert.equal(result.stopped, "failed", "a takeover must not be reported as a timeout")
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0)
+    assert.equal(result.publication.kind, "skipped", "a lost lock must block publication")
+    assert.equal(harness.legacyCalls.length, 0)
+    assert.equal(writes.length, 0, "a revoked run must not persist")
+    assert.deepEqual(
+        interrupts,
+        [childID],
+        "the pending disposal interrupts the child exactly once",
+    )
+    assert.equal(releases, 1, "the lock is released exactly once")
+    assert.equal(notices.length, 1)
+    assert.match(
+        notices[0],
+        /the out-of-band compression lock was taken over by another process/,
+        "the takeover reason must survive a deadline that won the round race",
+    )
+    assert.doesNotMatch(notices[0], /wall-clock limit/, "the deadline must not mask the takeover")
+})
+
+test("a wall-clock expiry before the monotonic deadline fails instead of timing out", async () => {
+    const harness = createHarness()
+    const state = harness.target.state
+    const childID = "child-wall-clock-skew"
+    const deadline = 60_000
+    const clock = 0
+    const notices: string[] = []
+    const interrupts: string[] = []
+    const rejections: unknown[] = []
+    const writes: string[] = []
+    const originalNow = Date.now
+    // Freeze the real clock so the worker's wall-clock guard is deterministic.
+    const frozenNow = Date.now()
+    Date.now = () => frozenNow
+
+    const storage = {
+        baseDir: "/mem/oob-wall-clock-skew",
+        throwOnError: true,
+        io: {
+            existsSync: () => false,
+            mkdir: async () => {},
+            readFile: async () => {
+                throw new Error("unexpected read")
+            },
+            writeFile: async (path: string) => {
+                writes.push(path)
+            },
+            readdir: async () => [],
+        },
+    }
+
+    try {
+        const session = {
+            async create() {
+                return { id: childID }
+            },
+            async prompt({ sessionID }: { sessionID: string }) {
+                const run = harness.runtime.runs.get(sessionID)
+                if (!run) {
+                    throw new Error("the run must be registered before the prompt")
+                }
+                // Simulate a forward wall-clock adjustment: the worker's
+                // derived window looks closed while the authoritative
+                // monotonic deadline still has the whole budget.
+                run.expiresAt = frozenNow
+                try {
+                    await harness.call("dcp_oob_overview", {}, sessionID)
+                } catch (error) {
+                    rejections.push(error)
+                    throw error
+                }
+            },
+            async wait() {},
+            async context() {
+                return []
+            },
+            async get() {
+                return {
+                    id: childID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    outcome: "succeeded",
+                }
+            },
+            async synthetic(input: any) {
+                notices.push(input.text)
+            },
+            async interrupt({ sessionID }: { sessionID: string }) {
+                interrupts.push(sessionID)
+            },
+        }
+
+        const result = await runOutOfBandAgent({
+            session: session as any,
+            host: harness.host,
+            state,
+            messages: harness.target.messages,
+            sessionID: harness.target.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            deadlineAt: deadline,
+            now: () => clock,
+            cleanupTimeoutMs: 10,
+            lock: harness.host.lock,
+            storage,
+            removeChild: async (sessionID: string) => {
+                interrupts.push(sessionID)
+            },
+        })
+
+        assert.equal(rejections.length, 1, "the wall-clock guard must reject the tool call")
+        assert.match(
+            String(rejections[0]),
+            /wall-clock window closed before the monotonic deadline/,
+        )
+        assert.equal(
+            result.stopped,
+            "failed",
+            "a wall-clock-only expiry must not masquerade as a timeout partial",
+        )
+        assert.equal(result.rounds, 1)
+        assert.equal(result.chunks, 0)
+        assert.equal(result.publication.kind, "skipped", "a failed round must not publish")
+        assert.equal(harness.legacyCalls.length, 0)
+        assert.equal(writes.length, 0, "a failed round must not persist")
+        assert.deepEqual(interrupts, [childID])
+        assert.equal(notices.length, 1)
+        assert.match(notices[0], /Stop: a worker round failed/)
+        assert.doesNotMatch(notices[0], /wall-clock limit/)
+    } finally {
+        Date.now = originalNow
+    }
+})
+
+test("a worker write rejected by a wall-clock skew before the monotonic deadline stays mutable", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const run = harness.registerRun({ deadlineAt: 100, now: () => 0 })
+    await harness.call("dcp_oob_overview", {})
+    await harness.call("dcp_oob_read", { startRef: "@4@", endRef: "@4@" })
+    const baseLoad = harness.host.loadTarget
+    harness.host.loadTarget = async (id, options) => {
+        run.expiresAt = Date.now() - 1
+        return baseLoad(id, options)
+    }
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Skewed",
+            startId: "@4@",
+            endId: "@4@",
+            summary: "short",
+        }),
+        /wall-clock window closed before the monotonic deadline/,
+    )
+    assert.equal(run.status, "running", "a wall-clock skew must not expire the run")
+    assert.equal(
+        harness.runtime.runs.get(run.childSessionID),
+        run,
+        "the run must stay registered after a wall-clock-only expiry",
+    )
+})
+
 test("runs an autonomous child that reads, decides, writes, and reports", async () => {
     const harness = createHarness({ maxWrites: 3 })
     const state = harness.target.state

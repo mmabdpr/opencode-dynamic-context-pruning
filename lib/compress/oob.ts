@@ -1116,6 +1116,18 @@ export function createOutOfBandRuntime(): OutOfBandRuntime {
     }
 }
 
+/**
+ * A worker tool compares its derived wall-clock `expiresAt` against
+ * `Date.now()`, but the authoritative deadline is the run's monotonic clock.
+ * A forward wall-clock adjustment can close the wall-clock window while the
+ * run still has monotonic budget. Recording `expired` then would let the
+ * round catch treat an unrelated rejection as a timeout partial, so the guard
+ * must treat such a window as a generic (fail-closed) rejection instead.
+ */
+function wallClockExpiredBeforeDeadline(run: OobRun): boolean {
+    return run.deadlineAt !== undefined && run.now() < run.deadlineAt
+}
+
 function requireRun(host: OutOfBandToolHost, childSessionID: string): OobRun {
     const run = host.runtime.runs.get(childSessionID)
     if (!run) {
@@ -1131,6 +1143,11 @@ function requireRun(host: OutOfBandToolHost, childSessionID: string): OobRun {
         throw new Error(`DCP out-of-band tool rejected: the run is ${run.status}.`)
     }
     if (Date.now() >= run.expiresAt) {
+        if (wallClockExpiredBeforeDeadline(run)) {
+            throw new Error(
+                "DCP out-of-band tool rejected: the wall-clock window closed before the monotonic deadline.",
+            )
+        }
         run.status = "expired"
         host.runtime.revoke(childSessionID)
         throw new Error("DCP out-of-band tool rejected: the run has expired.")
@@ -1170,6 +1187,11 @@ function assertRunMutable(host: OutOfBandToolHost, run: OobRun): void {
         )
     }
     if (Date.now() >= run.expiresAt) {
+        if (wallClockExpiredBeforeDeadline(run)) {
+            throw new Error(
+                "DCP out-of-band run's wall-clock window closed before the monotonic deadline; no further writes are allowed.",
+            )
+        }
         run.status = "expired"
         host.runtime.revoke(run.childSessionID)
         throw new Error("DCP out-of-band run expired before the write.")
@@ -2666,6 +2688,23 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     blocks = run.committed.blocks
                 }
                 await disposeActiveWorker(run.status)
+                // The heartbeat can report a takeover while the disposal above
+                // is pending, after the round race already produced a deadline
+                // or generic-error outcome. Ownership loss is final: re-read
+                // it here so the round fails with the takeover detail instead
+                // of returning a timeout partial or a generic worker failure.
+                // Cleanup still blocks publication on `lockLost`, and the
+                // single interrupt/release above and in the outer finally are
+                // unchanged.
+                if (lockLost) {
+                    roundTimedOut = false
+                    roundFailed = true
+                    run.status = "revoked"
+                    stopped = "failed"
+                    stopDetail =
+                        "the out-of-band compression lock was taken over by another process"
+                    errorText = stopDetail
+                }
             }
 
             if (roundFailed) {
