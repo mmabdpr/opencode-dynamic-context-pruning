@@ -331,6 +331,53 @@ test("the legacy V1 server command path fails closed for out-of-band compression
     }
 })
 
+test("the legacy V1 command path uses the installed command storage default when none is forwarded", async () => {
+    const config = buildConfig({
+        compress: { ...buildConfig().compress, mode: "range", permission: "allow" },
+    })
+    // No adapter is forwarded through the legacy bootstrap here, so session
+    // initialization must fall back to this installed in-memory default. A
+    // regression that drops the fallback entirely bypasses the fake, fails the
+    // read assertion, and probes the real data directory.
+    const fallback = memoryStorageIo()
+    setCommandStorageDefault({
+        baseDir: "/mem/fallback",
+        defaultIo: fallback.io,
+        now: () => 1,
+    })
+    try {
+        const h = buildServer(config)
+        const ctx = fakeContext()
+        ctx.client = {
+            session: {
+                messages: async () => ({ data: [] }),
+            },
+        }
+        const hooks: any = await h.server(ctx)
+
+        await assert.rejects(
+            hooks["command.execute.before"](
+                {
+                    command: "dcp-compress",
+                    sessionID: "session-v1-fallback",
+                    arguments: "--oob keep auth decisions",
+                },
+                { parts: [] },
+            ),
+            /Out-of-band compression is not available/,
+        )
+
+        // Persistence reads the session file directly instead of probing
+        // existence first, so the installed fallback is the only surface that
+        // sees the exact session path. The rejected command wrote nothing.
+        assert.deepEqual(fallback.reads, ["/mem/fallback/session-v1-fallback.json"])
+        assert.deepEqual(fallback.checked, [])
+        assert.equal(fallback.files.size, 0)
+    } finally {
+        setCommandStorageDefault(undefined)
+    }
+})
+
 test("bootstrap wires the range-mode compress tool with range arguments", async () => {
     const config = buildConfig({ compress: { ...buildConfig().compress, mode: "range" } })
     const h = buildServer(config)

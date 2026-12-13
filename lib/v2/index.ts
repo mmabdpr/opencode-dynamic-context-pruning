@@ -1513,6 +1513,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                         },
                                         runOutOfBand,
                                     },
+                                    options.storage,
                                 )(
                                     {
                                         command: name,
