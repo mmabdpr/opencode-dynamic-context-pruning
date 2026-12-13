@@ -146,19 +146,28 @@ const server = createServer(async (request, response) => {
     try {
         const url = new URL(request.url, "http://127.0.0.1")
         if (url.pathname === "/global/health") return send(response, 200, { healthy: true })
-        if (url.pathname === `/api/session/${sessionID}`) return send(response, 200, session)
+        // Real V2 success bodies are enveloped; keep the mock on the SDK
+        // contract so the fixture cannot pass by mirroring a CLI bug.
+        if (url.pathname === `/api/session/${sessionID}`)
+            return send(response, 200, { data: session })
         if (url.pathname === `/api/session/${sessionID}/context`)
-            return send(response, 200, entries)
+            return send(response, 200, { data: entries })
         if (url.pathname === "/api/agent")
-            return send(response, 200, [
-                {
-                    id: "build",
-                    mode: "primary",
-                    hidden: false,
-                    request: { headers: {}, body: {} },
-                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+            return send(response, 200, {
+                location: {
+                    directory: project,
+                    project: { id: "prj_fixture", directory: project },
                 },
-            ])
+                data: [
+                    {
+                        id: "build",
+                        mode: "primary",
+                        hidden: false,
+                        request: { headers: {}, body: {} },
+                        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                    },
+                ],
+            })
         if (url.pathname === "/api/rpc/dcp/compress") {
             const payload = JSON.parse((await body(request)) || "{}")
             const fail = (type, message, data) => ({

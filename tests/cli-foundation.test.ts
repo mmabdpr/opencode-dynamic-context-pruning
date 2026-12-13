@@ -18,6 +18,7 @@ import {
 import { createCliConfigLoader, DEFAULT_CLI_CONFIG, loadCliConfig } from "../cli/config"
 import { formatProbe, parseArgs, runProbe, UsageError, USAGE } from "../cli/probe-run"
 import {
+    fetchSession,
     legacySessionClient,
     loadTarget,
     resolveCompressPermission,
@@ -131,33 +132,57 @@ function sdk(input: {
     sessionData?: boolean
     contextData?: boolean
     agentData?: boolean
+    sessionError?: unknown
+    contextError?: unknown
+    agentError?: unknown
     onAgentList?: (value: any) => void
 }): SdkClient {
-    return {
+    // The real generated client returns the parsed HTTP body in `data`; the V2
+    // success bodies are enveloped as `{ data: <payload> }`. Fakes mirror that
+    // contract so a bare-payload regression fails here.
+    const envelope = (payload: unknown, error: unknown) =>
+        error === undefined ? { data: { data: payload } } : { error }
+    const client = {
         v2: {
             session: {
-                get: async () => ({
-                    data:
+                get: async () =>
+                    envelope(
                         input.sessionData === false ? undefined : (input.session ?? sessionInfo()),
-                }),
-                context: async () => ({
-                    data:
+                        input.sessionError,
+                    ),
+                context: async () =>
+                    envelope(
                         input.contextData === false
                             ? undefined
                             : (input.entries ?? [userEntry(), assistantEntry()]),
-                }),
+                        input.contextError,
+                    ),
             },
             agent: {
                 list: async (value?: any) => {
                     input.onAgentList?.(value)
-                    return {
-                        data:
-                            input.agentData === false ? undefined : (input.agents ?? [agentInfo()]),
-                    }
+                    return envelope(
+                        input.agentData === false ? undefined : (input.agents ?? [agentInfo()]),
+                        input.agentError,
+                    )
                 },
             },
         },
     }
+    return client as unknown as SdkClient
+}
+
+/** A session.get that returns exactly the given SDK result body. */
+function sdkClient(sessionGetResult: unknown): SdkClient {
+    return {
+        v2: {
+            session: {
+                get: async () => sessionGetResult,
+                context: async () => ({ data: { data: [] } }),
+            },
+            agent: { list: async () => ({ data: { data: [] } }) },
+        },
+    } as unknown as SdkClient
 }
 
 const initializeNoop = async (_client: any, state: any, sessionID: string): Promise<void> => {
@@ -618,14 +643,49 @@ test("legacySessionClient adapts get/messages to the V2 SDK", async () => {
     assert.equal(messages.data[0].parts[0].text, "hello")
     assert.equal(messages.data[1].parts[1].text, "world")
 
+    const sessionError = legacySessionClient(sdk({ sessionError: { status: 404 } }))
+    assert.deepEqual(await sessionError.session.get({ path: { id: "ses_1" } }), {
+        data: undefined,
+    })
+    assert.deepEqual(await sessionError.session.messages({ path: { id: "ses_1" } }), { data: [] })
+
     const noContext = legacySessionClient(sdk({ contextData: false }))
     assert.deepEqual(await noContext.session.messages({ path: { id: "ses_1" } }), { data: [] })
+
+    const contextError = legacySessionClient(sdk({ contextError: { status: 500 } }))
+    assert.deepEqual(await contextError.session.messages({ path: { id: "ses_1" } }), {
+        data: [],
+    })
 
     const noSession = legacySessionClient(sdk({ sessionData: false }))
     assert.deepEqual(await noSession.session.messages({ path: { id: "ses_1" } }), { data: [] })
 
     const empty = legacySessionClient(sdk({ sessionData: false, contextData: false }))
     assert.deepEqual(await empty.session.messages({ path: { id: "ses_1" } }), { data: [] })
+})
+
+test("fetchSession unwraps the real enveloped session response", async () => {
+    const payload = sessionInfo()
+    const fetched = await fetchSession(sdk({ session: payload }), "ses_1")
+    assert.equal(fetched, payload)
+    assert.equal(fetched.id, "ses_1")
+
+    await assert.rejects(
+        fetchSession(sdk({ sessionError: { status: 404 } }), "ses_1"),
+        /returned no session for ses_1/,
+    )
+    await assert.rejects(
+        fetchSession(sdk({ sessionData: false }), "ses_1"),
+        /returned no session for ses_1/,
+    )
+    await assert.rejects(
+        fetchSession(sdkClient({ data: null }), "ses_1"),
+        /returned no session for ses_1/,
+    )
+    await assert.rejects(
+        fetchSession(sdkClient({ data: "not a body" }), "ses_1"),
+        /returned no session for ses_1/,
+    )
 })
 
 test("resolveCompressPermission mirrors the V2 permission resolution", () => {
@@ -718,7 +778,7 @@ test("loadTarget reuses a pre-fetched session", async () => {
             session: {
                 get: async () => {
                     gets++
-                    return { data: sessionInfo() }
+                    return { data: { data: sessionInfo() } }
                 },
                 context: base.v2.session.context,
             },
@@ -760,56 +820,29 @@ test("loadTarget evaluates session permissions after agent rules", async () => {
 })
 
 test("loadTarget rejects incomplete SDK responses", async () => {
-    await assert.rejects(
-        loadTarget({
-            sessionID: "ses_1",
-            client: sdk({ sessionData: false }),
-            config: config(),
-            logger: logger(),
-            initializeState: initializeNoop,
-        }),
-        /no session/,
-    )
-    await assert.rejects(
-        loadTarget({
-            sessionID: "ses_1",
-            client: sdk({ contextData: false }),
-            config: config(),
-            logger: logger(),
-            initializeState: initializeNoop,
-        }),
-        /no context/,
-    )
-    await assert.rejects(
-        loadTarget({
-            sessionID: "ses_1",
-            client: sdk({ session: sessionInfo({ agent: undefined }), entries: [userEntry()] }),
-            config: config(),
-            logger: logger(),
-            initializeState: initializeNoop,
-        }),
+    const reject = (client: SdkClient, pattern: RegExp) =>
+        assert.rejects(
+            loadTarget({
+                sessionID: "ses_1",
+                client,
+                config: config(),
+                logger: logger(),
+                initializeState: initializeNoop,
+            }),
+            pattern,
+        )
+
+    await reject(sdk({ sessionError: { status: 404 } }), /no session/)
+    await reject(sdk({ sessionData: false }), /no session/)
+    await reject(sdk({ contextError: { status: 500 } }), /no context/)
+    await reject(sdk({ contextData: false }), /no context/)
+    await reject(
+        sdk({ session: sessionInfo({ agent: undefined }), entries: [userEntry()] }),
         /selected agent/,
     )
-    await assert.rejects(
-        loadTarget({
-            sessionID: "ses_1",
-            client: sdk({ agents: [] }),
-            config: config(),
-            logger: logger(),
-            initializeState: initializeNoop,
-        }),
-        /did not return agent build/,
-    )
-    await assert.rejects(
-        loadTarget({
-            sessionID: "ses_1",
-            client: sdk({ agentData: false }),
-            config: config(),
-            logger: logger(),
-            initializeState: initializeNoop,
-        }),
-        /did not return agent build/,
-    )
+    await reject(sdk({ agents: [] }), /did not return agent build/)
+    await reject(sdk({ agentError: { status: 500 } }), /did not return agent build/)
+    await reject(sdk({ agentData: false }), /did not return agent build/)
 })
 
 test("parseArgs parses help, server, and one session ID", () => {
