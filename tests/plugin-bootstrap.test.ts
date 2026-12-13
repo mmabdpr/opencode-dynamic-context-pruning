@@ -1,0 +1,295 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import opencodeDcp, { createServer } from "../index"
+import type { PluginConfig } from "../lib/config"
+import { Logger } from "../lib/logger"
+import { PromptStore } from "../lib/prompts/store"
+
+/**
+ * Bootstrap wiring regression suite. Every host edge (config, logger, prompt
+ * store, secure mode, client auth, update check) is injected so these tests
+ * never read the environment, the filesystem, the network or the real clock.
+ */
+
+function buildConfig(overrides: Partial<PluginConfig> = {}): PluginConfig {
+    const config: PluginConfig = {
+        enabled: true,
+        debug: false,
+        pruneNotification: "off",
+        pruneNotificationType: "chat",
+        commands: {
+            enabled: true,
+            protectedTools: [],
+        },
+        manualMode: {
+            enabled: false,
+            automaticStrategies: true,
+        },
+        turnProtection: {
+            enabled: false,
+            turns: 4,
+        },
+        experimental: {
+            allowSubAgents: true,
+            customPrompts: false,
+        },
+        protectedFilePatterns: [],
+        compress: {
+            mode: "message",
+            permission: "allow",
+            showCompression: false,
+            maxContextLimit: 150000,
+            minContextLimit: 50000,
+            nudgeFrequency: 5,
+            iterationNudgeThreshold: 15,
+            nudgeForce: "soft",
+            protectedTools: [],
+            protectTags: false,
+            protectUserMessages: false,
+        },
+        strategies: {
+            deduplication: {
+                enabled: true,
+                protectedTools: [],
+            },
+            purgeErrors: {
+                enabled: true,
+                turns: 4,
+                protectedTools: [],
+            },
+        },
+    }
+    return { ...config, ...overrides }
+}
+
+function fakeLogger() {
+    const entries: Array<{ level: string; message: string; extra?: unknown }> = []
+    class FakeLogger {
+        constructor(public enabled: boolean) {}
+        info(message: string, extra?: unknown) {
+            entries.push({ level: "info", message, extra })
+        }
+        debug(message: string, extra?: unknown) {
+            entries.push({ level: "debug", message, extra })
+        }
+        warn(message: string, extra?: unknown) {
+            entries.push({ level: "warn", message, extra })
+        }
+        error(message: string, extra?: unknown) {
+            entries.push({ level: "error", message, extra })
+        }
+        async saveContext() {}
+    }
+    return { LoggerClass: FakeLogger as unknown as typeof Logger, entries }
+}
+
+function fakePromptStore() {
+    const constructed: Array<{ directory: string; customPrompts: boolean }> = []
+    class FakePromptStore {
+        constructor(_logger: unknown, directory: string, customPrompts: boolean) {
+            constructed.push({ directory, customPrompts })
+        }
+        reload() {}
+        getRuntimePrompts() {
+            return {
+                system: "system",
+                compressRange: "Range instruction",
+                compressMessage: "Message instruction",
+                contextLimitNudge: "",
+                turnNudge: "",
+                iterationNudge: "",
+                manualExtension: "",
+                subagentExtension: "",
+            }
+        }
+    }
+    return { PromptStoreClass: FakePromptStore as unknown as typeof PromptStore, constructed }
+}
+
+function fakeContext() {
+    const client: any = { marker: "client" }
+    return {
+        client,
+        directory: "/mem/project",
+        project: {},
+        worktree: "/mem/project",
+        experimental_workspace: { register() {} },
+        serverUrl: new URL("http://localhost"),
+        $: {},
+    } as any
+}
+
+function buildServer(
+    config: PluginConfig,
+    options: {
+        startAutoUpdate?: (ctx: unknown, enabled: boolean) => void
+        secure?: boolean
+        configureClientAuth?: (client: unknown) => unknown
+    } = {},
+) {
+    const logger = fakeLogger()
+    const prompts = fakePromptStore()
+    const startCalls: Array<{ ctx: unknown; enabled: boolean }> = []
+    const authCalls: unknown[] = []
+    const server = createServer({
+        getConfig: (() => config) as unknown as typeof import("../lib/config").getConfig,
+        Logger: logger.LoggerClass,
+        PromptStore: prompts.PromptStoreClass,
+        startAutoUpdate: ((ctx: unknown, enabled: boolean) => {
+            startCalls.push({ ctx, enabled })
+            options.startAutoUpdate?.(ctx, enabled)
+        }) as unknown as typeof import("../lib/update").startAutoUpdate,
+        isSecureMode: (() =>
+            options.secure ?? false) as unknown as typeof import("../lib/auth").isSecureMode,
+        configureClientAuth: ((client: unknown) => {
+            authCalls.push(client)
+            return client
+        }) as unknown as typeof import("../lib/auth").configureClientAuth,
+    })
+    return { server, logger, prompts, startCalls, authCalls }
+}
+
+test("bootstrap wires the enabled plugin through injected dependencies", async () => {
+    const config = buildConfig()
+    const h = buildServer(config)
+    const ctx = fakeContext()
+
+    const hooks: any = await h.server(ctx)
+
+    assert.equal(h.logger.entries[0]?.message, "DCP initialized")
+    assert.deepEqual(h.startCalls, [{ ctx, enabled: config.autoUpdate }])
+    assert.deepEqual(h.prompts.constructed, [{ directory: "/mem/project", customPrompts: false }])
+    assert.equal(typeof hooks.config, "function")
+    assert.ok(hooks.tool.compress)
+    for (const handler of [
+        "experimental.chat.system.transform",
+        "experimental.chat.messages.transform",
+        "experimental.text.complete",
+        "command.execute.before",
+        "event",
+    ]) {
+        assert.equal(typeof hooks[handler], "function", handler)
+    }
+
+    const first: any = {}
+    await hooks.config(first)
+    assert.equal(first.command["dcp-compress"].template, "")
+    assert.equal(first.experimental, undefined)
+    assert.equal(first.permission.compress, "allow")
+
+    // A second call covers an existing command map and explicit compress rule.
+    const second: any = { command: {}, permission: { compress: "deny" }, agent: { build: {} } }
+    await hooks.config(second)
+    assert.equal(second.permission.compress, "deny")
+
+    const third: any = { command: {}, permission: {}, agent: { build: { permission: "ask" } } }
+    await hooks.config(third)
+    assert.deepEqual(third.permission, { compress: "deny" })
+})
+
+test("bootstrap adds the primary compress tool when subagents are disabled", async () => {
+    const config = buildConfig({ experimental: { allowSubAgents: false, customPrompts: true } })
+    const h = buildServer(config)
+    const hooks: any = await h.server(fakeContext())
+
+    const output: any = { command: {}, experimental: { primary_tools: ["bash"] } }
+    await hooks.config(output)
+
+    assert.deepEqual(output.experimental.primary_tools, ["bash", "compress"])
+    assert.deepEqual(h.prompts.constructed, [{ directory: "/mem/project", customPrompts: true }])
+
+    const withoutExperimental: any = {}
+    await hooks.config(withoutExperimental)
+    assert.deepEqual(withoutExperimental.experimental.primary_tools, ["compress"])
+})
+
+test("bootstrap omits the compress tool when permission is denied", async () => {
+    const config = buildConfig({ compress: { ...buildConfig().compress, permission: "deny" } })
+    const h = buildServer(config)
+    const hooks: any = await h.server(fakeContext())
+
+    assert.equal(hooks.tool.compress, undefined)
+    const output: any = { command: {}, permission: { compress: "deny" } }
+    await hooks.config(output)
+    assert.equal(output.command["dcp-compress"], undefined)
+    assert.equal(output.experimental, undefined)
+    assert.deepEqual(output.permission, { compress: "deny" })
+})
+
+test("bootstrap wires the range-mode compress tool", async () => {
+    const config = buildConfig({ compress: { ...buildConfig().compress, mode: "range" } })
+    const h = buildServer(config)
+
+    const hooks: any = await h.server(fakeContext())
+
+    assert.ok(hooks.tool.compress)
+})
+
+test("bootstrap configures client auth only in secure mode", async () => {
+    const secure = buildServer(buildConfig(), { secure: true })
+    const secureCtx = fakeContext()
+    await secure.server(secureCtx)
+    assert.deepEqual(secure.authCalls, [secureCtx.client])
+
+    const plain = buildServer(buildConfig(), { secure: false })
+    await plain.server(fakeContext())
+    assert.deepEqual(plain.authCalls, [])
+})
+
+test("disabled config is a no-op bootstrap", async () => {
+    const h = buildServer(buildConfig({ enabled: false }))
+
+    const hooks = await h.server(fakeContext())
+
+    assert.deepEqual(hooks, {})
+    assert.deepEqual(h.logger.entries, [])
+    assert.deepEqual(h.startCalls, [])
+    assert.deepEqual(h.prompts.constructed, [])
+})
+
+test("a bootstrap failure is logged and surfaced", async () => {
+    const h = buildServer(buildConfig(), {
+        startAutoUpdate: () => {
+            throw new Error("update bootstrap exploded")
+        },
+    })
+
+    await assert.rejects(h.server(fakeContext()), /update bootstrap exploded/)
+    assert.deepEqual(
+        h.logger.entries.filter((entry) => entry.level === "error"),
+        [
+            {
+                level: "error",
+                message: "DCP bootstrap failed",
+                extra: { error: "update bootstrap exploded" },
+            },
+        ],
+    )
+    assert.equal(h.startCalls.length, 1)
+})
+
+test("a non-Error bootstrap rejection keeps a readable message", async () => {
+    const h = buildServer(buildConfig(), {
+        startAutoUpdate: () => {
+            throw "plain failure"
+        },
+    })
+
+    await assert.rejects(h.server(fakeContext()), /plain failure/)
+    assert.deepEqual(
+        h.logger.entries.filter((entry) => entry.level === "error"),
+        [
+            {
+                level: "error",
+                message: "DCP bootstrap failed",
+                extra: { error: "plain failure" },
+            },
+        ],
+    )
+})
+
+test("default export keeps the plugin identity, setup and server wiring", () => {
+    assert.equal(opencodeDcp.id, "opencode-dcp")
+    assert.equal(typeof opencodeDcp.setup, "function")
+    assert.equal(typeof opencodeDcp.server, "function")
+})
