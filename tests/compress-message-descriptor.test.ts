@@ -546,16 +546,15 @@ test("compression-state primitives normalize counters, durations and empty summa
     } as any)
     assert.equal(attachCompressionDuration(state.prune.messages, "message", "call", 42), 1)
     assert.equal(state.prune.messages.blocksById.get(9)!.durationMs, 42)
-    // Default clock selection is exercised with a deterministic substitute: the
-    // fallback is returned, never invoked, so no real Date.now is reached.
-    assert.equal(selectCompressionClock(undefined, () => FIXED_NOW)(), FIXED_NOW)
-    assert.equal(
-        selectCompressionClock(
-            () => 42,
-            () => FIXED_NOW,
-        )(),
-        42,
-    )
+    // Selecting a clock must never invoke the fallback eagerly: a throwing
+    // fallback proves the injected clock path and the default-selection path
+    // both return the function without reading it.
+    const throwingFallback = () => {
+        throw new Error("fallback clock must not be read")
+    }
+    assert.equal(selectCompressionClock(undefined, throwingFallback), throwingFallback)
+    const selected = selectCompressionClock(() => 42, throwingFallback)
+    assert.equal(selected(), 42)
     const emptySummary = wrapCompressedSummary(3, "   ")
     assert.match(emptySummary, /^\[Compressed conversation section\]\n/)
     assert.doesNotMatch(emptySummary, /undefined/)

@@ -132,6 +132,7 @@ interface MemoryStorage {
     dirs: Set<string>
     reads: string[]
     writes: string[]
+    events: string[]
 }
 
 function memoryStorage(overrides: Partial<StorageOptions> = {}): MemoryStorage {
@@ -139,9 +140,11 @@ function memoryStorage(overrides: Partial<StorageOptions> = {}): MemoryStorage {
     const dirs = new Set<string>()
     const reads: string[] = []
     const writes: string[] = []
+    const events: string[] = []
     const io: StorageIo = {
         existsSync: (path) => files.has(path) || dirs.has(path),
         mkdir: async (path) => {
+            events.push("mkdir")
             dirs.add(path)
         },
         readFile: async (path) => {
@@ -153,6 +156,7 @@ function memoryStorage(overrides: Partial<StorageOptions> = {}): MemoryStorage {
             return content
         },
         writeFile: async (path, content) => {
+            events.push("write")
             writes.push(path)
             files.set(path, content)
         },
@@ -172,6 +176,7 @@ function memoryStorage(overrides: Partial<StorageOptions> = {}): MemoryStorage {
         dirs,
         reads,
         writes,
+        events,
     }
 }
 
@@ -212,6 +217,7 @@ interface HarnessOptions {
     compressRange?: string
     storage?: StorageOptions
     assertOwnership?: () => void
+    validateTarget?: (sessionID: string) => Promise<void>
 }
 
 function createHarness(sessionID: string, rawMessages: WithParts[], options: HarnessOptions = {}) {
@@ -221,8 +227,9 @@ function createHarness(sessionID: string, rawMessages: WithParts[], options: Har
               storage: options.storage,
               files: new Map<string, string>(),
               dirs: new Set<string>(),
-              reads: [],
-              writes: [],
+              reads: [] as string[],
+              writes: [] as string[],
+              events: [] as string[],
           }
         : memoryStorage()
     const logger = fakeLogger()
@@ -248,7 +255,18 @@ function createHarness(sessionID: string, rawMessages: WithParts[], options: Har
         prompts: prompts.prompts,
         storage: memory.storage,
         now: () => FIXED_NOW,
-        assertOwnership: options.assertOwnership,
+        assertOwnership: options.assertOwnership
+            ? () => {
+                  memory.events.push("fence")
+                  options.assertOwnership!()
+              }
+            : undefined,
+        validateTarget: options.validateTarget
+            ? async (targetSessionID: string) => {
+                  memory.events.push("validate")
+                  await options.validateTarget!(targetSessionID)
+              }
+            : undefined,
     } as any)
 
     const execute = (
@@ -298,6 +316,9 @@ test("range description keeps a non-blank prompt verbatim and appends the exact 
         bundled.tool.description,
         `${COMPRESS_RANGE}${rangeFormat(bundled.state.idFormat)}`,
     )
+    // The bundled prompt ends with a newline; trimming it would collapse the
+    // required blank separator before the format section.
+    assert.match(bundled.tool.description, /\n\nTHE FORMAT OF COMPRESS/)
 
     const blank = createHarness(
         "ses_range_description_blank",
@@ -551,15 +572,78 @@ test("compress range replaces an active block with a token-bearing summary", asy
     assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
 })
 
+test("compress range rejects an oversized block-only replacement without touching seed state", async () => {
+    const sessionID = "ses_range_block_only_guard"
+    const rawMessages = buildMessages(sessionID)
+    const h = createHarness(sessionID, rawMessages, { parentID: "ses_parent" })
+
+    const seeded = {
+        blockId: 1,
+        runId: 1,
+        active: true,
+        deactivatedByUser: false,
+        compressedTokens: 10,
+        summaryTokens: 1500,
+        durationMs: 0,
+        mode: "range",
+        topic: "Seed",
+        batchTopic: "Seed",
+        startId: "m0001",
+        endId: "m0002",
+        anchorMessageId: "msg-assistant-1",
+        compressMessageId: "msg-seed",
+        compressCallId: "call-seed",
+        includedBlockIds: [],
+        consumedBlockIds: [],
+        parentBlockIds: [],
+        directMessageIds: [],
+        directToolIds: [],
+        effectiveMessageIds: ["msg-assistant-1"],
+        effectiveToolIds: [],
+        createdAt: 1,
+        summary: "Seed summary",
+    }
+    h.state.prune.messages.blocksById.set(1, seeded)
+    h.state.prune.messages.activeBlockIds.add(1)
+    h.state.prune.messages.activeByAnchorMessageId.set("msg-assistant-1", 1)
+    h.state.prune.messages.nextBlockId = 2
+    h.state.sessionId = sessionID
+
+    await assert.rejects(
+        h.execute(
+            [
+                {
+                    startId: "b1",
+                    endId: "b1",
+                    summary: "word ".repeat(3000),
+                },
+            ],
+            "Oversized block replacement",
+            { messageID: "msg-compress-block-only-guard" },
+        ),
+        /summary is too large/,
+    )
+
+    // Block-only ranges contribute their summary tokens to the budget; if that
+    // input is ignored the replacement would be accepted and published.
+    assert.equal(h.state.prune.messages.blocksById.get(1), seeded)
+    assert.equal(h.state.prune.messages.blocksById.get(1)?.active, true)
+    assert.equal(h.state.prune.messages.blocksById.size, 1)
+    assert.deepEqual([...h.state.prune.messages.activeBlockIds], [1])
+    assert.equal(h.state.prune.messages.activeByAnchorMessageId.get("msg-assistant-1"), 1)
+    assert.equal(h.state.prune.messages.nextBlockId, 2)
+    assert.equal(h.state.prune.messages.nextRunId, 1)
+    assert.deepEqual(h.memory.writes, [])
+    assert.equal(h.memory.files.size, 0)
+    assert.deepEqual(h.memory.events, [])
+})
+
 test("compress range publishes a staged clone only after ownership checks", async () => {
     const sessionID = "ses_range_staged_publish"
     const rawMessages = buildMessages(sessionID)
-    let ownershipChecks = 0
     const h = createHarness(sessionID, rawMessages, {
         parentID: "ses_parent",
-        assertOwnership: () => {
-            ownershipChecks += 1
-        },
+        assertOwnership: () => {},
     })
 
     const result = await h.execute(
@@ -574,8 +658,76 @@ test("compress range publishes a staged clone only after ownership checks", asyn
     )
 
     assert.equal(result, "Compressed 1 messages into [Compressed conversation section].")
-    assert.ok(ownershipChecks >= 2)
     assert.equal(h.state.prune.messages.blocksById.size, 1)
     const persisted = JSON.parse(h.memory.files.get(`/mem/dcp-range/${sessionID}.json`) ?? "")
     assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
+    // Fences run at preparation, commit, and around mkdir; the disk write is
+    // the last step and sees a fresh ownership check immediately before it.
+    assert.deepEqual(h.memory.events, [
+        "fence",
+        "fence",
+        "fence",
+        "fence",
+        "fence",
+        "mkdir",
+        "fence",
+        "write",
+    ])
+})
+
+test("compress range does not mutate shared state when ownership is revoked before publication", async () => {
+    const sessionID = "ses_range_staged_revoked"
+    const rawMessages = buildMessages(sessionID)
+    let revoked = false
+    const h = createHarness(sessionID, rawMessages, {
+        parentID: "ses_parent",
+        assertOwnership: () => {
+            if (revoked) {
+                throw new Error("ownership revoked")
+            }
+        },
+        validateTarget: async () => {
+            revoked = true
+        },
+    })
+
+    const before = JSON.stringify({
+        sessionId: h.state.sessionId,
+        nextBlockId: h.state.prune.messages.nextBlockId,
+        nextRunId: h.state.prune.messages.nextRunId,
+        blocks: [...h.state.prune.messages.blocksById.keys()],
+        activeBlocks: [...h.state.prune.messages.activeBlockIds],
+        byMessageId: [...h.state.prune.messages.byMessageId.keys()],
+        byRawId: [...h.state.messageIds.byRawId.keys()],
+    })
+
+    await assert.rejects(
+        h.execute(
+            [
+                {
+                    startId: "m0001",
+                    endId: "m0001",
+                    summary: "Captured work that must never be published.",
+                },
+            ],
+            "Revoked publish",
+        ),
+        /ownership revoked/,
+    )
+
+    assert.equal(
+        JSON.stringify({
+            sessionId: h.state.sessionId,
+            nextBlockId: h.state.prune.messages.nextBlockId,
+            nextRunId: h.state.prune.messages.nextRunId,
+            blocks: [...h.state.prune.messages.blocksById.keys()],
+            activeBlocks: [...h.state.prune.messages.activeBlockIds],
+            byMessageId: [...h.state.prune.messages.byMessageId.keys()],
+            byRawId: [...h.state.messageIds.byRawId.keys()],
+        }),
+        before,
+    )
+    assert.deepEqual(h.memory.writes, [])
+    assert.equal(h.memory.files.size, 0)
+    assert.deepEqual(h.memory.events, ["fence", "fence", "fence", "validate", "fence"])
 })

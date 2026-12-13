@@ -38,8 +38,15 @@ import { syncToolCache, trimToolParametersCache } from "../lib/state/tool-cache"
 import { migrateForkStateForSession, remapForkState } from "../lib/state/fork-migration"
 import { createPruneMessagesState } from "../lib/state/utils"
 
-const logger = new Logger(false)
+const logger = new Logger(false, {
+    env: { XDG_CONFIG_HOME: "/virtual/config" },
+    homedir: () => {
+        throw new Error("real home directory must not be read")
+    },
+    captureStack: () => [],
+})
 const FIXED_NOW = 1_700_000_000_000
+const fixedNow = () => FIXED_NOW
 
 interface MemoryIo {
     io: StorageIo
@@ -1267,9 +1274,11 @@ test("remapForkState honors the fork boundary", () => {
             parent,
             fork,
             boundary as any,
+            fixedNow,
         )
         assert.ok(result)
         assert.equal(result.prefixLength, expected)
+        assert.equal(result.state.lastUpdated, new Date(FIXED_NOW).toISOString())
     }
 })
 
@@ -1361,7 +1370,7 @@ test("remapForkState remaps blocks, tools and anchors onto the fork", () => {
         stats: { pruneTokenCounter: 3, totalPruneTokens: 4 },
     })
 
-    const result = remapForkState(parentState, parent, fork, undefined)
+    const result = remapForkState(parentState, parent, fork, undefined, fixedNow)
     assert.ok(result)
     assert.equal(result.prefixLength, 3)
     assert.equal(result.totalMessageKeys, 3)
@@ -1731,6 +1740,7 @@ test("remapForkState survives partially populated persisted records", () => {
         parent,
         fork,
         undefined,
+        fixedNow,
     )
     assert.ok(result)
     assert.deepEqual(result.state.prune.tools, {})
@@ -1914,6 +1924,7 @@ test("remapForkState skips null blocks and defaults missing run ids", () => {
         parent,
         fork,
         undefined,
+        fixedNow,
     )
     assert.ok(result)
     assert.equal(result.mappedBlocks, 1)

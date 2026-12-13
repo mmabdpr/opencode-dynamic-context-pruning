@@ -73,6 +73,7 @@ export function remapForkState(
     parentMessages: WithParts[],
     forkMessages: WithParts[],
     boundary?: ForkBoundary,
+    now: () => number = Date.now,
 ): ForkRemapResult | null {
     const parentById = new Map<string, number>()
     for (let index = 0; index < parentMessages.length; index++) {
@@ -266,7 +267,7 @@ export function remapForkState(
                 pruneTokenCounter: parentState.stats?.pruneTokenCounter ?? 0,
                 totalPruneTokens: parentState.stats?.totalPruneTokens ?? 0,
             },
-            lastUpdated: new Date().toISOString(),
+            lastUpdated: new Date(now()).toISOString(),
         },
         prefixLength: matchedPrefix,
         totalMessageKeys,
@@ -283,7 +284,7 @@ export async function migrateForkStateForSession(
     sessionId: string,
     messages: WithParts[],
     logger: Logger,
-    options?: StorageOptions,
+    options: StorageOptions = {},
 ): Promise<PersistedSessionState | null> {
     if (migrationAttempted.has(sessionId)) {
         return null
@@ -311,7 +312,13 @@ export async function migrateForkStateForSession(
             return null
         }
 
-        const remapped = remapForkState(parentState, parentMessages, messages, fork.boundary)
+        const remapped = remapForkState(
+            parentState,
+            parentMessages,
+            messages,
+            fork.boundary,
+            options.now,
+        )
         if (!remapped) {
             logger.warn("Fork state migration skipped: no reliable parent prefix", {
                 sessionId,
