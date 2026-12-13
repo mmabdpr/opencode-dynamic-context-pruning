@@ -5,9 +5,11 @@
  */
 
 import * as fs from "fs/promises"
-import { existsSync as nodeExistsSync } from "fs"
-import { homedir as osHomedir } from "os"
+import { existsSync as nodeExistsSync, renameSync as nodeRenameSync } from "fs"
+import { randomUUID } from "crypto"
+import { homedir as osHomedir, hostname as osHostname } from "os"
 import { join } from "path"
+import { setTimeout as delay } from "timers/promises"
 import type { CompressionBlock, PrunedMessageEntry, SessionState, SessionStats } from "./types"
 import type { Logger } from "../logger"
 import { serializePruneMessagesState } from "./utils"
@@ -54,6 +56,42 @@ export interface StorageIo {
         options?: { signal?: AbortSignal },
     ): Promise<void>
     readdir(path: string): Promise<string[]>
+    /**
+     * Atomic publication surface. The swap is synchronous so the final
+     * ownership check, abort check, and rename happen in one non-yielding
+     * block: no event-loop turn can interleave a cancellation or takeover
+     * between the check and the rename.
+     */
+    renameSync?(oldPath: string, newPath: string): void
+    /** Removes a staged file whose publication failed. */
+    unlink?(path: string): Promise<void>
+    /**
+     * Acquire the exclusive per-file publication guard. Resolves once this
+     * writer owns the guard; while another writer holds it the implementation
+     * waits (bounded by the abort signal and its own timeout) instead of
+     * renaming. Absent on legacy partial adapters, which stay in-place.
+     */
+    acquirePublicationGuard?(
+        guardPath: string,
+        token: string,
+        signal?: AbortSignal,
+    ): Promise<PublicationGuardOwner>
+    /** Remove the guard file only while it still carries the owner identity. */
+    releasePublicationGuard?(owner: PublicationGuardOwner): Promise<void>
+}
+
+/** Identity captured from the exclusively created guard file. */
+export interface PublicationGuardOwner {
+    path: string
+    dev: number
+    ino: number
+}
+
+/** Handle opened exclusively while creating a publication guard. */
+export interface PublicationGuardHandle {
+    writeFile(content: string): Promise<unknown>
+    stat(): Promise<{ dev: number; ino: number }>
+    close(): Promise<void>
 }
 
 export interface StorageOptions {
@@ -63,13 +101,30 @@ export interface StorageOptions {
     env?: NodeJS.ProcessEnv
     /** Home-directory seam used when XDG_DATA_HOME is absent (tests inject a fake). */
     homedir?: () => string
-    /** Overrides any subset of the filesystem seam. */
+    /**
+     * Test-only seam: a complete storage adapter supplied by the caller. The
+     * atomic capabilities are read from this adapter's own methods; when any
+     * of renameSync/unlink/guard is absent the legacy in-place path is used
+     * instead of borrowing the Node adapter's filesystem methods.
+     */
     io?: Partial<StorageIo>
+    /**
+     * Default adapter used when `io` is not supplied. Selected whole, never
+     * merged with the Node adapter: an omitted atomic capability means no
+     * atomic support, not a staged in-memory write renamed onto the real disk.
+     */
+    defaultIo?: StorageIo
     /**
      * Injected clock returning epoch milliseconds. Persistence timestamps use
      * this seam so unit tests never read the real clock.
      */
     now?: () => number
+    /**
+     * Random source for staged-file nonces. Each publication attempt draws a
+     * fresh value, so independent writers and processes cannot collide on a
+     * temp path. Production uses crypto.randomUUID.
+     */
+    randomUUID?: () => string
     /**
      * Rethrow write failures instead of swallowing them. Callers that must
      * report a failed save (compression RPC) opt in; every legacy caller keeps
@@ -77,9 +132,10 @@ export interface StorageOptions {
      */
     throwOnError?: boolean
     /**
-     * Cancels an outstanding write when a caller's bounded cleanup decides the
-     * run no longer owns the target. The real adapter forwards it to
-     * `fs.writeFile`; in-memory fakes can reject or skip a cancelled write.
+     * Cancels an outstanding write or publication-guard wait when a caller's
+     * bounded cleanup decides the run no longer owns the target. The real
+     * adapter forwards it to `fs.writeFile`; in-memory fakes can reject or skip
+     * a cancelled write.
      */
     signal?: AbortSignal
     /**
@@ -89,6 +145,12 @@ export interface StorageOptions {
      * a no-write signal; `throwOnError` decides whether the caller observes it.
      */
     assertOwnership?: () => void
+    /**
+     * Attribution for a run's staged files. The value is part of the staged
+     * name only; a per-attempt UUID keeps every attempt's temp path unique, so
+     * overlapping saves of the same run never share or remove each other's temp.
+     */
+    publicationId?: string
 }
 
 /**
@@ -105,6 +167,121 @@ export interface NodeStorageIoDependencies {
         options: { encoding: "utf-8"; signal?: AbortSignal },
     ) => Promise<void>
     readdir?: (path: string) => Promise<string[]>
+    renameSync?: (oldPath: string, newPath: string) => void
+    unlink?: (path: string) => Promise<void>
+    /** Exclusive guard creation (`wx`). */
+    open?: (path: string, flags: "wx", mode: number) => Promise<PublicationGuardHandle>
+    /** Guard-file identity lookup used to release only a guard we still own. */
+    stat?: (path: string) => Promise<{ dev: number; ino: number }>
+    /** Path identity lookup that does not follow symlinks (cleanup proof). */
+    lstat?: (path: string) => Promise<{ dev: number; ino: number }>
+    /** Wait between guard acquisition attempts. */
+    sleep?: (milliseconds: number) => Promise<void>
+    /** Clock for the bounded guard acquisition. */
+    now?: () => number
+    /** Host recorded in a guard; a waiter never reclaims a guard from another host. */
+    host?: string
+    /** Process id recorded in a guard. */
+    pid?: number
+    /** Process start/boot identity recorded in a guard (pid-reuse detection). */
+    start?: number
+    /** Signal-0 probe used to prove whether a recorded owner process is dead. */
+    kill?: (pid: number, signal: 0) => void
+    /** Random source for guard-owner tokens. */
+    randomUUID?: () => string
+}
+
+/** Bounded wait before a blocked publisher gives up on the publication guard. */
+const PUBLICATION_GUARD_TIMEOUT_MS = 5_000
+const PUBLICATION_GUARD_RETRY_MS = 5
+
+/**
+ * Identity of the running process for guard ownership. A later process may
+ * reclaim an abandoned guard only when the recorded owner is provably dead on
+ * the same host; the start identity distinguishes a reused pid.
+ */
+const PROCESS_HOST = osHostname()
+const PROCESS_ID = process.pid
+const PROCESS_START = Math.floor(process.uptime() * 1000)
+
+/** Raised when another writer holds the publication guard for too long. */
+export class PublicationGuardTimeoutError extends Error {
+    constructor(guardPath: string) {
+        super(`timed out acquiring the session publication guard: ${guardPath}`)
+        this.name = "PublicationGuardTimeoutError"
+    }
+}
+
+/** Content of a guard file. A torn or unrecognized record is never reclaimed. */
+interface PublicationGuardRecord {
+    host: string
+    pid: number
+    start: number
+    token: string
+    staged?: string
+}
+
+function parsePublicationGuardRecord(content: string): PublicationGuardRecord | undefined {
+    let parsed: unknown
+    try {
+        parsed = JSON.parse(content)
+    } catch {
+        return undefined
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+        return undefined
+    }
+    const record = parsed as Record<string, unknown>
+    if (typeof record.host !== "string" || record.host.length === 0) {
+        return undefined
+    }
+    if (typeof record.pid !== "number" || !Number.isInteger(record.pid) || record.pid <= 0) {
+        return undefined
+    }
+    if (typeof record.start !== "number") {
+        return undefined
+    }
+    if (typeof record.token !== "string" || record.token.length === 0) {
+        return undefined
+    }
+    return {
+        host: record.host,
+        pid: record.pid,
+        start: record.start,
+        token: record.token,
+    }
+}
+
+function createAbortError(): Error {
+    return Object.assign(new Error("state publication cancelled"), { name: "AbortError" })
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) {
+        throw createAbortError()
+    }
+}
+
+function isErrnoCode(error: unknown, code: string): boolean {
+    return (error as NodeJS.ErrnoException | null | undefined)?.code === code
+}
+
+/**
+ * Filesystem capability required to publish through a staged temp file and an
+ * exclusive guard. Legacy partial adapters omit at least one of these and keep
+ * the in-place write path.
+ */
+type AtomicStorageIo = StorageIo & {
+    renameSync: NonNullable<StorageIo["renameSync"]>
+    unlink: NonNullable<StorageIo["unlink"]>
+    acquirePublicationGuard: NonNullable<StorageIo["acquirePublicationGuard"]>
+    releasePublicationGuard: NonNullable<StorageIo["releasePublicationGuard"]>
+}
+
+function isAtomicStorageIo(io: Partial<StorageIo>): io is AtomicStorageIo {
+    return Boolean(
+        io.renameSync && io.unlink && io.acquirePublicationGuard && io.releasePublicationGuard,
+    )
 }
 
 /** Build the real filesystem adapter from injectable Node primitives. */
@@ -114,6 +291,167 @@ export function createNodeStorageIo(overrides: NodeStorageIoDependencies = {}): 
     const readFile = overrides.readFile ?? fs.readFile
     const writeFile = overrides.writeFile ?? fs.writeFile
     const readdir = overrides.readdir ?? fs.readdir
+    const renameSync = overrides.renameSync ?? nodeRenameSync
+    const unlink = overrides.unlink ?? fs.unlink
+    const open = overrides.open ?? fs.open
+    const stat = overrides.stat ?? fs.stat
+    const lstat = overrides.lstat ?? fs.lstat
+    const sleep = overrides.sleep ?? delay
+    const now = overrides.now ?? Date.now
+    const host = overrides.host ?? PROCESS_HOST
+    const pid = overrides.pid ?? PROCESS_ID
+    const start = overrides.start ?? PROCESS_START
+    const kill = overrides.kill ?? process.kill.bind(process)
+    const createToken = overrides.randomUUID ?? randomUUID
+
+    /**
+     * Remove a guard whose initialization failed only when the descriptor's
+     * fstat identity still matches the path. An unknown identity fails closed
+     * and leaves the file for proof-based recovery instead of unlinking a
+     * guard another writer may have created.
+     */
+    const cleanupFailedGuard = async (
+        guardPath: string,
+        identity: { dev: number; ino: number } | undefined,
+    ): Promise<void> => {
+        if (!identity) {
+            return
+        }
+        try {
+            const pathIdentity = await lstat(guardPath)
+            if (pathIdentity.dev !== identity.dev || pathIdentity.ino !== identity.ino) {
+                return
+            }
+            await unlink(guardPath)
+        } catch {
+            // The path identity could not be established: fail closed.
+        }
+    }
+
+    /**
+     * Reclaim a guard left by a dead process. Reclaim is proof-based: the
+     * record must name this host, the recorded pid probe must return ESRCH,
+     * and the exact dev+ino+token must still match immediately before the
+     * unlink. Torn records, foreign hosts, EPERM, and live processes are never
+     * stolen; the caller keeps waiting (and eventually times out).
+     */
+    const reclaimAbandonedGuard = async (guardPath: string): Promise<boolean> => {
+        let content: string
+        try {
+            content = await readFile(guardPath, "utf-8")
+        } catch {
+            return false
+        }
+        const record = parsePublicationGuardRecord(content)
+        if (!record || record.host !== host) {
+            return false
+        }
+        try {
+            kill(record.pid, 0)
+            // The recorded owner still exists; never steal its guard.
+            return false
+        } catch (error) {
+            if (!isErrnoCode(error, "ESRCH")) {
+                // EPERM and unknown probe failures mean "possibly alive".
+                return false
+            }
+        }
+        let firstIdentity: { dev: number; ino: number }
+        let secondIdentity: { dev: number; ino: number }
+        let currentContent: string
+        try {
+            firstIdentity = await stat(guardPath)
+            currentContent = await readFile(guardPath, "utf-8")
+            secondIdentity = await stat(guardPath)
+        } catch {
+            return false
+        }
+        const current = parsePublicationGuardRecord(currentContent)
+        if (!current || current.token !== record.token) {
+            return false
+        }
+        if (firstIdentity.dev !== secondIdentity.dev || firstIdentity.ino !== secondIdentity.ino) {
+            return false
+        }
+        try {
+            await unlink(guardPath)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    const acquirePublicationGuard = async (
+        guardPath: string,
+        token: string,
+        signal?: AbortSignal,
+    ): Promise<PublicationGuardOwner> => {
+        const startedAt = now()
+        for (;;) {
+            throwIfAborted(signal)
+            let handle: PublicationGuardHandle
+            try {
+                handle = await open(guardPath, "wx", 0o600)
+            } catch (error) {
+                if (!isErrnoCode(error, "EEXIST")) {
+                    throw error
+                }
+                if (await reclaimAbandonedGuard(guardPath)) {
+                    continue
+                }
+                if (now() - startedAt >= PUBLICATION_GUARD_TIMEOUT_MS) {
+                    throw new PublicationGuardTimeoutError(guardPath)
+                }
+                throwIfAborted(signal)
+                await sleep(PUBLICATION_GUARD_RETRY_MS)
+                continue
+            }
+            let owner: PublicationGuardOwner | undefined
+            let identity: { dev: number; ino: number } | undefined
+            try {
+                // fstat the descriptor before writing so a failed write can be
+                // cleaned up only when the path still names this exact file.
+                identity = await handle.stat()
+                const record: PublicationGuardRecord = {
+                    host,
+                    pid,
+                    start,
+                    token: createToken(),
+                    staged: token,
+                }
+                await handle.writeFile(JSON.stringify(record))
+                owner = { path: guardPath, dev: identity.dev, ino: identity.ino }
+                return owner
+            } finally {
+                try {
+                    await handle.close()
+                } catch {
+                    // A close failure after acquisition does not invalidate the
+                    // guard identity; release still compares dev+ino first.
+                }
+                if (!owner) {
+                    await cleanupFailedGuard(guardPath, identity)
+                }
+            }
+        }
+    }
+
+    const releasePublicationGuard = async (owner: PublicationGuardOwner): Promise<void> => {
+        let stats: { dev: number; ino: number }
+        try {
+            stats = await stat(owner.path)
+        } catch (error) {
+            if (isErrnoCode(error, "ENOENT")) {
+                return
+            }
+            throw error
+        }
+        if (stats.dev !== owner.dev || stats.ino !== owner.ino) {
+            return
+        }
+        await unlink(owner.path)
+    }
+
     return {
         existsSync: (path) => existsSync(path),
         mkdir: async (path, options) => {
@@ -123,6 +461,10 @@ export function createNodeStorageIo(overrides: NodeStorageIoDependencies = {}): 
         writeFile: (path, content, encoding, options) =>
             writeFile(path, content, { encoding, signal: options?.signal }),
         readdir: (path) => readdir(path),
+        renameSync: (oldPath, newPath) => renameSync(oldPath, newPath),
+        unlink: (path) => unlink(path),
+        acquirePublicationGuard,
+        releasePublicationGuard,
     }
 }
 
@@ -162,8 +504,35 @@ function nowIso(options?: StorageOptions): string {
     return new Date(selectStorageClock(options?.now, Date.now)()).toISOString()
 }
 
+/**
+ * Resolve the storage adapter. A supplied `io` is a test-only partial overlay
+ * on the Node adapter for base filesystem calls; a supplied `defaultIo` is
+ * selected whole. Atomic capability detection always looks at the raw
+ * injected adapter's own methods (see `selectAtomicStorageIo`), so an adapter
+ * that omits an atomic method can never borrow the real Node implementation.
+ */
 function resolveStorageIo(options?: StorageOptions): StorageIo {
-    return { ...nodeStorageIo, ...options?.io }
+    if (options?.io) {
+        return { ...nodeStorageIo, ...options.defaultIo, ...options.io }
+    }
+    return options?.defaultIo ?? nodeStorageIo
+}
+
+/**
+ * Pick the adapter used for atomic publication. With no injected adapter the
+ * complete Node adapter is used. With an injected adapter, every atomic
+ * capability must come from that adapter itself; omitted keys select the
+ * legacy in-place path rather than leaking Node filesystem methods.
+ */
+export function selectAtomicStorageIo(
+    options: StorageOptions | undefined,
+    io: StorageIo,
+): AtomicStorageIo | null {
+    const injected = options?.io ?? options?.defaultIo
+    if (!injected) {
+        return isAtomicStorageIo(io) ? io : null
+    }
+    return isAtomicStorageIo(injected) ? (io as AtomicStorageIo) : null
 }
 
 async function ensureStorageDir(io: StorageIo, dir: string): Promise<void> {
@@ -176,28 +545,226 @@ function getSessionFilePath(dir: string, sessionId: string): string {
     return join(dir, `${sessionId}.json`)
 }
 
+interface PublicationTarget {
+    io: StorageIo
+    atomic: AtomicStorageIo | null
+    dir: string
+    filePath: string
+    guardPath: string
+}
+
+function publicationTarget(sessionId: string, options?: StorageOptions): PublicationTarget {
+    const io = resolveStorageIo(options)
+    const dir = resolveStorageDir(options)
+    const filePath = getSessionFilePath(dir, sessionId)
+    return {
+        io,
+        atomic: selectAtomicStorageIo(options, io),
+        dir,
+        filePath,
+        guardPath: `${filePath}.publish-guard`,
+    }
+}
+
+function stagedPath(target: PublicationTarget, options?: StorageOptions): string {
+    const nonce = options?.randomUUID?.() ?? randomUUID()
+    return `${target.filePath}.tmp-${options?.publicationId ?? "state"}-${nonce}`
+}
+
+async function stagePublication(
+    atomic: AtomicStorageIo,
+    tempPath: string,
+    content: string,
+    options?: StorageOptions,
+): Promise<void> {
+    throwIfAborted(options?.signal)
+    await atomic.writeFile(tempPath, content, "utf-8", { signal: options?.signal })
+    throwIfAborted(options?.signal)
+}
+
+/**
+ * Commit point. The ownership fence, the abort check, and the synchronous
+ * rename execute without yielding, so a cancellation or takeover cannot land
+ * between the last check and the swap.
+ */
+function commitPublication(
+    target: PublicationTarget,
+    atomic: AtomicStorageIo,
+    tempPath: string,
+    options?: StorageOptions,
+): void {
+    options?.assertOwnership?.()
+    throwIfAborted(options?.signal)
+    atomic.renameSync(tempPath, target.filePath)
+}
+
+async function discardPublication(
+    atomic: AtomicStorageIo,
+    tempPath: string,
+    logger: Logger,
+    sessionId: string,
+): Promise<void> {
+    try {
+        await atomic.unlink(tempPath)
+    } catch (cleanupError) {
+        // Best effort: a leftover temp file never becomes authoritative.
+        logger.debug("Failed to remove a staged session file", {
+            sessionId,
+            error: String(cleanupError),
+        })
+    }
+}
+
+function acquireGuard(
+    target: PublicationTarget,
+    atomic: AtomicStorageIo,
+    options?: StorageOptions,
+): Promise<PublicationGuardOwner> {
+    return atomic.acquirePublicationGuard(
+        target.guardPath,
+        options?.publicationId ?? "state",
+        options?.signal,
+    )
+}
+
+async function releaseGuard(
+    atomic: AtomicStorageIo,
+    owner: PublicationGuardOwner,
+    logger: Logger,
+    sessionId: string,
+): Promise<void> {
+    try {
+        await atomic.releasePublicationGuard(owner)
+    } catch (releaseError) {
+        // The authoritative file already landed (or its temp is removed by
+        // the caller); a leftover guard is recoverable by a later writer.
+        logger.debug("Failed to release the session publication guard", {
+            sessionId,
+            error: String(releaseError),
+        })
+    }
+}
+
 async function writePersistedSessionState(
     sessionId: string,
     state: PersistedSessionState,
     logger: Logger,
     options?: StorageOptions,
 ): Promise<void> {
-    const io = resolveStorageIo(options)
-    const dir = resolveStorageDir(options)
-    options?.assertOwnership?.()
-    await ensureStorageDir(io, dir)
-
-    const filePath = getSessionFilePath(dir, sessionId)
+    const target = publicationTarget(sessionId, options)
     const content = JSON.stringify(state, null, 2)
-    // Re-check at the commit point: losing ownership between the check above
-    // and this call must never publish state for a lock another run holds.
     options?.assertOwnership?.()
-    await io.writeFile(filePath, content, "utf-8", { signal: options?.signal })
+    // A cancelled run must not even create a temp file or its directory.
+    throwIfAborted(options?.signal)
+    await ensureStorageDir(target.io, target.dir)
+
+    const atomic = target.atomic
+    if (atomic) {
+        const tempPath = stagedPath(target, options)
+        try {
+            await stagePublication(atomic, tempPath, content, options)
+            const guard = await acquireGuard(target, atomic, options)
+            try {
+                commitPublication(target, atomic, tempPath, options)
+            } finally {
+                await releaseGuard(atomic, guard, logger, sessionId)
+            }
+        } catch (error) {
+            await discardPublication(atomic, tempPath, logger, sessionId)
+            throw error
+        }
+    } else {
+        // Re-check at the commit point: losing ownership between the check
+        // above and this call must never publish state for a run another lock
+        // holds. A partial adapter has no atomic swap, so it stays in-place.
+        options?.assertOwnership?.()
+        await target.io.writeFile(target.filePath, content, "utf-8", {
+            signal: options?.signal,
+        })
+    }
 
     logger.info("Saved session state to disk", {
         sessionId,
         totalTokensSaved: state.stats.totalPruneTokens,
     })
+}
+
+/**
+ * Publish a freshly read and mutated persisted state while the caller holds
+ * the per-file publication guard. The read, the mutation, and the write share
+ * one critical section, so a concurrent publisher cannot commit between them
+ * and be silently replaced by a stale snapshot (R-0009).
+ */
+async function publishLocked(
+    target: PublicationTarget,
+    atomic: AtomicStorageIo,
+    sessionId: string,
+    state: PersistedSessionState,
+    logger: Logger,
+    options?: StorageOptions,
+): Promise<void> {
+    const tempPath = stagedPath(target, options)
+    try {
+        await stagePublication(atomic, tempPath, JSON.stringify(state, null, 2), options)
+        commitPublication(target, atomic, tempPath, options)
+    } catch (error) {
+        await discardPublication(atomic, tempPath, logger, sessionId)
+        throw error
+    }
+    logger.info("Saved session state to disk", {
+        sessionId,
+        totalTokensSaved: state.stats.totalPruneTokens,
+    })
+}
+
+async function mutatePersistedStateUnderGuard(
+    sessionId: string,
+    logger: Logger,
+    options: StorageOptions | undefined,
+    target: PublicationTarget,
+    atomic: AtomicStorageIo,
+    mutate: (existing: PersistedSessionState | null) => PersistedSessionState,
+): Promise<void> {
+    options?.assertOwnership?.()
+    throwIfAborted(options?.signal)
+    await ensureStorageDir(target.io, target.dir)
+    const guard = await acquireGuard(target, atomic, options)
+    try {
+        const result = await loadSessionStateResult(sessionId, logger, options)
+        const existing = result.kind === "loaded" ? result.state : null
+        await publishLocked(target, atomic, sessionId, mutate(existing), logger, options)
+    } finally {
+        await releaseGuard(atomic, guard, logger, sessionId)
+    }
+}
+
+function buildPersistedSessionState(
+    sessionState: SessionState,
+    sessionName: string | undefined,
+    persistedManualMode: boolean | undefined,
+    markerActive: boolean,
+    options?: StorageOptions,
+): PersistedSessionState {
+    const state: PersistedSessionState = {
+        sessionName: sessionName,
+        prune: {
+            tools: Object.fromEntries(sessionState.prune.tools),
+            messages: serializePruneMessagesState(sessionState.prune.messages),
+        },
+        nudges: {
+            contextLimitAnchors: Array.from(sessionState.nudges.contextLimitAnchors),
+            turnNudgeAnchors: Array.from(sessionState.nudges.turnNudgeAnchors),
+            iterationNudgeAnchors: Array.from(sessionState.nudges.iterationNudgeAnchors),
+        },
+        stats: sessionState.stats,
+        lastUpdated: nowIso(options),
+    }
+    if (persistedManualMode !== undefined) {
+        state.manualMode = persistedManualMode
+    } else if (!markerActive) {
+        state.manualMode = sessionState.manualMode === "active"
+    }
+    return state
 }
 
 export async function saveSessionState(
@@ -218,30 +785,47 @@ export async function saveSessionState(
         // omit the field entirely so the next load keeps the configured
         // default instead of silently persisting "off".
         const markerActive = sessionState.manualMode === "compress-pending"
+        if (markerActive) {
+            const target = publicationTarget(sessionState.sessionId, options)
+            const atomic = target.atomic
+            if (atomic) {
+                // The stored manual mode is read while this writer holds the
+                // publication guard, so the write cannot race another
+                // publisher that committed after a stale outside read.
+                await mutatePersistedStateUnderGuard(
+                    sessionState.sessionId,
+                    logger,
+                    options,
+                    target,
+                    atomic,
+                    (existing) => {
+                        const persistedManualMode =
+                            typeof existing?.manualMode === "boolean"
+                                ? existing.manualMode
+                                : undefined
+                        return buildPersistedSessionState(
+                            sessionState,
+                            sessionName,
+                            persistedManualMode,
+                            true,
+                            options,
+                        )
+                    },
+                )
+                return
+            }
+        }
+
         const persistedManualMode = markerActive
             ? await loadManualModeSetting(sessionState.sessionId, logger, options)
             : undefined
-
-        const state: PersistedSessionState = {
-            sessionName: sessionName,
-            prune: {
-                tools: Object.fromEntries(sessionState.prune.tools),
-                messages: serializePruneMessagesState(sessionState.prune.messages),
-            },
-            nudges: {
-                contextLimitAnchors: Array.from(sessionState.nudges.contextLimitAnchors),
-                turnNudgeAnchors: Array.from(sessionState.nudges.turnNudgeAnchors),
-                iterationNudgeAnchors: Array.from(sessionState.nudges.iterationNudgeAnchors),
-            },
-            stats: sessionState.stats,
-            lastUpdated: nowIso(options),
-        }
-        if (persistedManualMode !== undefined) {
-            state.manualMode = persistedManualMode
-        } else if (!markerActive) {
-            state.manualMode = sessionState.manualMode === "active"
-        }
-
+        const state = buildPersistedSessionState(
+            sessionState,
+            sessionName,
+            persistedManualMode,
+            markerActive,
+            options,
+        )
         await writePersistedSessionState(sessionState.sessionId, state, logger, options)
     } catch (error: any) {
         logger.error("Failed to save session state", {
@@ -411,6 +995,28 @@ export async function saveManualModeSetting(
     logger: Logger,
     options?: StorageOptions,
 ): Promise<void> {
+    const target = publicationTarget(sessionId, options)
+    const atomic = target.atomic
+    if (atomic) {
+        // The full state is loaded and mutated while this writer holds the
+        // publication guard, so a block another publisher committed after an
+        // outside read can never be replaced with the older snapshot.
+        await mutatePersistedStateUnderGuard(
+            sessionId,
+            logger,
+            options,
+            target,
+            atomic,
+            (existing) => {
+                const state = existing ?? emptyPersistedState(manualMode, options)
+                state.manualMode = manualMode
+                state.lastUpdated = nowIso(options)
+                return state
+            },
+        )
+        return
+    }
+
     const existing = await loadSessionState(sessionId, logger, options)
     const state = existing ?? emptyPersistedState(manualMode, options)
     state.manualMode = manualMode

@@ -7,11 +7,14 @@ import {
     loadAllSessionStats,
     loadManualModeSetting,
     loadSessionState,
+    PublicationGuardTimeoutError,
     resolveStorageDirectory,
     saveManualModeSetting,
     saveSessionState,
+    selectAtomicStorageIo,
     selectStorageClock,
     type PersistedSessionState,
+    type PublicationGuardOwner,
     type StorageIo,
     type StorageOptions,
 } from "../lib/state/persistence"
@@ -48,6 +51,14 @@ const logger = new Logger(false, {
 const FIXED_NOW = 1_700_000_000_000
 const fixedNow = () => FIXED_NOW
 
+interface MemoryIoHooks {
+    beforeWrite?: (path: string, content: string) => Promise<void> | void
+    afterRead?: (path: string, content: string) => Promise<void> | void
+    beforeRenameSync?: (from: string, to: string) => void
+    beforeUnlink?: (path: string) => void
+    beforeGuardAcquire?: (path: string) => Promise<void> | void
+}
+
 interface MemoryIo {
     io: StorageIo
     files: Map<string, string>
@@ -57,8 +68,21 @@ interface MemoryIo {
         readFile?: Error
         writeFile?: Error
         readdir?: Error
+        rename?: Error
+        unlink?: Error
+        guardAcquire?: Error
+        guardRelease?: Error
     }
     unreadable: Set<string>
+    hooks: MemoryIoHooks
+    writes: string[]
+    renames: Array<{ from: string; to: string }>
+    unlinks: string[]
+    guards: Map<string, PublicationGuardOwner>
+    /** Partial content left behind by a configured write failure. */
+    partialWrites: Array<{ path: string; content: string }>
+    /** Persist a partial prefix before a configured write failure rejects. */
+    partialWriteBeforeFailure: boolean
 }
 
 function memoryIo(): MemoryIo {
@@ -66,45 +90,138 @@ function memoryIo(): MemoryIo {
     const dirs = new Set<string>()
     const failures: MemoryIo["failures"] = {}
     const unreadable = new Set<string>()
-    const io: StorageIo = {
-        existsSync: (path) => files.has(path) || dirs.has(path),
-        mkdir: async (path) => {
-            if (failures.mkdir) {
-                throw failures.mkdir
-            }
-            dirs.add(path)
-        },
-        readFile: async (path) => {
-            if (failures.readFile) {
-                throw failures.readFile
-            }
-            if (unreadable.has(path)) {
-                throw new Error(`EACCES: ${path}`)
-            }
-            const content = files.get(path)
-            if (content === undefined) {
-                throw new Error(`ENOENT: ${path}`)
-            }
-            return content
-        },
-        writeFile: async (path, content) => {
-            if (failures.writeFile) {
-                throw failures.writeFile
-            }
-            files.set(path, content)
-        },
-        readdir: async (path) => {
-            if (failures.readdir) {
-                throw failures.readdir
-            }
-            const prefix = path.endsWith("/") ? path : `${path}/`
-            return [...files.keys()]
-                .filter((file) => file.startsWith(prefix))
-                .map((file) => file.slice(prefix.length))
-                .filter((file) => !file.includes("/"))
+    const hooks: MemoryIoHooks = {}
+    const writes: string[] = []
+    const renames: Array<{ from: string; to: string }> = []
+    const unlinks: string[] = []
+    const guards = new Map<string, PublicationGuardOwner>()
+    const guardTails = new Map<string, Promise<void>>()
+    const guardUnlocks = new Map<string, () => void>()
+    let nextGuardIno = 1
+    const memory: MemoryIo = {
+        files,
+        dirs,
+        failures,
+        unreadable,
+        hooks,
+        writes,
+        renames,
+        unlinks,
+        guards,
+        partialWrites: [],
+        partialWriteBeforeFailure: false,
+        io: {
+            existsSync: (path) => files.has(path) || dirs.has(path),
+            mkdir: async (path) => {
+                if (failures.mkdir) {
+                    throw failures.mkdir
+                }
+                dirs.add(path)
+            },
+            readFile: async (path) => {
+                if (failures.readFile) {
+                    throw failures.readFile
+                }
+                if (unreadable.has(path)) {
+                    throw new Error(`EACCES: ${path}`)
+                }
+                const content = files.get(path)
+                if (content === undefined) {
+                    throw new Error(`ENOENT: ${path}`)
+                }
+                await hooks.afterRead?.(path, content)
+                return content
+            },
+            writeFile: async (path, content) => {
+                writes.push(path)
+                await hooks.beforeWrite?.(path, content)
+                if (failures.writeFile) {
+                    if (memory.partialWriteBeforeFailure) {
+                        const partial = content.slice(
+                            0,
+                            Math.max(1, Math.floor(content.length / 2)),
+                        )
+                        memory.partialWrites.push({ path, content: partial })
+                        files.set(path, partial)
+                    }
+                    throw failures.writeFile
+                }
+                files.set(path, content)
+            },
+            readdir: async (path) => {
+                if (failures.readdir) {
+                    throw failures.readdir
+                }
+                const prefix = path.endsWith("/") ? path : `${path}/`
+                return [...files.keys()]
+                    .filter((file) => file.startsWith(prefix))
+                    .map((file) => file.slice(prefix.length))
+                    .filter((file) => !file.includes("/"))
+            },
+            renameSync: (oldPath, newPath) => {
+                renames.push({ from: oldPath, to: newPath })
+                hooks.beforeRenameSync?.(oldPath, newPath)
+                if (failures.rename) {
+                    throw failures.rename
+                }
+                const content = files.get(oldPath)
+                if (content === undefined) {
+                    throw new Error(`ENOENT: ${oldPath}`)
+                }
+                files.set(newPath, content)
+                files.delete(oldPath)
+            },
+            unlink: async (path) => {
+                unlinks.push(path)
+                hooks.beforeUnlink?.(path)
+                if (failures.unlink) {
+                    throw failures.unlink
+                }
+                files.delete(path)
+            },
+            // Serialize commits per guard path like the real exclusive create:
+            // a later writer waits until the current owner releases. Cancellation
+            // is the caller's responsibility; the adapter-level tests cover the
+            // real guard's own signal handling.
+            acquirePublicationGuard: async (path) => {
+                if (failures.guardAcquire) {
+                    throw failures.guardAcquire
+                }
+                await hooks.beforeGuardAcquire?.(path)
+                const previous = guardTails.get(path) ?? Promise.resolve()
+                let unlock!: () => void
+                const current = new Promise<void>((resolve) => {
+                    unlock = resolve
+                })
+                guardTails.set(
+                    path,
+                    previous.then(() => current),
+                )
+                await previous
+                const owner: PublicationGuardOwner = {
+                    path,
+                    dev: 1,
+                    ino: nextGuardIno++,
+                }
+                guards.set(path, owner)
+                guardUnlocks.set(`${path}:${owner.ino}`, unlock)
+                return owner
+            },
+            releasePublicationGuard: async (owner) => {
+                if (failures.guardRelease) {
+                    throw failures.guardRelease
+                }
+                const current = guards.get(owner.path)
+                if (current && current.dev === owner.dev && current.ino === owner.ino) {
+                    guards.delete(owner.path)
+                }
+                const key = `${owner.path}:${owner.ino}`
+                guardUnlocks.get(key)?.()
+                guardUnlocks.delete(key)
+            },
         },
     }
-    return { io, files, dirs, failures, unreadable }
+    return memory
 }
 
 function memOptions(memory: MemoryIo): StorageOptions {
@@ -113,6 +230,11 @@ function memOptions(memory: MemoryIo): StorageOptions {
 
 function sessionFile(baseDir: string, sessionId: string): string {
     return join(baseDir, `${sessionId}.json`)
+}
+
+/** Flush fire-and-forget saves before a test asserts their disk effect. */
+function flushAsync(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve))
 }
 
 function validPersisted(overrides: Partial<PersistedSessionState> = {}): PersistedSessionState {
@@ -432,6 +554,39 @@ test("node storage adapter delegates every call to injected fs primitives", asyn
             calls.push({ name: "readdir", args: [path] })
             return ["a.json"]
         },
+        renameSync: (oldPath, newPath) => {
+            calls.push({ name: "renameSync", args: [oldPath, newPath] })
+        },
+        unlink: async (path) => {
+            calls.push({ name: "unlink", args: [path] })
+        },
+        open: async (path, flags, mode) => {
+            calls.push({ name: "open", args: [path, flags, mode] })
+            return {
+                writeFile: async (content) => {
+                    calls.push({ name: "handle.writeFile", args: [content] })
+                },
+                stat: async () => {
+                    calls.push({ name: "handle.stat", args: [] })
+                    return { dev: 7, ino: 9 }
+                },
+                close: async () => {
+                    calls.push({ name: "handle.close", args: [] })
+                },
+            }
+        },
+        stat: async (path) => {
+            calls.push({ name: "stat", args: [path] })
+            return { dev: 7, ino: 9 }
+        },
+        sleep: async (milliseconds) => {
+            calls.push({ name: "sleep", args: [milliseconds] })
+        },
+        now: () => 100,
+        host: "host-a",
+        pid: 41,
+        start: 7,
+        randomUUID: () => "guard-token",
     })
 
     assert.equal(io.existsSync("/mem/file"), true)
@@ -440,6 +595,11 @@ test("node storage adapter delegates every call to injected fs primitives", asyn
     await io.writeFile("/mem/file", "body", "utf-8")
     await io.writeFile("/mem/file", "body", "utf-8", { signal })
     assert.deepEqual(await io.readdir("/mem/dir"), ["a.json"])
+    io.renameSync?.("/mem/old", "/mem/new")
+    await io.unlink?.("/mem/old")
+    const guard = await io.acquirePublicationGuard?.("/mem/guard", "token", signal)
+    assert.deepEqual(guard, { path: "/mem/guard", dev: 7, ino: 9 })
+    await io.releasePublicationGuard?.(guard!)
 
     assert.deepEqual(calls, [
         { name: "existsSync", args: ["/mem/file"] },
@@ -451,7 +611,567 @@ test("node storage adapter delegates every call to injected fs primitives", asyn
         },
         { name: "writeFile", args: ["/mem/file", "body", { encoding: "utf-8", signal }] },
         { name: "readdir", args: ["/mem/dir"] },
+        { name: "renameSync", args: ["/mem/old", "/mem/new"] },
+        { name: "unlink", args: ["/mem/old"] },
+        { name: "open", args: ["/mem/guard", "wx", 0o600] },
+        { name: "handle.stat", args: [] },
+        {
+            name: "handle.writeFile",
+            args: [
+                JSON.stringify({
+                    host: "host-a",
+                    pid: 41,
+                    start: 7,
+                    token: "guard-token",
+                    staged: "token",
+                }),
+            ],
+        },
+        { name: "handle.close", args: [] },
+        { name: "stat", args: ["/mem/guard"] },
+        { name: "unlink", args: ["/mem/guard"] },
     ])
+})
+
+test("publication guard retries with an injected sleep while another writer holds it", async () => {
+    let attempts = 0
+    const sleeps: number[] = []
+    const io = createNodeStorageIo({
+        open: async (path, flags, mode) => {
+            attempts += 1
+            assert.equal(path, "/mem/guard")
+            assert.equal(flags, "wx")
+            assert.equal(mode, 0o600)
+            if (attempts === 1) {
+                throw Object.assign(new Error("EEXIST: held"), { code: "EEXIST" })
+            }
+            return {
+                writeFile: async () => {},
+                stat: async () => ({ dev: 1, ino: 2 }),
+                close: async () => {},
+            }
+        },
+        readFile: async () => {
+            throw Object.assign(new Error("ENOENT: guard"), { code: "ENOENT" })
+        },
+        sleep: async (milliseconds) => {
+            sleeps.push(milliseconds)
+        },
+        now: () => 0,
+        host: "host-a",
+        pid: 1,
+        start: 2,
+        randomUUID: () => "guard-token",
+    })
+
+    const owner = await io.acquirePublicationGuard!("/mem/guard", "token")
+    assert.deepEqual(owner, { path: "/mem/guard", dev: 1, ino: 2 })
+    assert.equal(attempts, 2)
+    assert.deepEqual(sleeps, [5])
+})
+
+test("publication guard times out and rethrows non-contention open failures", async () => {
+    let clock = 0
+    const busy = createNodeStorageIo({
+        open: async () => {
+            throw Object.assign(new Error("EEXIST: held"), { code: "EEXIST" })
+        },
+        readFile: async () => {
+            throw Object.assign(new Error("ENOENT: guard"), { code: "ENOENT" })
+        },
+        sleep: async () => {
+            clock += 5_000
+        },
+        now: () => clock,
+    })
+    await assert.rejects(
+        busy.acquirePublicationGuard!("/mem/guard", "token"),
+        PublicationGuardTimeoutError,
+    )
+
+    const failed = createNodeStorageIo({
+        open: async () => {
+            throw new Error("EACCES: guard dir")
+        },
+        now: () => 0,
+    })
+    await assert.rejects(failed.acquirePublicationGuard!("/mem/guard", "token"), /EACCES/)
+})
+
+test("publication guard stops waiting when the run is cancelled", async () => {
+    const controller = new AbortController()
+    const io = createNodeStorageIo({
+        open: async () => {
+            controller.abort()
+            throw Object.assign(new Error("EEXIST: held"), { code: "EEXIST" })
+        },
+        readFile: async () => {
+            throw Object.assign(new Error("ENOENT: guard"), { code: "ENOENT" })
+        },
+        sleep: async () => {
+            throw new Error("must not sleep after cancellation")
+        },
+        now: () => 0,
+    })
+    await assert.rejects(
+        io.acquirePublicationGuard!("/mem/guard", "token", controller.signal),
+        /state publication cancelled/,
+    )
+
+    const preAborted = createNodeStorageIo({
+        open: async () => {
+            throw new Error("must not open after cancellation")
+        },
+        now: () => 0,
+    })
+    await assert.rejects(
+        preAborted.acquirePublicationGuard!("/mem/guard", "token", controller.signal),
+        /state publication cancelled/,
+    )
+})
+
+test("a failed guard initialization removes only the guard it created", async () => {
+    for (const failing of ["writeFile", "stat"] as const) {
+        const events: string[] = []
+        const io = createNodeStorageIo({
+            now: () => 0,
+            host: "host-a",
+            pid: 1,
+            start: 2,
+            randomUUID: () => "guard-token",
+            open: async () => ({
+                writeFile: async () => {
+                    events.push("write")
+                    if (failing === "writeFile") {
+                        throw new Error("guard write failed")
+                    }
+                },
+                stat: async () => {
+                    events.push("stat")
+                    if (failing === "stat") {
+                        throw new Error("guard stat failed")
+                    }
+                    return { dev: 1, ino: 2 }
+                },
+                close: async () => {
+                    events.push("close")
+                },
+            }),
+            lstat: async (path) => {
+                events.push(`lstat:${path}`)
+                return { dev: 1, ino: 2 }
+            },
+            unlink: async (path) => {
+                events.push(`unlink:${path}`)
+            },
+        })
+        await assert.rejects(io.acquirePublicationGuard!("/mem/guard", "token"), /guard .* failed/)
+        assert.deepEqual(
+            events,
+            failing === "writeFile"
+                ? ["stat", "write", "close", "lstat:/mem/guard", "unlink:/mem/guard"]
+                : // An unknown descriptor identity fails closed: no unlink.
+                  ["stat", "close"],
+        )
+    }
+})
+
+test("failed guard cleanup never unlinks a path whose identity is unknown or replaced", async () => {
+    for (const mode of ["lstat-mismatch", "lstat-error"] as const) {
+        const events: string[] = []
+        const io = createNodeStorageIo({
+            now: () => 0,
+            host: "host-a",
+            pid: 1,
+            start: 2,
+            randomUUID: () => "guard-token",
+            open: async () => ({
+                writeFile: async () => {
+                    throw new Error("guard write failed")
+                },
+                stat: async () => ({ dev: 1, ino: 2 }),
+                close: async () => {
+                    events.push("close")
+                },
+            }),
+            lstat: async (path) => {
+                events.push(`lstat:${path}`)
+                if (mode === "lstat-error") {
+                    throw new Error("identity unavailable")
+                }
+                return { dev: 3, ino: 4 }
+            },
+            unlink: async (path) => {
+                events.push(`unlink:${path}`)
+            },
+        })
+        await assert.rejects(
+            io.acquirePublicationGuard!("/mem/guard", "token"),
+            /guard write failed/,
+        )
+        assert.deepEqual(events, ["close", "lstat:/mem/guard"])
+    }
+})
+
+test("guard close and cleanup failures never mask the creation failure", async () => {
+    const events: string[] = []
+    const io = createNodeStorageIo({
+        now: () => 0,
+        host: "host-a",
+        pid: 1,
+        start: 2,
+        randomUUID: () => "guard-token",
+        open: async () => ({
+            writeFile: async () => {
+                throw new Error("guard write failed")
+            },
+            stat: async () => ({ dev: 1, ino: 2 }),
+            close: async () => {
+                events.push("close")
+                throw new Error("close failed")
+            },
+        }),
+        lstat: async () => {
+            events.push("lstat")
+            return { dev: 1, ino: 2 }
+        },
+        unlink: async () => {
+            events.push("unlink")
+            throw new Error("cleanup unlink failed")
+        },
+    })
+    await assert.rejects(io.acquirePublicationGuard!("/mem/guard", "token"), /guard write failed/)
+    assert.deepEqual(events, ["close", "lstat", "unlink"])
+})
+
+test("a guard close failure after acquisition is swallowed", async () => {
+    const io = createNodeStorageIo({
+        now: () => 0,
+        host: "host-a",
+        pid: 1,
+        start: 2,
+        randomUUID: () => "guard-token",
+        open: async () => ({
+            writeFile: async () => {},
+            stat: async () => ({ dev: 1, ino: 2 }),
+            close: async () => {
+                throw new Error("close failed")
+            },
+        }),
+        lstat: async () => {
+            throw new Error("must not inspect an acquired guard")
+        },
+        unlink: async () => {
+            throw new Error("must not unlink an owned guard")
+        },
+    })
+    const owner = await io.acquirePublicationGuard!("/mem/guard", "token")
+    assert.deepEqual(owner, { path: "/mem/guard", dev: 1, ino: 2 })
+})
+
+test("publication guard reclaims a guard whose recorded owner is provably dead", async () => {
+    const events: string[] = []
+    let opens = 0
+    const record = JSON.stringify({
+        host: "host-a",
+        pid: 4242,
+        start: 99,
+        token: "owner-token",
+    })
+    const io = createNodeStorageIo({
+        now: () => 0,
+        host: "host-a",
+        pid: 1,
+        start: 2,
+        randomUUID: () => "new-token",
+        open: async () => {
+            opens += 1
+            if (opens === 1) {
+                throw Object.assign(new Error("EEXIST: held"), { code: "EEXIST" })
+            }
+            return {
+                writeFile: async (content) => {
+                    events.push(`write:${content}`)
+                },
+                stat: async () => ({ dev: 7, ino: 9 }),
+                close: async () => {},
+            }
+        },
+        readFile: async (path) => {
+            events.push(`read:${path}`)
+            return record
+        },
+        kill: (pid, signal) => {
+            events.push(`kill:${pid}:${signal}`)
+            throw Object.assign(new Error("no such process"), { code: "ESRCH" })
+        },
+        stat: async (path) => {
+            events.push(`stat:${path}`)
+            return { dev: 5, ino: 6 }
+        },
+        unlink: async (path) => {
+            events.push(`unlink:${path}`)
+        },
+    })
+
+    const owner = await io.acquirePublicationGuard!("/mem/guard", "staged")
+    assert.deepEqual(owner, { path: "/mem/guard", dev: 7, ino: 9 })
+    assert.equal(opens, 2)
+    assert.deepEqual(events, [
+        "read:/mem/guard",
+        "kill:4242:0",
+        "stat:/mem/guard",
+        "read:/mem/guard",
+        "stat:/mem/guard",
+        "unlink:/mem/guard",
+        `write:${JSON.stringify({
+            host: "host-a",
+            pid: 1,
+            start: 2,
+            token: "new-token",
+            staged: "staged",
+        })}`,
+    ])
+})
+
+test("a live, EPERM, or unknown owner process is never stolen", async () => {
+    const record = JSON.stringify({
+        host: "host-a",
+        pid: 4242,
+        start: 99,
+        token: "owner-token",
+    })
+    for (const mode of ["alive", "EPERM", "EINVAL"] as const) {
+        let clock = 0
+        const unlinks: string[] = []
+        const probes: number[] = []
+        const io = createNodeStorageIo({
+            now: () => clock,
+            host: "host-a",
+            pid: 1,
+            start: 2,
+            open: async () => {
+                throw Object.assign(new Error("EEXIST: held"), { code: "EEXIST" })
+            },
+            readFile: async () => record,
+            kill: (pid) => {
+                probes.push(pid)
+                if (mode === "alive") {
+                    return
+                }
+                throw Object.assign(new Error(mode), { code: mode })
+            },
+            sleep: async () => {
+                clock += 5_000
+            },
+            stat: async () => ({ dev: 1, ino: 2 }),
+            unlink: async (path) => {
+                unlinks.push(path)
+            },
+        })
+        await assert.rejects(
+            io.acquirePublicationGuard!("/mem/guard", "token"),
+            PublicationGuardTimeoutError,
+        )
+        assert.ok(probes.length >= 1, mode)
+        assert.deepEqual([...new Set(probes)], [4242], mode)
+        assert.deepEqual(unlinks, [], mode)
+    }
+})
+
+test("a guard from another host is never reclaimed or probed", async () => {
+    let clock = 0
+    const probes: number[] = []
+    const unlinks: string[] = []
+    const io = createNodeStorageIo({
+        now: () => clock,
+        host: "host-a",
+        pid: 1,
+        start: 2,
+        open: async () => {
+            throw Object.assign(new Error("EEXIST: held"), { code: "EEXIST" })
+        },
+        readFile: async () =>
+            JSON.stringify({ host: "host-b", pid: 4242, start: 99, token: "owner-token" }),
+        kill: (pid) => {
+            probes.push(pid)
+        },
+        sleep: async () => {
+            clock += 5_000
+        },
+        stat: async () => ({ dev: 1, ino: 2 }),
+        unlink: async (path) => {
+            unlinks.push(path)
+        },
+    })
+    await assert.rejects(
+        io.acquirePublicationGuard!("/mem/guard", "token"),
+        PublicationGuardTimeoutError,
+    )
+    assert.deepEqual(probes, [])
+    assert.deepEqual(unlinks, [])
+})
+
+test("torn or malformed guard records fail closed", async () => {
+    const malformed = [
+        '{"host":"host-a","pid":',
+        "null",
+        JSON.stringify(7),
+        JSON.stringify({ pid: 4242, start: 99, token: "owner-token" }),
+        JSON.stringify({ host: "", pid: 4242, start: 99, token: "owner-token" }),
+        JSON.stringify({ host: "host-a", pid: 1.5, start: 99, token: "owner-token" }),
+        JSON.stringify({ host: "host-a", pid: 0, start: 99, token: "owner-token" }),
+        JSON.stringify({ host: "host-a", pid: 4242, start: "99", token: "owner-token" }),
+        JSON.stringify({ host: "host-a", pid: 4242, start: 99 }),
+        JSON.stringify({ host: "host-a", pid: 4242, start: 99, token: "" }),
+    ]
+    for (const content of malformed) {
+        let clock = 0
+        const probes: number[] = []
+        const unlinks: string[] = []
+        const io = createNodeStorageIo({
+            now: () => clock,
+            host: "host-a",
+            pid: 1,
+            start: 2,
+            open: async () => {
+                throw Object.assign(new Error("EEXIST: held"), { code: "EEXIST" })
+            },
+            readFile: async () => content,
+            kill: (pid) => {
+                probes.push(pid)
+            },
+            sleep: async () => {
+                clock += 5_000
+            },
+            stat: async () => ({ dev: 1, ino: 2 }),
+            unlink: async (path) => {
+                unlinks.push(path)
+            },
+        })
+        await assert.rejects(
+            io.acquirePublicationGuard!("/mem/guard", "token"),
+            PublicationGuardTimeoutError,
+            content,
+        )
+        assert.deepEqual(probes, [], content)
+        assert.deepEqual(unlinks, [], content)
+    }
+})
+
+test("reclaim re-reads exact guard identity immediately before the unlink", async () => {
+    const record = JSON.stringify({
+        host: "host-a",
+        pid: 4242,
+        start: 99,
+        token: "owner-token",
+    })
+    for (const mode of [
+        "read-error",
+        "stat-error",
+        "token-changed",
+        "identity-changed",
+        "unlink-error",
+    ] as const) {
+        let clock = 0
+        let reads = 0
+        let stats = 0
+        let removed = false
+        const io = createNodeStorageIo({
+            now: () => clock,
+            host: "host-a",
+            pid: 1,
+            start: 2,
+            open: async () => {
+                throw Object.assign(new Error("EEXIST: held"), { code: "EEXIST" })
+            },
+            readFile: async () => {
+                reads += 1
+                if (mode === "read-error" && reads > 1) {
+                    throw new Error("read failed")
+                }
+                if (mode === "token-changed" && reads % 2 === 0) {
+                    return JSON.stringify({
+                        host: "host-a",
+                        pid: 4242,
+                        start: 99,
+                        token: "replaced-token",
+                    })
+                }
+                return record
+            },
+            kill: () => {
+                throw Object.assign(new Error("gone"), { code: "ESRCH" })
+            },
+            stat: async () => {
+                stats += 1
+                if (mode === "stat-error" && stats % 2 === 1) {
+                    throw new Error("stat failed")
+                }
+                if (mode === "identity-changed") {
+                    return { dev: 1, ino: stats % 2 === 1 ? 2 : 3 }
+                }
+                return { dev: 1, ino: 2 }
+            },
+            sleep: async () => {
+                clock += 5_000
+            },
+            unlink: async () => {
+                if (mode === "unlink-error") {
+                    throw new Error("unlink failed")
+                }
+                removed = true
+            },
+        })
+        await assert.rejects(
+            io.acquirePublicationGuard!("/mem/guard", "token"),
+            PublicationGuardTimeoutError,
+            mode,
+        )
+        assert.equal(removed, false, mode)
+    }
+})
+
+test("releasing a publication guard removes only the guard this writer owns", async () => {
+    const unlinked: string[] = []
+    const io = createNodeStorageIo({
+        stat: async (path) => {
+            unlinked.push(`stat:${path}`)
+            return { dev: 1, ino: 2 }
+        },
+        unlink: async (path) => {
+            unlinked.push(`unlink:${path}`)
+        },
+    })
+    await io.releasePublicationGuard!({ path: "/mem/guard", dev: 1, ino: 2 })
+    assert.deepEqual(unlinked, ["stat:/mem/guard", "unlink:/mem/guard"])
+})
+
+test("releasing a publication guard leaves a replaced, missing, or unreadable guard untouched", async () => {
+    let mode: "missing" | "read-error" | "dev" | "ino" = "missing"
+    const io = createNodeStorageIo({
+        stat: async () => {
+            if (mode === "missing") {
+                throw Object.assign(new Error("ENOENT: gone"), { code: "ENOENT" })
+            }
+            if (mode === "read-error") {
+                throw new Error("stat failed")
+            }
+            return mode === "dev" ? { dev: 9, ino: 2 } : { dev: 1, ino: 9 }
+        },
+        unlink: async () => {
+            throw new Error("must not unlink a guard this writer does not own")
+        },
+    })
+    const owner: PublicationGuardOwner = { path: "/mem/guard", dev: 1, ino: 2 }
+
+    await io.releasePublicationGuard!(owner)
+    mode = "dev"
+    await io.releasePublicationGuard!(owner)
+    mode = "ino"
+    await io.releasePublicationGuard!(owner)
+    mode = "read-error"
+    await assert.rejects(io.releasePublicationGuard!(owner), /stat failed/)
 })
 
 test("storage clock selection uses the injected clock or a deterministic fallback", () => {
@@ -992,6 +1712,7 @@ test("checkSession resets stale state after a compaction", async () => {
         }),
     ]
     await checkSession(client, state, logger, messages, false, options)
+    await flushAsync()
 
     assert.equal(state.lastCompaction, 20)
     assert.equal(state.toolParameters.size, 0)
@@ -1934,4 +2655,788 @@ test("remapForkState skips null blocks and defaults missing run ids", () => {
     assert.ok(result)
     assert.equal(result.mappedBlocks, 1)
     assert.equal(result.state.prune.messages.nextRunId, 1)
+})
+
+function stagedState(id: string, tokens: number) {
+    const state = createSessionState()
+    state.sessionId = id
+    state.stats = { pruneTokenCounter: tokens, totalPruneTokens: tokens }
+    return state
+}
+
+function tempFiles(memory: MemoryIo): string[] {
+    return [...memory.files.keys()].filter((path) => path.includes(".tmp-"))
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+    let resolve!: () => void
+    const promise = new Promise<void>((done) => {
+        resolve = done
+    })
+    return { promise, resolve }
+}
+
+/** Signal seam that records every abort observation persistence makes. */
+function observedSignal(controller: AbortController, events: string[]): AbortSignal {
+    return {
+        get aborted() {
+            events.push("abort")
+            return controller.signal.aborted
+        },
+    } as AbortSignal
+}
+
+function recordingLogger(): {
+    logger: Logger
+    entries: Array<{ level: string; message: string; data?: any }>
+} {
+    const entries: Array<{ level: string; message: string; data?: any }> = []
+    const record = (level: string) => (message: string, data?: any) => {
+        entries.push({ level, message, data })
+    }
+    const logger = {
+        info: record("info"),
+        debug: record("debug"),
+        warn: record("warn"),
+        error: record("error"),
+    } as unknown as Logger
+    return { logger, entries }
+}
+
+async function seedSession(memory: MemoryIo, sessionId: string, tokens = 1) {
+    const options: StorageOptions = {
+        ...memOptions(memory),
+        throwOnError: true,
+        publicationId: `seed-${sessionId}`,
+    }
+    await saveSessionState(stagedState(sessionId, tokens), logger, undefined, options)
+    return options
+}
+
+test("staged publication writes under a unique attributed temp and renames once", async () => {
+    const memory = memoryIo()
+    const events: string[] = []
+    const controller = new AbortController()
+    const options: StorageOptions = {
+        ...memOptions(memory),
+        publicationId: "run-1",
+        randomUUID: () => "11111111-1111-4111-8111-111111111111",
+        signal: observedSignal(controller, events),
+        assertOwnership: () => events.push("fence"),
+    }
+    memory.hooks.beforeWrite = (path): void => {
+        events.push("write")
+        assert.match(path, /\/mem\/dcp\/ses_staged\.json\.tmp-run-1-[0-9a-f-]+$/)
+    }
+    const acquire = memory.io.acquirePublicationGuard!
+    memory.io.acquirePublicationGuard = async (path, token, signal) => {
+        events.push("guard")
+        return acquire(path, token, signal)
+    }
+    const renameSync = memory.io.renameSync!
+    memory.io.renameSync = (from, to) => {
+        events.push("rename")
+        // The guard must still be held while the synchronous swap executes.
+        assert.equal(memory.guards.size, 1)
+        renameSync(from, to)
+    }
+    const release = memory.io.releasePublicationGuard!
+    memory.io.releasePublicationGuard = async (owner) => {
+        events.push("release")
+        await release(owner)
+    }
+
+    await saveSessionState(stagedState("ses_staged", 7), logger, undefined, options)
+
+    const file = sessionFile("/mem/dcp", "ses_staged")
+    assert.equal(memory.renames.length, 1)
+    assert.equal(memory.renames[0].to, file)
+    assert.deepEqual(tempFiles(memory), [])
+    assert.equal(memory.guards.size, 0)
+    assert.equal(
+        (JSON.parse(memory.files.get(file)!) as PersistedSessionState).stats.totalPruneTokens,
+        7,
+    )
+    // The run id is attribution; the nonce makes the attempt unique.
+    assert.equal(memory.writes[0], `${file}.tmp-run-1-11111111-1111-4111-8111-111111111111`)
+    // Cancellation is observed before the temp exists, after staging, and
+    // inside the guard; the ownership fence runs inside the guard too.
+    assert.deepEqual(events, [
+        "fence",
+        "abort",
+        "abort",
+        "write",
+        "abort",
+        "guard",
+        "fence",
+        "abort",
+        "rename",
+        "release",
+    ])
+    // The guard is released only after the swap has settled.
+    assert.ok(events.indexOf("release") > events.indexOf("rename"))
+})
+
+test(
+    "overlapping publications of one run stage distinct temps and never interfere",
+    { timeout: 5000 },
+    async () => {
+        const memory = memoryIo()
+        const bothStaging = deferred()
+        let staged = 0
+        memory.hooks.beforeWrite = async (): Promise<void> => {
+            staged += 1
+            if (staged === 2) {
+                bothStaging.resolve()
+            }
+            await bothStaging.promise
+        }
+        const options: StorageOptions = {
+            ...memOptions(memory),
+            publicationId: "run-overlap",
+            throwOnError: true,
+        }
+
+        await Promise.all([
+            saveSessionState(stagedState("ses_overlap", 11), logger, undefined, options),
+            saveSessionState(stagedState("ses_overlap", 22), logger, undefined, options),
+        ])
+
+        assert.equal(memory.writes.length, 2)
+        assert.equal(new Set(memory.writes).size, 2)
+        for (const stagedPath of memory.writes) {
+            assert.match(stagedPath, /\/mem\/dcp\/ses_overlap\.json\.tmp-run-overlap-[0-9a-f-]+$/)
+        }
+        const file = sessionFile("/mem/dcp", "ses_overlap")
+        const persisted = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+        assert.ok([11, 22].includes(persisted.stats.totalPruneTokens))
+        assert.equal(memory.renames.length, 2)
+        assert.deepEqual(tempFiles(memory), [])
+        assert.deepEqual(memory.unlinks, [])
+        assert.equal(memory.guards.size, 0)
+    },
+)
+
+test("a failed staged write never exposes a partial prefix on the authoritative file", async () => {
+    const memory = memoryIo()
+    const options = await seedSession(memory, "ses_torn", 1)
+    const file = sessionFile("/mem/dcp", "ses_torn")
+    const before = memory.files.get(file)!
+    assert.doesNotThrow(() => JSON.parse(before))
+
+    memory.failures.writeFile = new Error("disk full")
+    memory.partialWriteBeforeFailure = true
+    let intended: string | undefined
+    memory.hooks.beforeWrite = (path, content): void => {
+        if (path !== file) {
+            intended = content
+        }
+    }
+    let observedPartial: string | undefined
+    memory.hooks.beforeUnlink = (path): void => {
+        if (path.startsWith(`${file}.tmp-`)) {
+            observedPartial = memory.files.get(path)
+        }
+    }
+    await assert.rejects(
+        () => saveSessionState(stagedState("ses_torn", 2), logger, undefined, options),
+        /disk full/,
+    )
+
+    const stagedPath = memory.writes[1]
+    assert.notEqual(stagedPath, file)
+    assert.match(stagedPath, /\/mem\/dcp\/ses_torn\.json\.tmp-seed-ses_torn-/)
+    // The fake actually left a partial JSON prefix in the temp file before
+    // rejecting; the cleanup observed it and removed the whole temp.
+    assert.ok(intended)
+    assert.ok(observedPartial)
+    assert.equal(observedPartial, memory.partialWrites[0].content)
+    assert.ok(observedPartial.length > 0)
+    assert.ok(observedPartial.length < intended.length)
+    assert.ok(intended.startsWith(observedPartial))
+    assert.throws(() => JSON.parse(observedPartial!))
+    assert.equal(memory.files.get(file), before)
+    assert.equal(memory.files.has(stagedPath), false)
+    // Only the seed publication renamed; the torn write never attempted one.
+    assert.equal(memory.renames.length, 1)
+})
+
+test("a rename failure attempts one rename and unlinks the staged path with the original error", async () => {
+    const memory = memoryIo()
+    const options = await seedSession(memory, "ses_rename", 1)
+    const file = sessionFile("/mem/dcp", "ses_rename")
+    const before = memory.files.get(file)
+
+    const renameError = new Error("EXDEV")
+    memory.failures.rename = renameError
+    await assert.rejects(
+        () => saveSessionState(stagedState("ses_rename", 2), logger, undefined, options),
+        (error) => {
+            // The exact original error object is rethrown, not a copy.
+            assert.equal(error, renameError)
+            return true
+        },
+    )
+
+    assert.equal(memory.renames.length, 2)
+    const failed = memory.renames[1]
+    assert.equal(failed.to, file)
+    assert.match(failed.from, /\.tmp-seed-ses_rename-/)
+    assert.deepEqual(memory.unlinks, [failed.from])
+    assert.equal(memory.files.has(failed.from), false)
+    assert.equal(memory.files.get(file), before)
+    assert.equal(memory.guards.size, 0)
+})
+
+test("losing ownership while staging is pending never renames", async () => {
+    const memory = memoryIo()
+    const base = await seedSession(memory, "ses_owner", 1)
+    const file = sessionFile("/mem/dcp", "ses_owner")
+    const before = memory.files.get(file)
+
+    const writeEntered = deferred()
+    const releaseWrite = deferred()
+    memory.hooks.beforeWrite = async (): Promise<void> => {
+        writeEntered.resolve()
+        await releaseWrite.promise
+    }
+    let owned = true
+    let checks = 0
+    const options: StorageOptions = {
+        ...base,
+        publicationId: "run-owner",
+        assertOwnership: () => {
+            checks += 1
+            if (!owned) {
+                throw new Error("ownership lost")
+            }
+        },
+    }
+
+    const savePromise = saveSessionState(stagedState("ses_owner", 2), logger, undefined, options)
+    await writeEntered.promise
+    owned = false
+    releaseWrite.resolve()
+    await assert.rejects(savePromise, /ownership lost/)
+
+    assert.equal(checks, 2)
+    assert.equal(memory.renames.length, 1)
+    assert.deepEqual(memory.unlinks, [memory.writes[1]])
+    assert.equal(memory.files.has(memory.writes[1]), false)
+    assert.equal(memory.files.get(file), before)
+    assert.equal(memory.guards.size, 0)
+})
+
+test("a cancelled publication never renames and removes only its own temp", async () => {
+    const memory = memoryIo()
+    const base = await seedSession(memory, "ses_abort", 1)
+    const file = sessionFile("/mem/dcp", "ses_abort")
+    const before = memory.files.get(file)
+
+    const writeEntered = deferred()
+    const releaseWrite = deferred()
+    memory.hooks.beforeWrite = async (): Promise<void> => {
+        writeEntered.resolve()
+        await releaseWrite.promise
+    }
+    const controller = new AbortController()
+    const options: StorageOptions = {
+        ...base,
+        publicationId: "run-abort",
+        signal: controller.signal,
+    }
+
+    const savePromise = saveSessionState(stagedState("ses_abort", 2), logger, undefined, options)
+    await writeEntered.promise
+    controller.abort()
+    releaseWrite.resolve()
+    await assert.rejects(savePromise, /state publication cancelled/)
+
+    assert.equal(memory.renames.length, 1)
+    assert.deepEqual(memory.unlinks, [memory.writes[1]])
+    assert.equal(memory.files.has(memory.writes[1]), false)
+    assert.equal(memory.files.get(file), before)
+    assert.equal(memory.guards.size, 0)
+})
+
+test("cancellation while waiting for the publication guard never renames", async () => {
+    const memory = memoryIo()
+    const file = sessionFile("/mem/dcp", "ses_guard_abort")
+    const guardPath = `${file}.publish-guard`
+    const holder = await memory.io.acquirePublicationGuard!(guardPath, "holder")
+    const secondWaiting = deferred()
+    memory.hooks.beforeGuardAcquire = (): void => {
+        secondWaiting.resolve()
+    }
+    const controller = new AbortController()
+
+    const second = saveSessionState(stagedState("ses_guard_abort", 2), logger, undefined, {
+        ...memOptions(memory),
+        publicationId: "run-second",
+        throwOnError: true,
+        signal: controller.signal,
+    })
+    await secondWaiting.promise
+    controller.abort()
+    await memory.io.releasePublicationGuard!(holder)
+
+    await assert.rejects(second, /state publication cancelled/)
+
+    assert.deepEqual(memory.renames, [])
+    assert.deepEqual(memory.unlinks, [memory.writes[0]])
+    assert.equal(memory.files.has(memory.writes[0]), false)
+    assert.equal(memory.files.has(file), false)
+    assert.equal(memory.guards.size, 0)
+})
+
+test("a pre-cancelled publication creates no temp file or directory", async () => {
+    const memory = memoryIo()
+    const controller = new AbortController()
+    controller.abort()
+
+    await assert.rejects(
+        saveSessionState(stagedState("ses_pre_cancel", 1), logger, undefined, {
+            ...memOptions(memory),
+            throwOnError: true,
+            signal: controller.signal,
+        }),
+        /state publication cancelled/,
+    )
+
+    assert.deepEqual(memory.writes, [])
+    assert.deepEqual(memory.renames, [])
+    assert.equal(memory.dirs.size, 0)
+})
+
+test("a pre-cancelled save resolves the default adapter without touching the disk", async () => {
+    const controller = new AbortController()
+    controller.abort()
+
+    await assert.rejects(
+        saveSessionState(stagedState("ses_default_pre_cancel", 1), logger, undefined, {
+            baseDir: "/virtual/dcp-never-created",
+            throwOnError: true,
+            signal: controller.signal,
+        }),
+        /state publication cancelled/,
+    )
+})
+
+test("a blocked publication guard fails closed and removes the staged file", async () => {
+    const memory = memoryIo()
+    const options = await seedSession(memory, "ses_busy", 1)
+    const file = sessionFile("/mem/dcp", "ses_busy")
+    const before = memory.files.get(file)
+
+    memory.failures.guardAcquire = new PublicationGuardTimeoutError(
+        "/mem/dcp/ses_busy.json.publish-guard",
+    )
+    await assert.rejects(
+        () => saveSessionState(stagedState("ses_busy", 2), logger, undefined, options),
+        /publication guard/,
+    )
+
+    assert.equal(memory.renames.length, 1)
+    assert.deepEqual(memory.unlinks, [memory.writes[1]])
+    assert.equal(memory.files.has(memory.writes[1]), false)
+    assert.equal(memory.files.get(file), before)
+})
+
+test("a cleanup unlink failure is logged and the original rename error survives", async () => {
+    const memory = memoryIo()
+    const options = await seedSession(memory, "ses_cleanup", 1)
+    const file = sessionFile("/mem/dcp", "ses_cleanup")
+    const before = memory.files.get(file)
+
+    memory.failures.rename = new Error("EXDEV")
+    memory.failures.unlink = new Error("EPERM")
+    const { logger: testLogger, entries } = recordingLogger()
+    await assert.rejects(
+        () => saveSessionState(stagedState("ses_cleanup", 2), testLogger, undefined, options),
+        /EXDEV/,
+    )
+
+    const stagedPath = memory.writes[1]
+    assert.deepEqual(memory.unlinks, [stagedPath])
+    assert.equal(memory.files.has(stagedPath), true)
+    assert.equal(memory.files.get(file), before)
+    const cleanupLog = entries.filter(
+        (entry) =>
+            entry.level === "debug" && entry.message === "Failed to remove a staged session file",
+    )
+    assert.equal(cleanupLog.length, 1)
+    assert.match(String(cleanupLog[0].data.error), /EPERM/)
+})
+
+test("a publication-guard release failure is logged without failing the save", async () => {
+    const memory = memoryIo()
+    memory.failures.guardRelease = new Error("guard unlink failed")
+    const { logger: testLogger, entries } = recordingLogger()
+
+    await saveSessionState(stagedState("ses_release", 6), testLogger, undefined, {
+        ...memOptions(memory),
+        publicationId: "run-release",
+    })
+
+    const file = sessionFile("/mem/dcp", "ses_release")
+    assert.equal(memory.renames.length, 1)
+    assert.equal(
+        (JSON.parse(memory.files.get(file)!) as PersistedSessionState).stats.totalPruneTokens,
+        6,
+    )
+    assert.deepEqual(tempFiles(memory), [])
+    const releaseLog = entries.filter(
+        (entry) =>
+            entry.level === "debug" &&
+            entry.message === "Failed to release the session publication guard",
+    )
+    assert.equal(releaseLog.length, 1)
+    assert.match(String(releaseLog[0].data.error), /guard unlink failed/)
+})
+
+test("atomic adapter selection requires the raw adapter to provide every capability", () => {
+    const memory = memoryIo()
+    // No injected adapter: the complete Node adapter is eligible.
+    assert.equal(selectAtomicStorageIo(undefined, memory.io), memory.io)
+
+    const partial: StorageIo = { ...memory.io }
+    Reflect.deleteProperty(partial, "unlink")
+    assert.equal(selectAtomicStorageIo(undefined, partial), null)
+    // An injected adapter is never completed with Node capabilities.
+    assert.equal(selectAtomicStorageIo({ io: partial }, memory.io), null)
+    assert.equal(selectAtomicStorageIo({ defaultIo: partial }, memory.io), null)
+    assert.equal(selectAtomicStorageIo({ io: memory.io }, memory.io), memory.io)
+    assert.equal(selectAtomicStorageIo({ defaultIo: memory.io }, memory.io), memory.io)
+})
+
+test("a failed commit under the guard discards the temp and releases the guard", async () => {
+    const memory = memoryIo()
+    const sessionId = "ses_locked_fail"
+    await seedSession(memory, sessionId, 1)
+    const file = sessionFile("/mem/dcp", sessionId)
+    const before = memory.files.get(file)
+    const renameError = new Error("EDQUOT")
+    memory.failures.rename = renameError
+
+    await assert.rejects(
+        saveManualModeSetting(sessionId, true, logger, {
+            ...memOptions(memory),
+            publicationId: "run-locked-fail",
+            assertOwnership: () => {},
+        }),
+        (error) => {
+            assert.equal(error, renameError)
+            return true
+        },
+    )
+
+    const stagedPath = memory.writes.at(-1)!
+    assert.match(stagedPath, /\.tmp-run-locked-fail-/)
+    assert.deepEqual(memory.unlinks, [stagedPath])
+    assert.equal(memory.files.has(stagedPath), false)
+    assert.equal(memory.files.get(file), before)
+    assert.equal(memory.guards.size, 0)
+})
+
+test("adapters with omitted atomic capabilities fall back to one in-place write", async () => {
+    const capabilities = [
+        "renameSync",
+        "unlink",
+        "acquirePublicationGuard",
+        "releasePublicationGuard",
+    ] as const
+
+    for (const surface of ["io", "defaultIo"] as const) {
+        for (const capability of capabilities) {
+            const memory = memoryIo()
+            // Omit the key entirely: a partial adapter must not inherit the
+            // real Node capability through the adapter merge.
+            const injected: StorageIo = { ...memory.io }
+            Reflect.deleteProperty(injected, capability)
+            const sessionId = `ses_direct_${surface}_${capability}`
+            let checks = 0
+            const common = {
+                baseDir: "/mem/dcp",
+                now: () => FIXED_NOW,
+                assertOwnership: () => {
+                    checks += 1
+                },
+            }
+            const options: StorageOptions =
+                surface === "io" ? { ...common, io: injected } : { ...common, defaultIo: injected }
+
+            await saveSessionState(stagedState(sessionId, 3), logger, undefined, options)
+
+            const file = sessionFile("/mem/dcp", sessionId)
+            const label = `${surface}:${capability}`
+            assert.deepEqual(memory.writes, [file], label)
+            assert.deepEqual(memory.renames, [], label)
+            assert.deepEqual(memory.unlinks, [], label)
+            assert.equal(memory.guards.size, 0, label)
+            assert.equal(checks, 2, label)
+            assert.equal(
+                (JSON.parse(memory.files.get(file)!) as PersistedSessionState).stats
+                    .totalPruneTokens,
+                3,
+                label,
+            )
+        }
+    }
+})
+
+test("the default adapter selection is injectable for unit coverage", async () => {
+    const atomicMemory = memoryIo()
+    await saveSessionState(stagedState("ses_default", 4), logger, undefined, {
+        baseDir: "/mem/dcp",
+        now: () => FIXED_NOW,
+        defaultIo: atomicMemory.io,
+    })
+    const atomicFile = sessionFile("/mem/dcp", "ses_default")
+    assert.equal(atomicMemory.renames.length, 1)
+    assert.deepEqual(tempFiles(atomicMemory), [])
+    assert.equal(
+        (JSON.parse(atomicMemory.files.get(atomicFile)!) as PersistedSessionState).stats
+            .totalPruneTokens,
+        4,
+    )
+
+    const directMemory = memoryIo()
+    const directIo: StorageIo = { ...directMemory.io }
+    Reflect.deleteProperty(directIo, "renameSync")
+    Reflect.deleteProperty(directIo, "unlink")
+    await saveSessionState(stagedState("ses_default_direct", 5), logger, undefined, {
+        baseDir: "/mem/dcp",
+        now: () => FIXED_NOW,
+        defaultIo: directIo,
+    })
+    const directFile = sessionFile("/mem/dcp", "ses_default_direct")
+    assert.deepEqual(directMemory.writes, [directFile])
+    assert.deepEqual(directMemory.renames, [])
+    assert.deepEqual(directMemory.unlinks, [])
+    assert.equal(directMemory.guards.size, 0)
+    assert.equal(
+        (JSON.parse(directMemory.files.get(directFile)!) as PersistedSessionState).stats
+            .totalPruneTokens,
+        5,
+    )
+})
+
+test("publication nonces come from the injected UUID source, not a process counter", async () => {
+    const nonces = ["22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"]
+
+    for (const [index, nonce] of nonces.entries()) {
+        const memory = memoryIo()
+        const sessionId = `ses_uuid_${index}`
+        await saveSessionState(stagedState(sessionId, 1), logger, undefined, {
+            ...memOptions(memory),
+            publicationId: "run-uuid",
+            randomUUID: () => nonce,
+        })
+
+        const file = sessionFile("/mem/dcp", sessionId)
+        assert.equal(memory.writes[0], `${file}.tmp-run-uuid-${nonce}`)
+        assert.equal(memory.renames[0].from, `${file}.tmp-run-uuid-${nonce}`)
+    }
+
+    // Independent storage instances must not share a process-local counter.
+    assert.notEqual(nonces[0], nonces[1])
+})
+
+test("cancellation dispatched at the commit check cannot interleave with the swap", async () => {
+    const memory = memoryIo()
+    const base = await seedSession(memory, "ses_dispatch", 1)
+    const file = sessionFile("/mem/dcp", "ses_dispatch")
+    const controller = new AbortController()
+    const events: string[] = []
+    let checks = 0
+
+    const renameSync = memory.io.renameSync!
+    memory.io.renameSync = (from, to) => {
+        events.push("swap")
+        assert.equal(controller.signal.aborted, false)
+        renameSync(from, to)
+    }
+
+    await saveSessionState(stagedState("ses_dispatch", 2), logger, undefined, {
+        ...base,
+        publicationId: "run-dispatch",
+        signal: controller.signal,
+        assertOwnership: () => {
+            checks += 1
+            if (checks === 2) {
+                events.push("fence")
+                // Dispatch an abort at the first real yield point. Both the
+                // re-check and the swap are synchronous, so it must land only
+                // after the swap has settled.
+                queueMicrotask(() => {
+                    events.push("abort-dispatch")
+                    controller.abort()
+                })
+            }
+        },
+    })
+
+    assert.deepEqual(events, ["fence", "swap", "abort-dispatch"])
+    assert.equal(controller.signal.aborted, true)
+    assert.equal(
+        (JSON.parse(memory.files.get(file)!) as PersistedSessionState).stats.totalPruneTokens,
+        2,
+    )
+})
+
+test("a manual toggle and a concurrent compression never lose each other's data", async () => {
+    const memory = memoryIo()
+    const sessionId = "ses_interleave_manual"
+    const base = await seedSession(memory, sessionId, 1)
+    const file = sessionFile("/mem/dcp", sessionId)
+
+    const concurrent = stagedState(sessionId, 9)
+    concurrent.manualMode = "active"
+    concurrent.prune.tools.set("concurrent-tool", 7)
+
+    let triggered = false
+    let concurrentSave: Promise<void> | undefined
+    memory.hooks.afterRead = async (path): Promise<void> => {
+        if (triggered || path !== file) {
+            return
+        }
+        triggered = true
+        // Start a compression publication while the manual toggle is between
+        // its read and its commit. It must wait for the publication guard.
+        concurrentSave = saveSessionState(concurrent, logger, undefined, {
+            ...base,
+            publicationId: "run-concurrent",
+        })
+        await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+
+    await saveManualModeSetting(sessionId, true, logger, {
+        ...base,
+        publicationId: "run-manual",
+    })
+    await concurrentSave
+
+    const persisted = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+    assert.equal(persisted.manualMode, true)
+    assert.deepEqual(persisted.prune.tools, { "concurrent-tool": 7 })
+    assert.equal(persisted.stats.totalPruneTokens, 9)
+    assert.equal(memory.renames.length, 3) // seed, manual commit, compression commit
+    assert.equal(memory.guards.size, 0)
+})
+
+test("a compress-pending marker and a concurrent manual toggle never lose each other's data", async () => {
+    const memory = memoryIo()
+    const sessionId = "ses_interleave_marker"
+    const base = await seedSession(memory, sessionId, 1)
+    const file = sessionFile("/mem/dcp", sessionId)
+
+    const marker = stagedState(sessionId, 5)
+    marker.manualMode = "compress-pending"
+    marker.prune.tools.set("marker-tool", 3)
+    marker.nudges.contextLimitAnchors.add("marker-anchor")
+
+    let triggered = false
+    let toggleSave: Promise<void> | undefined
+    memory.hooks.afterRead = async (path): Promise<void> => {
+        if (triggered || path !== file) {
+            return
+        }
+        triggered = true
+        // The user toggles manual mode while the marker save is between its
+        // read and its commit. It must wait for the publication guard.
+        toggleSave = saveManualModeSetting(sessionId, true, logger, {
+            ...base,
+            publicationId: "run-toggle",
+        })
+        await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+
+    await saveSessionState(marker, logger, undefined, {
+        ...base,
+        publicationId: "run-marker",
+    })
+    await toggleSave
+
+    const persisted = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+    assert.equal(persisted.manualMode, true)
+    assert.deepEqual(persisted.prune.tools, { "marker-tool": 3 })
+    assert.deepEqual(persisted.nudges.contextLimitAnchors, ["marker-anchor"])
+    assert.equal(persisted.stats.totalPruneTokens, 5)
+    assert.equal(memory.renames.length, 3) // seed, marker commit, toggle commit
+    assert.equal(memory.guards.size, 0)
+})
+
+test("a legacy manual toggle writes in place and preserves unrelated state", async () => {
+    const memory = memoryIo()
+    const sessionId = "ses_legacy_manual"
+    await seedSession(memory, sessionId, 4)
+    const file = sessionFile("/mem/dcp", sessionId)
+    const stored = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+    stored.prune.tools = { keep: 2 }
+    memory.files.set(file, JSON.stringify(stored))
+
+    const legacy: StorageIo = { ...memory.io }
+    Reflect.deleteProperty(legacy, "renameSync")
+    await saveManualModeSetting(sessionId, true, logger, {
+        baseDir: "/mem/dcp",
+        io: legacy,
+        now: () => FIXED_NOW,
+    })
+
+    assert.equal(memory.writes.at(-1), file)
+    assert.equal(memory.renames.length, 1) // only the seed publication
+    const persisted = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+    assert.equal(persisted.manualMode, true)
+    assert.deepEqual(persisted.prune.tools, { keep: 2 })
+})
+
+test("a legacy manual toggle on a new session starts from empty state", async () => {
+    const memory = memoryIo()
+    const sessionId = "ses_legacy_new"
+    const legacy: StorageIo = { ...memory.io }
+    Reflect.deleteProperty(legacy, "renameSync")
+
+    await saveManualModeSetting(sessionId, true, logger, {
+        baseDir: "/mem/dcp",
+        io: legacy,
+        now: () => FIXED_NOW,
+    })
+
+    const file = sessionFile("/mem/dcp", sessionId)
+    assert.deepEqual(memory.writes, [file])
+    assert.deepEqual(memory.renames, [])
+    const persisted = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+    assert.equal(persisted.manualMode, true)
+    assert.deepEqual(persisted.prune.tools, {})
+    assert.deepEqual(persisted.stats, { pruneTokenCounter: 0, totalPruneTokens: 0 })
+})
+
+test("a legacy compress-pending save preserves the stored manual mode in place", async () => {
+    const memory = memoryIo()
+    const sessionId = "ses_legacy_marker"
+    await seedSession(memory, sessionId, 4)
+    const file = sessionFile("/mem/dcp", sessionId)
+    const stored = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+    stored.manualMode = true
+    memory.files.set(file, JSON.stringify(stored))
+
+    const marker = stagedState(sessionId, 6)
+    marker.manualMode = "compress-pending"
+    marker.prune.tools.set("legacy-tool", 1)
+
+    const legacy: StorageIo = { ...memory.io }
+    Reflect.deleteProperty(legacy, "renameSync")
+    await saveSessionState(marker, logger, undefined, {
+        baseDir: "/mem/dcp",
+        io: legacy,
+        now: () => FIXED_NOW,
+        publicationId: "run-legacy-marker",
+    })
+
+    assert.equal(memory.writes.at(-1), file)
+    assert.equal(memory.renames.length, 1) // only the seed publication
+    const persisted = JSON.parse(memory.files.get(file)!) as PersistedSessionState
+    assert.equal(persisted.manualMode, true)
+    assert.deepEqual(persisted.prune.tools, { "legacy-tool": 1 })
+    assert.equal(persisted.stats.totalPruneTokens, 6)
 })
