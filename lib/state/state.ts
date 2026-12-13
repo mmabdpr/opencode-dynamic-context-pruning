@@ -3,10 +3,11 @@ import type { Logger } from "../logger"
 import { applyPendingCompressionDurations } from "../compress/timing"
 import {
     loadManualModeSetting,
-    loadSessionState,
     loadSessionStateResult,
+    persistedStateToken,
     saveSessionState,
     type PersistedSessionState,
+    type SessionStateLoadResult,
     type StorageOptions,
 } from "./persistence"
 import { migrateForkStateForSession } from "./fork-migration"
@@ -160,6 +161,70 @@ export function applyHistoryDerivedState(state: SessionState, messages: WithPart
     state.nudges.turnNudgeAnchors = collectTurnNudgeAnchors(messages)
 }
 
+/**
+ * Read the persisted record a load derives its projection from and, only when
+ * that record has no committed state, remap the parent's state into it.
+ *
+ * The returned token identifies the exact record this read observed. A caller
+ * that later persists the result passes it back as the expected persisted
+ * baseline, so the save re-reads the file under the per-file publication guard
+ * and refuses unless the record is still that same one. The read that built
+ * the projection and the write it feeds therefore form one guarded
+ * read-modify-write instead of a stale snapshot overwriting a concurrent
+ * publisher's commit (R-0009).
+ *
+ * An inconclusive read is a typed no-write outcome, never an empty baseline:
+ * a failed probe must not be mistaken for a session that has no state.
+ */
+type SessionBaselineRead =
+    | { kind: "read-failed" }
+    | {
+          kind: "baseline"
+          state: PersistedSessionState | null
+          token: string | null
+          migrated: boolean
+      }
+
+async function readSessionBaseline(
+    client: any,
+    sessionId: string,
+    messages: WithParts[],
+    logger: Logger,
+    isSubAgent: boolean,
+    options?: StorageOptions,
+): Promise<SessionBaselineRead> {
+    const persisted: SessionStateLoadResult = await loadSessionStateResult(
+        sessionId,
+        logger,
+        options,
+    )
+    if (persisted.kind === "failed") {
+        return { kind: "read-failed" }
+    }
+
+    let baseline = persisted.kind === "loaded" ? persisted.state : null
+    // Capture the token before the migration replaces the baseline: it must
+    // identify the record that was actually on disk when this load started.
+    const token = persistedStateToken(baseline)
+    let migrated = false
+
+    if ((baseline === null || isEmptyPersistedState(baseline)) && !isSubAgent) {
+        const forkState = await migrateForkStateForSession(
+            client,
+            sessionId,
+            messages,
+            logger,
+            options,
+        )
+        if (forkState) {
+            baseline = forkState
+            migrated = true
+        }
+    }
+
+    return { kind: "baseline", state: baseline, token, migrated }
+}
+
 export async function ensureSessionInitialized(
     client: any,
     state: SessionState,
@@ -187,23 +252,14 @@ export async function ensureSessionInitialized(
 
     applyHistoryDerivedState(state, messages)
 
-    let persisted = await loadSessionState(sessionId, logger, options)
-    let migrated = false
-
-    if ((persisted === null || isEmptyPersistedState(persisted)) && !state.isSubAgent) {
-        const forkState = await migrateForkStateForSession(
-            client,
-            sessionId,
-            messages,
-            logger,
-            options,
-        )
-        if (forkState) {
-            persisted = forkState
-            migrated = true
-        }
+    const read = await readSessionBaseline(client, sessionId, messages, logger, isSubAgent, options)
+    if (read.kind === "read-failed") {
+        // An unreadable record is not an empty one: refuse to initialize over
+        // it so an eventual save cannot replace committed prune state.
+        return
     }
 
+    const { state: persisted, token, migrated } = read
     if (persisted === null) {
         return
     }
@@ -212,12 +268,27 @@ export async function ensureSessionInitialized(
 
     const applied = applyPendingCompressionDurations(state)
     if (applied > 0 || migrated) {
-        await saveSessionState(state, logger, undefined, options)
+        // Revalidate the baseline the projection was built from under the
+        // per-file publication guard; a concurrent publisher that committed
+        // in the meantime wins and this save is refused (R-0009).
+        await saveSessionState(state, logger, undefined, {
+            ...options,
+            expectedPersistedBaseline: { token },
+        })
     }
 }
 
 export interface StagedProjection {
     state: SessionState
+    /**
+     * The persisted record this projection was built from, as the token a
+     * guarded save must revalidate. `null` means the target had no record
+     * when it was staged. The save re-reads the record under the per-file
+     * publication guard and refuses unless it still carries this token, so
+     * the read that informed the projection and the write it feeds are one
+     * guarded read-modify-write (R-0009).
+     */
+    baselineToken: string | null
     /**
      * Initialization applied a fork migration that the write-capable caller
      * must persist once it still owns the target. (A fresh staged state never
@@ -261,26 +332,11 @@ export async function stageSessionState(
     state.isSubAgent = isSubAgent
     applyHistoryDerivedState(state, messages)
 
-    const persisted = await loadSessionStateResult(sessionId, logger, options)
-    if (persisted.kind === "failed") {
+    const read = await readSessionBaseline(client, sessionId, messages, logger, isSubAgent, options)
+    if (read.kind === "read-failed") {
         return { kind: "read-failed" }
     }
-    let baseline = persisted.kind === "loaded" ? persisted.state : null
-    let migrated = false
-
-    if ((baseline === null || isEmptyPersistedState(baseline)) && !state.isSubAgent) {
-        const forkState = await migrateForkStateForSession(
-            client,
-            sessionId,
-            messages,
-            logger,
-            options,
-        )
-        if (forkState) {
-            baseline = forkState
-            migrated = true
-        }
-    }
+    const { state: baseline, token, migrated } = read
 
     if (baseline !== null) {
         applyPersistedState(state, baseline)
@@ -290,7 +346,7 @@ export async function stageSessionState(
         state.currentTurn = countTurns(state, messages)
     }
 
-    return { kind: "staged", state, needsSave: migrated }
+    return { kind: "staged", state, baselineToken: token, needsSave: migrated }
 }
 
 /**
