@@ -1513,6 +1513,295 @@ test("a lock takeover observed while the worker disposal is pending wins over a 
     assert.doesNotMatch(notices[0], /wall-clock limit/, "the deadline must not mask the takeover")
 })
 
+test("a takeover observed after the round re-read still fails the run", async () => {
+    const harness = createHarness()
+    const state = harness.target.state
+    const childID = "child-takeover-after-round"
+    const notices: string[] = []
+    const interrupts: string[] = []
+    const writes: string[] = []
+    let releases = 0
+
+    let releaseHeartbeat: (stillHeld: boolean) => void = () => {}
+    const heartbeatGate = new Promise<boolean>((resolve) => {
+        releaseHeartbeat = resolve
+    })
+    let lossArmed = false
+    let lockLostObserved: () => void = () => {}
+    const lockLostSeen = new Promise<void>((resolve) => {
+        lockLostObserved = resolve
+    })
+    const logWarn = harness.host.logger.warn.bind(harness.host.logger)
+    harness.host.logger.warn = (message: string, ...rest: unknown[]) => {
+        if (message.includes("lock was taken over")) lockLostObserved()
+        logWarn(message, ...rest)
+    }
+
+    // Loads 1-2 are the initial read and the pre-round reload; load 3 is the
+    // worker's overview read. Report the loss during load 4, the post-round
+    // verification, which runs after the round's own lockLost re-read, so only
+    // a final classification at the outer cleanup boundary keeps it failed.
+    let loads = 0
+    const realLoadTarget = harness.host.loadTarget
+    harness.host.loadTarget = async (sessionID) => {
+        loads += 1
+        if (loads === 4) {
+            lossArmed = true
+            releaseHeartbeat(false)
+            await lockLostSeen
+        }
+        return realLoadTarget(sessionID)
+    }
+
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-takeover-after-round",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
+                heartbeat() {
+                    return lossArmed ? heartbeatGate : Promise.resolve(true)
+                },
+                renew: async () => true,
+                async release() {
+                    releases++
+                },
+            }
+        },
+    }
+    const storage = {
+        baseDir: "/mem/oob-takeover-after-round",
+        throwOnError: true,
+        io: {
+            existsSync: () => false,
+            mkdir: async () => {},
+            readFile: async () => {
+                throw new Error("unexpected read")
+            },
+            writeFile: async (path: string) => {
+                writes.push(path)
+            },
+            readdir: async () => [],
+        },
+    }
+    const session = {
+        async create() {
+            return { id: childID }
+        },
+        async prompt({ sessionID }: { sessionID: string }) {
+            const overview = await harness.call("dcp_oob_overview", {}, sessionID)
+            assert.match(overview, /candidateRanges/)
+        },
+        async wait() {},
+        async context() {
+            return childEntries("done\nDCP-OOB: DONE")
+        },
+        async get() {
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
+        },
+        async synthetic(input: any) {
+            notices.push(input.text)
+        },
+        async interrupt() {
+            throw new Error("the injected removeChild must own disposal")
+        },
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 60_000,
+        now: () => 0,
+        cleanupTimeoutMs: 1000,
+        lock,
+        lockHeartbeatIntervalMs: 1,
+        storage,
+        removeChild: async (sessionID: string) => {
+            interrupts.push(sessionID)
+        },
+    })
+
+    assert.equal(
+        result.stopped,
+        "failed",
+        "a takeover observed after the round re-read must not return completed",
+    )
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0)
+    assert.equal(result.publication.kind, "skipped", "a lost lock must block publication")
+    assert.equal(harness.legacyCalls.length, 0)
+    assert.equal(writes.length, 0, "a revoked run must not persist")
+    assert.deepEqual(interrupts, [childID], "the round disposes the child exactly once")
+    assert.equal(releases, 1, "the lock is released exactly once")
+    assert.equal(notices.length, 1)
+    assert.match(
+        notices[0],
+        /the out-of-band compression lock was taken over by another process/,
+        "the takeover reason must survive the outer cleanup classification",
+    )
+    assert.doesNotMatch(notices[0], /wall-clock limit/)
+})
+
+test("a worker creation rejection during the startup timeout fails closed", async () => {
+    // An Error and a non-Error rejection must both fail the run: the first
+    // keeps its message, the second is stringified for the notice.
+    for (const rejection of [
+        new Error("worker creation failed during cleanup"),
+        "worker creation failed during cleanup",
+    ]) {
+        const harness = createHarness()
+        const state = harness.target.state
+        const notices: string[] = []
+        const interrupts: string[] = []
+        const writes: string[] = []
+        let releases = 0
+
+        let createStarted: () => void = () => {}
+        const createStartedPromise = new Promise<void>((resolve) => {
+            createStarted = resolve
+        })
+        let rejectCreate: (error: unknown) => void = () => {}
+        const createGate = new Promise<never>((_resolve, reject) => {
+            rejectCreate = reject
+        })
+
+        const lock: OobSessionLock = {
+            directory: "/locks",
+            async tryAcquire(sessionID) {
+                return {
+                    sessionID,
+                    lockPath: `/locks/${sessionID}.lock`,
+                    metadata: {
+                        sessionID,
+                        runId: "run-create-rejection",
+                        pid: 1,
+                        hostname: "host",
+                        startedAt: 1,
+                        heartbeatAt: 1,
+                    },
+                    isHeld: () => true,
+                    freshFor: () => true,
+                    leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
+                    async heartbeat() {
+                        return true
+                    },
+                    renew: async () => true,
+                    async release() {
+                        releases++
+                    },
+                }
+            },
+        }
+        const storage = {
+            baseDir: "/mem/oob-create-rejection",
+            throwOnError: true,
+            io: {
+                existsSync: () => false,
+                mkdir: async () => {},
+                readFile: async () => {
+                    throw new Error("unexpected read")
+                },
+                writeFile: async (path: string) => {
+                    writes.push(path)
+                },
+                readdir: async () => [],
+            },
+        }
+        const session = {
+            create() {
+                createStarted()
+                return createGate
+            },
+            async prompt() {
+                throw new Error("a rejected create must never prompt")
+            },
+            async wait() {},
+            async context() {
+                return []
+            },
+            async get() {
+                return {
+                    id: "child-never-created",
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    outcome: "succeeded",
+                }
+            },
+            async synthetic(input: any) {
+                notices.push(input.text)
+            },
+            async interrupt() {
+                throw new Error("a rejected create has no child to interrupt")
+            },
+        }
+
+        const running = runOutOfBandAgent({
+            session: session as any,
+            host: harness.host,
+            state,
+            messages: harness.target.messages,
+            sessionID: harness.target.sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            // The frozen clock leaves the startup timer as the only live path;
+            // it wins the create race while the rejection is still in cleanup.
+            deadlineAt: 10,
+            now: () => 0,
+            cleanupTimeoutMs: 200,
+            lock,
+            lockHeartbeatIntervalMs: 1000,
+            storage,
+            removeChild: async (sessionID: string) => {
+                interrupts.push(sessionID)
+            },
+        })
+
+        await createStartedPromise
+        // Let the startup timer win the race before the create rejects.
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        rejectCreate(rejection)
+        const result = await running
+
+        assert.equal(
+            result.stopped,
+            "failed",
+            "a create rejection must not become a timeout partial",
+        )
+        assert.equal(result.rounds, 0)
+        assert.equal(result.publication.kind, "skipped", "an uncreated worker must not publish")
+        assert.equal(harness.legacyCalls.length, 0)
+        assert.equal(writes.length, 0, "a failed create must not persist")
+        // No child ever existed, so the failed create cannot interrupt anything.
+        assert.deepEqual(interrupts, [])
+        assert.equal(releases, 1, "the lock is released exactly once")
+        assert.equal(notices.length, 1)
+        assert.match(notices[0], /Stop: the out-of-band worker could not be created/)
+        assert.match(notices[0], /worker creation failed during cleanup/)
+        assert.doesNotMatch(notices[0], /wall-clock limit/)
+    }
+})
+
 test("a wall-clock expiry before the monotonic deadline fails instead of timing out", async () => {
     const harness = createHarness()
     const state = harness.target.state

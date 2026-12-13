@@ -4046,7 +4046,7 @@ test("a worker persistence fence that expires reports a timeout with zero writes
     assert.deepEqual(storage.writes, [], "the fenced write must never reach the filesystem")
 })
 
-test("a round rejection after the fence marked the run timed out is a timeout partial", async () => {
+test("an unrelated rejection after the fence marked the run timed out is a failure", async () => {
     const sessionID = "ses_oob_round_rejected_after_timeout_status"
     const state = createSessionState("compact")
     state.sessionId = sessionID
@@ -4072,10 +4072,72 @@ test("a round rejection after the fence marked the run timed out is a timeout pa
             return { id: "child-timeout-status" }
         },
         async prompt() {
-            // A worker fence can mark the run timed out before a later,
-            // non-typed rejection surfaces from the round.
+            // A recorded timeout status proves only that the deadline was
+            // reached. This transport rejection is a separate error and must
+            // stay a failure instead of masquerading as a timeout partial.
             registered.status = "timeout"
             throw new Error("worker transport failed after the fence")
+        },
+    })
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 1000,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: memoryStorage().storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(
+        result.stopped,
+        "failed",
+        "a recorded status alone must not turn an unrelated rejection into a timeout",
+    )
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0)
+    assert.equal(result.after, result.before)
+    assert.equal(result.publication?.kind, "skipped", "a failed round must not publish")
+})
+
+test("a wrapped typed deadline rejection is a timeout even after a status update", async () => {
+    const sessionID = "ses_oob_round_rejected_wrapped_deadline"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const messages = [message("m1", "user", 1, "keep this context")]
+    assignMessageRefs(state, messages)
+    const runtime = createOutOfBandRuntime()
+    let registered: any
+    const originalRegister = runtime.register.bind(runtime)
+    runtime.register = (run) => {
+        originalRegister(run)
+        registered = run
+    }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime,
+        loadTarget: async () => ({ state, messages }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        async create() {
+            return { id: "child-wrapped-deadline" }
+        },
+        async prompt() {
+            // The transport wraps this run's typed deadline error. The cause
+            // is correlated deadline evidence, so it settles as a timeout.
+            registered.status = "timeout"
+            throw Object.assign(new Error("worker transport wrapped the fence"), {
+                cause: new OobDeadlineExceededError(),
+            })
         },
     })
 
@@ -4098,6 +4160,54 @@ test("a round rejection after the fence marked the run timed out is a timeout pa
     assert.equal(result.rounds, 1)
     assert.equal(result.chunks, 0)
     assert.equal(result.after, result.before)
+    assert.equal(result.publication?.kind, "skipped")
+})
+
+test("a typed deadline rejection without a fence record is a timeout", async () => {
+    const sessionID = "ses_oob_round_rejected_direct_deadline"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const messages = [message("m1", "user", 1, "keep this context")]
+    assignMessageRefs(state, messages)
+    const runtime = createOutOfBandRuntime()
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime,
+        loadTarget: async () => ({ state, messages }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        async create() {
+            return { id: "child-typed-deadline" }
+        },
+        async prompt() {
+            // A typed deadline rejection is deadline evidence on its own, even
+            // when no fence recorded it on the run.
+            throw new OobDeadlineExceededError()
+        },
+    })
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages,
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        timeoutMs: 1000,
+        cleanupTimeoutMs: 10,
+        lock: scriptedLock(async () => true),
+        storage: memoryStorage().storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0)
+    assert.equal(result.publication?.kind, "skipped")
 })
 
 test("a round rejection with a non-error value reports a failed partial", async () => {

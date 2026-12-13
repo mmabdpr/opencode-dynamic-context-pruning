@@ -304,6 +304,12 @@ export interface OobRun {
     rangeReads: Map<string, string>
     /** First worker-write persistence failure observed in this run. */
     persistenceError?: unknown
+    /**
+     * The rejection this run's own deadline machinery created right before it
+     * threw. Only this exact rejection (or a typed deadline error, possibly
+     * wrapped by the SDK) proves that the deadline caused a round rejection.
+     */
+    deadlineRejection?: unknown
     /** Lock/write ownership token captured when the run acquired the lock. */
     ownership: OobRunOwnership
 }
@@ -1128,6 +1134,28 @@ function wallClockExpiredBeforeDeadline(run: OobRun): boolean {
     return run.deadlineAt !== undefined && run.now() < run.deadlineAt
 }
 
+/**
+ * A worker round may settle as a timeout only when the rejection that ended it
+ * is deadline evidence: the typed deadline error (possibly wrapped by the SDK)
+ * or the exact rejection this run's fence recorded before throwing. A recorded
+ * `timeout`/`expired` status by itself proves only that the deadline was
+ * reached, never that it caused the rejection being reported, so a separate
+ * transport failure must stay a failure.
+ */
+function isCorrelatedDeadlineRejection(run: OobRun, error: unknown): boolean {
+    if (run.deadlineRejection !== undefined && error === run.deadlineRejection) {
+        return true
+    }
+    if (error instanceof OobDeadlineExceededError) {
+        return true
+    }
+    if (error === null || typeof error !== "object") {
+        return false
+    }
+    const cause = (error as { cause?: unknown }).cause
+    return cause instanceof OobDeadlineExceededError
+}
+
 function requireRun(host: OutOfBandToolHost, childSessionID: string): OobRun {
     const run = host.runtime.runs.get(childSessionID)
     if (!run) {
@@ -1149,8 +1177,10 @@ function requireRun(host: OutOfBandToolHost, childSessionID: string): OobRun {
             )
         }
         run.status = "expired"
+        const expired = new Error("DCP out-of-band tool rejected: the run has expired.")
+        run.deadlineRejection = expired
         host.runtime.revoke(childSessionID)
-        throw new Error("DCP out-of-band tool rejected: the run has expired.")
+        throw expired
     }
 
     run.toolCalls++
@@ -1171,7 +1201,9 @@ export function assertRunOwnership(run: OobRun): void {
     // monotonic deadline here stops a write whose preparation crossed it.
     if (run.deadlineAt !== undefined && run.now() >= run.deadlineAt) {
         run.status = "timeout"
-        throw new OobDeadlineExceededError()
+        const expired = new OobDeadlineExceededError()
+        run.deadlineRejection = expired
+        throw expired
     }
 }
 
@@ -1193,8 +1225,10 @@ function assertRunMutable(host: OutOfBandToolHost, run: OobRun): void {
             )
         }
         run.status = "expired"
+        const expired = new Error("DCP out-of-band run expired before the write.")
+        run.deadlineRejection = expired
         host.runtime.revoke(run.childSessionID)
-        throw new Error("DCP out-of-band run expired before the write.")
+        throw expired
     }
     if (run.writes >= run.maxWrites) {
         run.status = "budget-exhausted"
@@ -2354,14 +2388,23 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 },
                 () => {},
             )
-            async function settleLateChild(): Promise<void> {
+            async function settleLateChild(): Promise<
+                { kind: "settled" } | { kind: "unresolved" } | { kind: "error"; error: unknown }
+            > {
                 // A single cleanup cutoff covers both the unresolved create
                 // and its disposal. A child that resolves just before the bound
                 // must not receive a second full window for disposal.
                 const cutoff = now() + cleanupBoundMs
                 const remainingCleanup = () => Math.max(0, cutoff - now())
                 const created = await bounded(createPromise, remainingCleanup())
-                if (created.kind !== "value") {
+                if (created.kind === "error") {
+                    // The create rejected while cleanup was still running. The
+                    // startup timeout did not cause that rejection, so it must
+                    // fail the run rather than be hidden behind a timeout
+                    // partial as if the create were merely unresolved.
+                    return { kind: "error", error: created.error }
+                }
+                if (created.kind === "timeout") {
                     // The create never resolved inside the cleanup bound, so we
                     // cannot confirm that no child exists. Block publication
                     // (fail closed) while the proactive continuation above
@@ -2370,7 +2413,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     logger.warn("Child creation did not settle inside the cleanup bound", {
                         sessionID,
                     })
-                    return
+                    return { kind: "unresolved" }
                 }
                 const disposal = await bounded(
                     disposeLateCreated(created.value),
@@ -2385,6 +2428,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                         sessionID,
                     })
                 }
+                return { kind: "settled" }
             }
             const createOutcome = await Promise.race([
                 createPromise.then((created) => ({ kind: "created" as const, created })),
@@ -2393,18 +2437,35 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             ])
             if (createOutcome.kind === "timeout") {
                 disposeLateChild = true
-                await settleLateChild()
-                roundTimedOut = true
-                stopped = "timeout"
-                stopDetail = "wall-clock limit reached while starting a worker"
+                const lateChild = await settleLateChild()
                 if (roundTimer) {
                     clearTimeout(roundTimer)
                     roundTimer = undefined
                 }
+                if (lateChild.kind === "error") {
+                    // The worker was never created, so the startup timeout did
+                    // not cause the rejection. Fail closed and skip publication.
+                    stopped = "failed"
+                    stopDetail = "the out-of-band worker could not be created"
+                    errorText =
+                        lateChild.error instanceof Error
+                            ? lateChild.error.message
+                            : String(lateChild.error)
+                    logger.warn("Out-of-band worker creation failed", {
+                        sessionID,
+                        error: errorText,
+                    })
+                    break
+                }
+                roundTimedOut = true
+                stopped = "timeout"
+                stopDetail = "wall-clock limit reached while starting a worker"
                 break
             }
             if (createOutcome.kind === "lock-lost") {
                 disposeLateChild = true
+                // A rejected create is already covered by the takeover failure
+                // below; settling here only keeps the late child fail-closed.
                 await settleLateChild()
                 stopped = "failed"
                 stopDetail = "the out-of-band compression lock was taken over by another process"
@@ -2601,10 +2662,12 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 // into a failed round and drop the timeout partial. A worker
                 // tool can also reject through its independent wall-clock
                 // expiry check before the deadline timer callback runs; that
-                // guard records the run as `expired`. Only a run the deadline
-                // machinery actually recorded may settle as a timeout: a plain
-                // SDK rejection observed after the deadline is still a failure
-                // and must not masquerade as a successful timeout partial.
+                // guard records the run as `expired` and records its own
+                // rejection. Only typed deadline evidence, or the exact
+                // rejection this run's fence recorded, may settle as a timeout:
+                // a status written by an earlier fence proves the deadline was
+                // reached, not that it caused the rejection being reported, so
+                // a separate SDK transport failure is still a failure.
                 //
                 // A takeover already observed by the heartbeat is the more
                 // specific outcome: a prompt or wait rejection can settle after
@@ -2626,15 +2689,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     stopDetail =
                         "the out-of-band compression lock was taken over by another process"
                     errorText = stopDetail
-                } else if (
-                    roundError instanceof OobDeadlineExceededError ||
-                    run.status === "timeout" ||
-                    run.status === "expired"
-                ) {
-                    // The deadline decides the stop reason, but a generic
-                    // rejection that reached this branch is still a real
-                    // worker error. Keep it observable instead of silently
-                    // replacing it with the timeout detail.
+                } else if (isCorrelatedDeadlineRejection(run, roundError)) {
+                    // The deadline decides the stop reason, but a wrapped or
+                    // fence-recorded rejection that reached this branch is still
+                    // a real worker error. Keep it observable instead of
+                    // silently replacing it with the timeout detail.
                     if (!(roundError instanceof OobDeadlineExceededError)) {
                         logger.debug(
                             "Out-of-band worker round settled at the deadline after a non-deadline rejection",
@@ -3060,6 +3119,17 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             cleanupAbort.abort()
             await lockHandle.release()
         }
+    }
+
+    // The heartbeat is stopped and `runReleased` is set, so no in-flight beat
+    // can observe a takeover from here on. A loss recorded at this boundary is
+    // therefore final: it outranks every outcome, including a completed round
+    // whose cleanup publication was skipped, and must surface as the takeover
+    // failure rather than a success.
+    if (lockLost) {
+        stopped = "failed"
+        stopDetail = "the out-of-band compression lock was taken over by another process"
+        errorText = stopDetail
     }
 
     if (targetMoved) {
