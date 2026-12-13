@@ -23,8 +23,8 @@ const { stripHallucinationsFromString, cleanResponsesEvent, cleanResponsesStream
     await import("../lib/messages/utils")
 const { PromptStore } = await import("../lib/prompts/store")
 const { buildCompressedBlockGuidance } = await import("../lib/prompts/extensions/nudge")
-const { createCompressRangeTool } = await import("../lib/compress/range")
-const { createCompressMessageTool } = await import("../lib/compress/message")
+const { createCompressRangeTool, createCompressMessageTool } =
+    await import("../lib/tools/legacy-tools")
 const { wrapCompressedSummary } = await import("../lib/compress/state")
 const logger = new Logger(false)
 

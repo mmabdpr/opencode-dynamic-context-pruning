@@ -1,3 +1,2 @@
 export type { ToolContext } from "./types"
-export { createCompressMessageTool } from "./message"
-export { createCompressRangeTool } from "./range"
+export { createCompressMessageTool, createCompressRangeTool } from "../tools/legacy-tools"

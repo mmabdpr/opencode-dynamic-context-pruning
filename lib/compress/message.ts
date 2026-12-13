@@ -1,4 +1,4 @@
-import { tool } from "@opencode-ai/plugin"
+import { z, type ToolDescriptor, type ToolExecutionContext } from "./tool-spec"
 import type { ToolContext } from "./types"
 import { countTokens } from "../token-utils"
 import { messageFormat } from "../prompts/extensions/tool"
@@ -15,50 +15,61 @@ import {
 import type { CompressMessageToolArgs } from "./types"
 
 function buildSchema(format: IdFormat) {
-    return {
-        topic: tool.schema
+    return z.object({
+        topic: z
             .string()
             .describe(
                 "Short label (3-5 words) for the overall batch - e.g., 'Closed Research Notes'",
             ),
-        content: tool.schema
+        content: z
             .array(
-                tool.schema.object({
-                    messageId: tool.schema
+                z.object({
+                    messageId: z
                         .string()
                         .describe(
                             `Raw message ID to compress (e.g. ${formatMessageRef(1, format)})`,
                         ),
-                    topic: tool.schema
+                    topic: z
                         .string()
                         .describe("Short label (3-5 words) for this one message summary"),
-                    summary: tool.schema
+                    summary: z
                         .string()
                         .describe("Complete technical summary replacing that one message"),
                 }),
             )
             .describe("Batch of individual message summaries to create in one tool call"),
+    })
+}
+
+function runContext(toolCtx: ToolExecutionContext) {
+    return {
+        sessionID: toolCtx.sessionID,
+        ask: toolCtx.ask,
+        metadata: (input: { title: string }) => {
+            void toolCtx.progress({ title: input.title })
+        },
     }
 }
 
-export function createCompressMessageTool(ctx: ToolContext): ReturnType<typeof tool> {
+export function createCompressMessageDescriptor(
+    ctx: ToolContext,
+): ToolDescriptor<ReturnType<typeof buildSchema>> {
     ctx.prompts.reload()
     const runtimePrompts = ctx.prompts.getRuntimePrompts()
 
-    return tool({
+    return {
+        name: "compress",
         description: runtimePrompts.compressMessage + messageFormat(ctx.state.idFormat),
-        args: buildSchema(ctx.state.idFormat),
+        input: buildSchema(ctx.state.idFormat),
         async execute(args, toolCtx) {
             const input = args as CompressMessageToolArgs
             validateArgs(input)
-            const callId =
-                typeof (toolCtx as unknown as { callID?: unknown }).callID === "string"
-                    ? (toolCtx as unknown as { callID: string }).callID
-                    : undefined
+            const callId = toolCtx.id
+            const run = runContext(toolCtx)
 
             const { rawMessages, searchContext } = await prepareSession(
                 ctx,
-                toolCtx,
+                run,
                 `Compress Message: ${input.topic}`,
             )
             const { plans, skippedIssues, skippedCount } = resolveMessages(
@@ -144,9 +155,9 @@ export function createCompressMessageTool(ctx: ToolContext): ReturnType<typeof t
                 })
             }
 
-            await finalizeSession(ctx, toolCtx, rawMessages, notifications, input.topic)
+            await finalizeSession(ctx, run, rawMessages, notifications, input.topic)
 
-            return formatResult(plans.length, skippedIssues, skippedCount)
+            return { content: formatResult(plans.length, skippedIssues, skippedCount) }
         },
-    })
+    }
 }

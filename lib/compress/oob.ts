@@ -10,7 +10,7 @@ import { countAllMessageTokens, countTokens, getCurrentParams } from "../token-u
 import { analyzeContextTokens } from "../commands/context"
 import { history } from "../v2/messages"
 import type { CompressRangeToolArgs } from "./types"
-import { tool, type ToolDefinition } from "@opencode-ai/plugin"
+import type { ToolDescriptor, ToolExecutionContext } from "./tool-spec"
 import {
     allocateBlockId,
     allocateRunId,
@@ -76,7 +76,7 @@ export type LoadTarget = (
 export type OobSerialize = <T>(sessionID: string, operation: () => Promise<T>) => Promise<T>
 
 export interface LegacyRangeExecutor {
-    execute(args: CompressRangeToolArgs, toolCtx: any): Promise<string>
+    execute(args: CompressRangeToolArgs, toolCtx: ToolExecutionContext): Promise<unknown>
 }
 
 export interface LegacyRangeHooks {
@@ -758,11 +758,8 @@ export function selectOutOfBandRange(
         return null
     }
 
-    const startRef = refs.get(messages[startIndex].info.id)
-    const endRef = refs.get(messages[endIndex].info.id)
-    if (!startRef || !endRef) {
-        return null
-    }
+    const startRef = refs.get(messages[startIndex]!.info.id)!
+    const endRef = refs.get(messages[endIndex]!.info.id)!
 
     return { startIndex, endIndex, startRef, endRef, tokens }
 }
@@ -801,7 +798,7 @@ async function notify(
     try {
         await session.synthetic({
             sessionID,
-            text: text.startsWith(DCP_NOTICE_PREFIX) ? text : `${DCP_NOTICE_PREFIX}${text}`,
+            text: `${DCP_NOTICE_PREFIX}${text}`,
             description: "DCP out-of-band compression",
             resume: false,
         })
@@ -1237,28 +1234,30 @@ function sliceByTokenBudget(
 
     const end = Math.max(1, low)
     const nextCursor = cursor + end
+    // A forced one-code-unit slice can consume the rest even when that unit
+    // costs more than the remaining budget. Reaching the end of the source is
+    // completion regardless of how the cursor got there; otherwise the read is
+    // never recorded and a later write is rejected as unread.
+    if (nextCursor >= text.length) {
+        return { chunk: rest.slice(0, end), nextCursor: null, unreadTokens: 0 }
+    }
     return {
         chunk: rest.slice(0, end),
-        nextCursor: nextCursor < text.length ? nextCursor : null,
-        unreadTokens: nextCursor < text.length ? countTokens(text.slice(nextCursor)) : 0,
+        nextCursor,
+        unreadTokens: countTokens(text.slice(nextCursor)),
     }
 }
 
 /**
- * V2-facing descriptor for a worker tool. The legacy definition remains the
- * internal implementation for the shared V1 executor, but the plugin
- * registration consumes only this portable schema/executor pair.
+ * Neutral descriptor for a worker tool: a portable input schema plus a
+ * V2-context executor. Registration consumes only this schema/executor pair.
  */
-export interface OutOfBandToolDefinition {
+export interface OutOfBandToolDefinition extends ToolDescriptor<
+    Record<string, unknown>,
+    Record<string, unknown>
+> {
     name: (typeof OOB_TOOL_NAMES)[number]
-    description: string
-    input: Record<string, unknown>
     output: Record<string, unknown>
-    execute(
-        input: Record<string, unknown>,
-        context: { sessionID: string },
-    ): Promise<{ output: string }>
-    definition: ToolDefinition
 }
 
 function toolSchema(
@@ -1344,54 +1343,15 @@ function outOfBandInputSchema(name: (typeof OOB_TOOL_NAMES)[number]): Record<str
     )
 }
 
-/**
- * Typed V2 executor over the shared worker implementation. Errors propagate
- * unchanged, and the established string result is exposed as the V2 output.
- */
-function outOfBandExecutor(definition: ToolDefinition): OutOfBandToolDefinition["execute"] {
-    return async (input, context) =>
-        (await definition.execute(
-            input as never,
-            {
-                sessionID: context.sessionID,
-            } as never,
-        )) as { output: string }
-}
-
-function outOfBandDefinition(
-    name: (typeof OOB_TOOL_NAMES)[number],
-    definition: ToolDefinition,
-): OutOfBandToolDefinition {
-    return {
-        name,
-        description: definition.description,
-        input: outOfBandInputSchema(name),
-        output: { type: "string" },
-        execute: outOfBandExecutor(definition),
-        definition,
-    }
-}
-
 export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefinition[] {
-    const overview = tool({
+    const overview: OutOfBandToolDefinition = {
+        name: "dcp_oob_overview",
         description:
             "Inspect the target session bound to this out-of-band run: projected context, model limit, active compressed blocks with block refs and summary sizes, and paginated uncompressed candidate ranges. Never returns a full transcript.",
-        args: {
-            cursor: tool.schema
-                .number()
-                .int()
-                .min(0)
-                .optional()
-                .describe("Candidate-range cursor returned as nextCursor by a previous call."),
-            limit: tool.schema
-                .number()
-                .int()
-                .min(1)
-                .max(25)
-                .optional()
-                .describe("Maximum number of candidate ranges to return (default 8)."),
-        },
-        async execute(args, toolCtx) {
+        input: outOfBandInputSchema("dcp_oob_overview"),
+        output: { type: "string" },
+        async execute(input, toolCtx) {
+            const args = input as { cursor?: number; limit?: number }
             const run = requireRun(host, toolCtx.sessionID)
             const { state, messages } = await loadRunTarget(host, run)
             const modelLimit = state.modelContextLimit ?? 0
@@ -1475,36 +1435,21 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
             )
             return { output: lines.join("\n") }
         },
-    })
+    }
 
-    const read = tool({
+    const read: OutOfBandToolDefinition = {
+        name: "dcp_oob_read",
         description:
             "Read a bounded, resumable part of one uncompressed raw message range or one active compressed block summary in the bound target session. Returns nextCursor when unread content remains; never silently truncates.",
-        args: {
-            startRef: tool.schema
-                .string()
-                .describe("Message ref from overview, or a single active block ref."),
-            endRef: tool.schema
-                .string()
-                .optional()
-                .describe("Optional end message ref for a raw range. Defaults to startRef."),
-            cursor: tool.schema
-                .number()
-                .int()
-                .min(0)
-                .optional()
-                .describe("Character cursor returned as nextCursor by a previous read."),
-            maxTokens: tool.schema
-                .number()
-                .int()
-                .min(1)
-                .max(OOB_MAX_READ_TOKENS)
-                .optional()
-                .describe(
-                    `Maximum tokens for this read (default ${OOB_DEFAULT_READ_TOKENS}). The plugin also enforces a cumulative read budget.`,
-                ),
-        },
-        async execute(args, toolCtx) {
+        input: outOfBandInputSchema("dcp_oob_read"),
+        output: { type: "string" },
+        async execute(input, toolCtx) {
+            const args = input as {
+                startRef: string
+                endRef?: string
+                cursor?: number
+                maxTokens?: number
+            }
             const run = requireRun(host, toolCtx.sessionID)
             const { state, messages } = await loadRunTarget(host, run)
             const start = parseBoundaryId(args.startRef, state.idFormat)
@@ -1617,30 +1562,21 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
             ]
             return { output: lines.join("\n") }
         },
-    })
+    }
 
-    const compress = tool({
+    const compress: OutOfBandToolDefinition = {
+        name: "dcp_oob_compress",
         description:
             "Compress one raw message range, or replace one active compressed block summary, in the bound target session. Read the content first. Raw ranges use the normal range compressor, so protected-content preservation and summary-size guards apply.",
-        args: {
-            topic: tool.schema
-                .string()
-                .describe("Short label (3-5 words) for the compression block."),
-            startId: tool.schema
-                .string()
-                .describe(
-                    "Start ref. Use message refs for a raw range, or the same active block ref in both startId and endId to replace one block summary.",
-                ),
-            endId: tool.schema
-                .string()
-                .describe(
-                    "End ref. Must be a message ref for a raw range, or match startId for a block.",
-                ),
-            summary: tool.schema
-                .string()
-                .describe("Dense, faithful summary replacing the selected content."),
-        },
-        async execute(args, toolCtx) {
+        input: outOfBandInputSchema("dcp_oob_compress"),
+        output: { type: "string" },
+        async execute(input, toolCtx) {
+            const args = input as {
+                topic: string
+                startId: string
+                endId: string
+                summary: string
+            }
             const run = requireRun(host, toolCtx.sessionID)
             // The complete worker write (fresh read, revision/permission/
             // ownership validation, mutation, and save) runs inside ONE
@@ -1847,15 +1783,12 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                                 ],
                             },
                             {
+                                id: callId,
                                 sessionID: run.targetSessionID,
                                 messageID,
-                                callID: callId,
                                 agent: run.agent ?? "build",
-                                directory: run.directory,
-                                worktree: run.directory,
-                                abort: new AbortController().signal,
+                                progress: async () => {},
                                 ask: async () => {},
-                                metadata: () => {},
                             },
                         )
 
@@ -1924,33 +1857,9 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
                 ? host.serialize(run.targetSessionID, executeWrite)
                 : executeWrite()
         },
-    })
+    }
 
-    return [
-        outOfBandDefinition("dcp_oob_overview", overview),
-        outOfBandDefinition("dcp_oob_read", read),
-        outOfBandDefinition("dcp_oob_compress", compress),
-    ]
-}
-
-function stopReasonFor(
-    run: OobRun | undefined,
-    timedOut: boolean,
-    errorText: string | undefined,
-): OutOfBandStopReason {
-    if (timedOut || run?.status === "timeout" || run?.status === "expired") {
-        return "timeout"
-    }
-    if (!run || errorText || run.status === "failed" || run.status === "revoked") {
-        return "failed"
-    }
-    if (run.status === "budget-exhausted") {
-        return "budget"
-    }
-    if (run.status === "no-progress") {
-        return "no-progress"
-    }
-    return "completed"
+    return [overview, read, compress]
 }
 
 export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<OutOfBandResult> {
@@ -2309,18 +2218,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 stopped = "failed"
                 stopDetail = "the out-of-band compression lock was taken over by another process"
                 errorText = stopDetail
-                break
-            }
-            if (totalWrites >= globalMaxWrites) {
-                stopped = "budget"
-                stopDetail =
-                    "global write budget exhausted; the user's target may still need more compression"
-                break
-            }
-            if (totalReadTokens >= globalReadBudget) {
-                stopped = "budget"
-                stopDetail =
-                    "global read-token budget exhausted; the user's target may still need more compression"
                 break
             }
             if (now() >= deadline) {

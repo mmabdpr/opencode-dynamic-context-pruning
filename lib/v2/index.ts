@@ -1,8 +1,9 @@
 import type { Plugin } from "@opencode/plugin"
-import type { ConfigOptions, PluginConfig } from "../config"
+import { getConfig, type ConfigOptions, type PluginConfig } from "../config"
 import { Logger, type LoggerDependencies } from "../logger"
 import { PromptStore, type PromptStoreOptions } from "../prompts/store"
-import { createCompressMessageTool, createCompressRangeTool } from "../compress"
+import { createCompressMessageDescriptor } from "../compress/message"
+import { createCompressRangeDescriptor } from "../compress/range"
 import { attachCompressionDuration } from "../compress/state"
 import { createCommandExecuteHandler, createSystemPromptHandler, type CommandHost } from "../hooks"
 import {
@@ -198,9 +199,6 @@ export interface SetupOptions {
 }
 
 export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
-    // Loaded lazily so importing this module (for example in unit tests of the
-    // command seam) does not eagerly parse configuration or resolver plugins.
-    const { getConfig } = await import("../config")
     const warnings = {
         tui: {
             showToast: async (input: { body: { message: string } }) => {
@@ -232,7 +230,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     const limits = new Map<string, number>()
     const compressionGate = createOobGate()
     const oobSessions = new Set<string>()
-    const activeContextIds = new Map<string, Set<string>>()
+    const activeContextIds = new Map<string | null, Set<string>>()
     const fullContext = new Map<string, WithParts[]>()
     const partialContextWarned = new Set<string>()
 
@@ -789,14 +787,16 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         })
 
     const define = (state: SessionState) =>
-        (config.compress.mode === "message" ? createCompressMessageTool : createCompressRangeTool)({
+        (config.compress.mode === "message"
+            ? createCompressMessageDescriptor
+            : createCompressRangeDescriptor)({
             client,
             state,
             logger,
             config,
             prompts,
             storage: options.storage,
-            activeMessageIds: state.sessionId ? activeContextIds.get(state.sessionId) : undefined,
+            activeMessageIds: activeContextIds.get(state.sessionId),
         })
     const oobHost: OutOfBandToolHost = {
         config,
@@ -862,15 +862,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             return { state: loaded.state, messages, allMessages: loaded.messages }
         },
         legacyFor: (state: SessionState, hooks) =>
-            createCompressRangeTool({
+            createCompressRangeDescriptor({
                 client,
                 state,
                 logger,
                 config,
                 prompts,
-                activeMessageIds: state.sessionId
-                    ? activeContextIds.get(state.sessionId)
-                    : undefined,
+                activeMessageIds: activeContextIds.get(state.sessionId),
                 storage: hooks.storage,
                 fetchSessionMessages: fetchValidatedTargetMessages,
                 validateTarget: async (sessionID: string) => {
@@ -879,7 +877,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 assertOwnership: hooks.assertOwnership,
                 manualModeBypass: hooks.manualModeBypass,
                 onPersistenceError: hooks.onPersistenceError,
-            }) as any,
+            }),
     }
     const oobToolDefinitions = createOutOfBandTools(oobHost)
 
@@ -951,16 +949,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         )
                         allowed(state)
                         const started = Date.now()
-                        const legacy = define(state)
-                        const legacyInput = input as Parameters<typeof legacy.execute>[0]
-                        const content = await legacy.execute(legacyInput, {
+                        const result = await define(state).execute(input, {
+                            id: context.id,
                             sessionID: context.sessionID,
-                            messageID: context.messageID,
-                            callID: context.id,
                             agent: context.agent,
-                            directory: ctx.location.directory,
-                            worktree: ctx.location.directory,
-                            abort: new AbortController().signal,
+                            messageID: context.messageID,
+                            progress: context.progress,
                             ask: async () => {
                                 allowed(state)
                                 if (state.compressPermission !== "ask") return
@@ -981,10 +975,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     },
                                 })
                             },
-                            metadata: ({ title }: { title?: string }) => {
-                                void context.progress({ title })
-                            },
-                        } as Parameters<typeof legacy.execute>[1])
+                        })
                         attachCompressionDuration(
                             state.prune.messages,
                             context.messageID,
@@ -993,9 +984,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         )
                         await saves.settled()
                         await saveSessionState(state, logger, undefined, options.storage)
-                        // Both shared compression executors return text; the V1 helper's
-                        // public return type also permits unrelated attachment results.
-                        return { content: content as string }
+                        return result
                     })
                     return serial(context.sessionID, runTool)
                 },
@@ -1009,8 +998,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 output: entry.output,
                 options: { codemode: false, permission: "dcp_oob" },
                 execute: (input, context) =>
-                    entry.execute(input as Record<string, unknown>, {
+                    entry.execute(input, {
+                        id: context.id,
                         sessionID: context.sessionID,
+                        agent: context.agent,
+                        messageID: context.messageID,
+                        progress: context.progress,
+                        ask: async () => {},
                     }),
             })
         }
@@ -1234,8 +1228,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                         state.modelContextLimit = limit
                                     }
                                 }
-                                const permission =
-                                    state.compressPermission ?? config.compress.permission
+                                const permission = state.compressPermission as
+                                    | "ask"
+                                    | "allow"
+                                    | "deny"
                                 if (
                                     name === "dcp-compress" ||
                                     invocation.prompt.text.trim().split(/\s+/)[0] === "compress"

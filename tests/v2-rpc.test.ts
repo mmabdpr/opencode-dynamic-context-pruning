@@ -1580,6 +1580,15 @@ function pluginHarness(options: {
     hooks?: Map<string, (event: any) => Promise<unknown>>
     /** Clock for the fake shared lock's lease metadata; defaults to Date.now. */
     now?: () => number
+    /** Records a permission prompt raised by an in-band tool execution. */
+    assertPermission?: (input: {
+        sessionID: string
+        agent?: string
+        action: string
+        resources: string[]
+        save?: string[]
+        source?: { type: "tool"; messageID: string; id: string }
+    }) => Promise<void>
 }) {
     const configIo = options.config ?? memoryConfig()
     const promptStore = options.prompts ?? memoryPromptStore()
@@ -1723,7 +1732,7 @@ function pluginHarness(options: {
                       }
             },
         },
-        permission: {},
+        permission: { assert: options.assertPermission },
         command: {
             transform: async (callback: (editor: any) => void) => {
                 callback({
@@ -7301,4 +7310,691 @@ test("the snapshot report reads all-time stats through the injected storage", as
     } finally {
         await cleanup?.()
     }
+})
+
+test("setup registers only the status method when config is disabled", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const config = memoryConfig()
+    config.files.set(config.configPath, JSON.stringify({ enabled: false }))
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map(),
+        entries: () => [],
+        config,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    assert.equal(cleanup, undefined)
+    const status = await h.handlers.status!({}, rpcCallContext())
+    assert.equal(status.enabled, false)
+})
+
+test("config warnings reach the toast adapter through the scheduled callback", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const config = memoryConfig()
+    config.options.schedule = (callback) => callback()
+    config.files.set(config.configPath, JSON.stringify({ unknownDcpKey: true }))
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map(),
+        entries: () => [],
+        config,
+    })
+    const warnings: string[] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+        warnings.push(args.map(String).join(" "))
+    }
+    let cleanup: (() => Promise<void>) | undefined
+    try {
+        cleanup = await setup(h.ctx as any, {
+            storage: h.storage,
+            lock: h.lock,
+            config: h.config.options,
+            prompts: h.promptStore,
+            logger: h.logger,
+        })
+        assert.ok(warnings.some((warning) => warning.includes("DCP:")))
+    } finally {
+        console.warn = originalWarn
+        await cleanup?.()
+    }
+})
+
+test("wire cleaning hooks pass through empty, foreign, and response bodies", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const hooks = new Map<string, (event: any) => Promise<unknown>>()
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map(),
+        entries: () => [],
+        hooks,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const http = hooks.get("http.response")!
+        assert.ok(http)
+
+        const empty = {
+            request: { url: "https://api.example/v1/responses" },
+            response: new Response(null),
+        }
+        await http(empty)
+        assert.equal(empty.response.body, null)
+
+        const foreign = {
+            request: { url: "https://api.example/v1/chat" },
+            response: new Response("untouched"),
+        }
+        await http(foreign)
+        assert.equal(await foreign.response.text(), "untouched")
+
+        const responses = {
+            request: { url: "https://api.example/v1/responses" },
+            response: new Response('data: {"type":"text-delta"}\n\n', {
+                headers: { "content-type": "text/event-stream" },
+            }),
+        }
+        await http(responses)
+        assert.ok(responses.response instanceof Response)
+        assert.match(await responses.response.text(), /data:/)
+
+        const ws = hooks.get("experimental.ws.receive")!
+        assert.ok(ws)
+        const frame = { frame: "plain-frame" }
+        await ws(frame)
+        assert.equal(frame.frame, "plain-frame")
+    } finally {
+        await cleanup()
+    }
+})
+
+test("out-of-band hooks isolate worker tools and cache the session classification", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_oob_hook_classification"
+    const hooks = new Map<string, (event: any) => Promise<unknown>>()
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                    metadata: { dcpOob: true },
+                },
+            ],
+        ]),
+        entries: () => [],
+        hooks,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const contextHook = hooks.get("context")!
+        assert.ok(contextHook)
+        const event = {
+            sessionID,
+            agent: "build",
+            model: { providerID: "provider", id: "model" },
+            system: [],
+            messages: [],
+            tools: { compress: {}, dcp_oob_read: {} },
+        }
+        const lookupsBefore = h.sessionGets()
+        const first = { ...event, tools: { ...event.tools } }
+        await contextHook(first)
+        assert.deepEqual(Object.keys(first.tools), ["dcp_oob_read"])
+        assert.equal(h.sessionGets(), lookupsBefore + 1)
+        const second = { ...event, tools: { ...event.tools } }
+        await contextHook(second)
+        assert.deepEqual(Object.keys(second.tools), ["dcp_oob_read"])
+        assert.equal(h.sessionGets(), lookupsBefore + 1, "the classification is cached")
+    } finally {
+        await cleanup()
+    }
+})
+
+test("an unknown session falls through out-of-band classification and fails the hook", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const hooks = new Map<string, (event: any) => Promise<unknown>>()
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map(),
+        entries: () => [],
+        hooks,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        await assert.rejects(
+            hooks.get("context")!({
+                sessionID: "ses_missing_cached",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                system: [],
+                messages: [],
+                tools: {},
+            }),
+        )
+    } finally {
+        await cleanup()
+    }
+})
+
+test("the context hook caches native tail messages for later projections", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_v2_native_tail"
+    const entries = [{ id: "u-1", type: "user", text: "hello", time: { created: 1 } }]
+    const native = [
+        { id: "u-1", role: "user", content: [{ type: "text", text: "hello" }] },
+        { id: "local-1", role: "assistant", content: [{ type: "text", text: "native tail" }] },
+    ]
+    const hooks = new Map<string, (event: any) => Promise<unknown>>()
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? entries : []),
+        hooks,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        await hooks.get("context")!({
+            sessionID,
+            agent: "build",
+            model: { providerID: "provider", id: "model" },
+            system: [],
+            messages: native,
+            tools: {},
+        })
+        const snapshot = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        assert.equal(snapshot.canCompress, true)
+    } finally {
+        await cleanup()
+    }
+})
+
+test("the context hook drops the compress tool for a disallowed subagent", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_v2_subagent_hook"
+    const hooks = new Map<string, (event: any) => Promise<unknown>>()
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    parentID: "ses_parent",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+        hooks,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const event = {
+            sessionID,
+            agent: "build",
+            model: { providerID: "provider", id: "model" },
+            system: [],
+            messages: [],
+            tools: { compress: {}, other: {} },
+        }
+        await hooks.get("context")!(event)
+        assert.equal("compress" in event.tools, false)
+        assert.ok("other" in event.tools)
+
+        const toolsless = {
+            sessionID,
+            agent: "build",
+            model: { providerID: "provider", id: "model" },
+            system: [],
+            messages: [],
+            tools: undefined,
+        }
+        await hooks.get("context")!(toolsless)
+        assert.equal(toolsless.tools, undefined)
+
+        const snapshot = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        assert.equal(snapshot.canCompress, false)
+    } finally {
+        await cleanup()
+    }
+})
+
+function askHarness(assertPermission?: (input: any) => Promise<void>) {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_rpc_ask_${Date.now()}`
+    const config = memoryConfig()
+    config.files.set(config.configPath, JSON.stringify({ compress: { permission: "ask" } }))
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "m1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "m2",
+                          type: "assistant",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config,
+        assertPermission,
+    })
+    return { h, sessionID }
+}
+
+async function withAskHarness(
+    assertPermission: ((input: any) => Promise<void>) | undefined,
+    run: (harness: ReturnType<typeof askHarness>) => Promise<void>,
+) {
+    const harness = askHarness(assertPermission)
+    const cleanup = await setup(harness.h.ctx as any, {
+        storage: harness.h.storage,
+        lock: harness.h.lock,
+        config: harness.h.config.options,
+        prompts: harness.h.promptStore,
+        logger: harness.h.logger,
+    })
+    try {
+        await run(harness)
+    } finally {
+        await cleanup()
+    }
+}
+
+const askInput = {
+    topic: "Ask mode",
+    content: [{ startId: "@1@", endId: "@2@", summary: "short summary" }],
+}
+
+const askContext = (sessionID: string) => ({
+    sessionID,
+    agent: "build",
+    messageID: "msg-ask",
+    id: "call-ask" as any,
+    progress: async () => {},
+})
+
+test("ask mode fails closed when the runtime cannot raise the permission prompt", async () => {
+    await withAskHarness(undefined, async ({ h, sessionID }) => {
+        const tool = h.tools.get("compress")
+        assert.ok(tool)
+        await assert.rejects(
+            tool.execute(askInput, askContext(sessionID)),
+            /requires OpenCode 2.0\.29 or newer/,
+        )
+    })
+})
+
+test("ask mode raises the permission prompt with V2 tool fields", async () => {
+    const prompts: any[] = []
+    await withAskHarness(
+        async (input) => {
+            prompts.push(input)
+        },
+        async ({ h, sessionID }) => {
+            const tool = h.tools.get("compress")
+            assert.ok(tool)
+            const result = await tool.execute(askInput, askContext(sessionID))
+            assert.match(result.content, /Compressed 2 messages/)
+            assert.equal(prompts.length, 1)
+            assert.equal(prompts[0].sessionID, sessionID)
+            assert.equal(prompts[0].action, "compress")
+            assert.equal(prompts[0].source.messageID, "msg-ask")
+            assert.equal(prompts[0].source.id, "call-ask")
+        },
+    )
+})
+
+test("an over-limit compress command announces the out-of-band limits", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_over_limit"
+    const config = memoryConfig()
+    config.files.set(config.configPath, JSON.stringify({ compress: { outOfBand: "ask" } }))
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [{ id: "m1", type: "user", text: "word ".repeat(200), time: { created: 1 } }]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        models: [{ providerID: "provider", id: "model", limit: { context: 10 } }],
+        config,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command)
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress" },
+            delivery: "prompt",
+        })
+        assert.ok(
+            h.synthetics.some((text) =>
+                text.includes("Normal compression would send an oversized request"),
+            ),
+        )
+    } finally {
+        await cleanup()
+    }
+})
+
+test("a failing command still reports when the synthetic channel fails", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_failure"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map(),
+        entries: () => [],
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const command = h.commands.get("dcp")
+        assert.ok(command)
+        h.ctx.session.get = async () => {
+            throw "session lookup failed"
+        }
+        h.ctx.session.synthetic = async () => {
+            throw "synthetic failed"
+        }
+        await command.execute({
+            sessionID,
+            prompt: { text: "compress" },
+            delivery: "prompt",
+        })
+    } finally {
+        await cleanup()
+    }
+})
+
+test("a toast notification reaches the V2 client shim", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_toast_notification"
+    const config = memoryConfig()
+    config.files.set(
+        config.configPath,
+        JSON.stringify({ pruneNotification: "minimal", pruneNotificationType: "toast" }),
+    )
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "m1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "m2",
+                          type: "assistant",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const tool = h.tools.get("compress")
+        assert.ok(tool)
+        const result = await tool.execute(askInput, askContext(sessionID))
+        assert.match(result.content, /Compressed 2 messages/)
+    } finally {
+        await cleanup()
+    }
+})
+
+test("the context hook removes compress when the session denies it", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_v2_deny_hook"
+    const hooks = new Map<string, (event: any) => Promise<unknown>>()
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "deny" }],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "deny" }],
+        hooks,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const event = {
+            sessionID,
+            agent: "build",
+            model: { providerID: "provider", id: "model" },
+            system: [],
+            messages: [],
+            tools: { compress: {}, other: {} },
+        }
+        await hooks.get("context")!(event)
+        assert.equal("compress" in event.tools, false)
+        assert.ok("other" in event.tools)
+    } finally {
+        await cleanup()
+    }
+})
+
+function guardHarness(parentID: string | undefined, effect: "allow" | "deny") {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_rpc_guard_${Date.now()}_${effect}`
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    ...(parentID ? { parentID } : {}),
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect }],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect }],
+    })
+    return { h, sessionID }
+}
+
+async function withGuardHarness(
+    parentID: string | undefined,
+    effect: "allow" | "deny",
+    run: (harness: ReturnType<typeof guardHarness>) => Promise<void>,
+) {
+    const harness = guardHarness(parentID, effect)
+    const cleanup = await setup(harness.h.ctx as any, {
+        storage: harness.h.storage,
+        lock: harness.h.lock,
+        config: harness.h.config.options,
+        prompts: harness.h.promptStore,
+        logger: harness.h.logger,
+    })
+    try {
+        await run(harness)
+    } finally {
+        await cleanup()
+    }
+}
+
+test("an in-band compress call is rejected for a disallowed subagent", async () => {
+    await withGuardHarness("ses_parent", "allow", async ({ h, sessionID }) => {
+        const tool = h.tools.get("compress")
+        assert.ok(tool)
+        await assert.rejects(
+            tool.execute(
+                { topic: "Subagent", content: [] },
+                {
+                    sessionID,
+                    agent: "build",
+                    messageID: "msg",
+                    id: "call" as any,
+                    progress: async () => {},
+                },
+            ),
+            /disabled in subagents/,
+        )
+    })
+})
+
+test("an in-band compress call is rejected when the session denies it", async () => {
+    await withGuardHarness(undefined, "deny", async ({ h, sessionID }) => {
+        const tool = h.tools.get("compress")
+        assert.ok(tool)
+        await assert.rejects(
+            tool.execute(
+                { topic: "Denied", content: [] },
+                {
+                    sessionID,
+                    agent: "build",
+                    messageID: "msg",
+                    id: "call" as any,
+                    progress: async () => {},
+                },
+            ),
+            /compression is denied/,
+        )
+    })
 })
