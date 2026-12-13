@@ -4,9 +4,11 @@ import { test } from "node:test"
 
 import {
     NAMED_IMPORT_ALLOWLIST,
+    collectBuiltChunkPaths,
     findMissingChunkImports,
-    getContentHashedChunkSpecifiers,
+    getImportSpecifiers,
     isEntryPoint,
+    isRelativeSpecifier,
     packageLooksCommonJs,
 } from "../scripts/verify-package.mjs"
 
@@ -65,19 +67,66 @@ test("NAMED_IMPORT_ALLOWLIST is explicit and documented", () => {
     }
 })
 
-test("getContentHashedChunkSpecifiers finds static and dynamic chunk imports", () => {
+test("getImportSpecifiers enumerates static, dynamic, bare, and re-export forms", () => {
     const source = [
         'import { a } from "./chunk-ABC123.js";',
-        'export { b } from "../chunk-DEF456.js";',
+        'export { b } from "../chunk-DEF456.mjs";',
         'const lazy = () => import("./chunk-GHI789.js");',
+        'import "./chunk-SIDE.js";',
+        'import type { T } from "./types.js";',
         'import { readFile } from "node:fs/promises";',
-        'import { helper } from "./helpers.js";',
     ].join("\n")
 
-    assert.deepEqual(getContentHashedChunkSpecifiers(source), [
+    assert.deepEqual(getImportSpecifiers(source), [
         "./chunk-ABC123.js",
-        "../chunk-DEF456.js",
+        "../chunk-DEF456.mjs",
         "./chunk-GHI789.js",
+        "./chunk-SIDE.js",
+        "./types.js",
+        "node:fs/promises",
+    ])
+    assert.deepEqual(getImportSpecifiers("const answer = 42"), [])
+})
+
+test("getImportSpecifiers handles minified specifier spellings", () => {
+    const source = [
+        'import{a}from"./chunk-MIN1.js";import"./chunk-MIN2.js";',
+        'export{b}from"../chunk-MIN3.mjs";const c=import("./chunk-MIN4.js")',
+    ].join("")
+
+    assert.deepEqual(getImportSpecifiers(source), [
+        "./chunk-MIN1.js",
+        "./chunk-MIN2.js",
+        "../chunk-MIN3.mjs",
+        "./chunk-MIN4.js",
+    ])
+})
+
+test("isRelativeSpecifier accepts only ./ and ../ specifiers", () => {
+    assert.equal(isRelativeSpecifier("./chunk-ABC123.js"), true)
+    assert.equal(isRelativeSpecifier("../chunk-ABC123.js"), true)
+    assert.equal(isRelativeSpecifier("chunk-ABC123.js"), false)
+    assert.equal(isRelativeSpecifier("vendor/chunk-ABC123.js"), false)
+    assert.equal(isRelativeSpecifier("@scope/chunk-ABC123.js"), false)
+    assert.equal(isRelativeSpecifier("node:fs"), false)
+})
+
+test("collectBuiltChunkPaths derives chunks from the actual build output", () => {
+    const distDir = path.join(PACKAGE_DIR, "dist")
+    const readDir = () => [
+        "index.js",
+        "cli/main.js",
+        "chunk-RZP7GQSX.js",
+        "bundle-RENAMED.mjs",
+        "chunk-RZP7GQSX.js.map",
+        "cli/main.d.ts",
+    ]
+
+    // Entry paths are excluded and only importable runtime modules remain, so a
+    // chunk rename or an extension change is still detected.
+    assert.deepEqual(collectBuiltChunkPaths(distDir, undefined, readDir), [
+        "dist/bundle-RENAMED.mjs",
+        "dist/chunk-RZP7GQSX.js",
     ])
 })
 
@@ -95,9 +144,128 @@ test("findMissingChunkImports reports chunks absent from the packed package", ()
     const existing = new Set([path.join(PACKAGE_DIR, "dist", "chunk-ABC123.js")])
     const exists = (target: string) => existing.has(target)
 
-    assert.deepEqual(findMissingChunkImports(entries, PACKAGE_DIR, exists), [
-        { entry: "dist/cli/main.js", specifier: "../chunk-MISSING.js" },
-    ])
+    assert.deepEqual(
+        findMissingChunkImports(entries, PACKAGE_DIR, {
+            exists,
+            readSource: () => "",
+            chunkPaths: ["dist/chunk-ABC123.js", "dist/chunk-MISSING.js"],
+        }),
+        [{ entry: "dist/cli/main.js", specifier: "../chunk-MISSING.js" }],
+    )
+})
+
+test("findMissingChunkImports reports missing bare side-effect and dynamic imports", () => {
+    const entries = [
+        {
+            relativePath: "dist/index.js",
+            source: 'import "./chunk-SIDE.js";\nconst lazy = () => import("./chunk-LAZY.js");',
+        },
+    ]
+
+    assert.deepEqual(
+        findMissingChunkImports(entries, PACKAGE_DIR, {
+            exists: () => false,
+            chunkPaths: ["dist/chunk-SIDE.js", "dist/chunk-LAZY.js"],
+        }),
+        [
+            { entry: "dist/index.js", specifier: "./chunk-SIDE.js" },
+            { entry: "dist/index.js", specifier: "./chunk-LAZY.js" },
+        ],
+    )
+})
+
+test("findMissingChunkImports detects renamed chunks with a different extension", () => {
+    const entries = [
+        {
+            relativePath: "dist/cli/main.js",
+            source: 'import { run } from "../bundle-RENAMED.mjs";',
+        },
+    ]
+
+    assert.deepEqual(
+        findMissingChunkImports(entries, PACKAGE_DIR, {
+            exists: () => false,
+            chunkPaths: ["dist/bundle-RENAMED.mjs"],
+        }),
+        [{ entry: "dist/cli/main.js", specifier: "../bundle-RENAMED.mjs" }],
+    )
+})
+
+test("findMissingChunkImports follows chunk-to-chunk imports", () => {
+    const chunkA = path.join(PACKAGE_DIR, "dist", "chunk-AAA.js")
+    const sources = new Map([[chunkA, 'import { b } from "./chunk-BBB.js";']])
+    const entries = [
+        {
+            relativePath: "dist/index.js",
+            source: 'import { a } from "./chunk-AAA.js";',
+        },
+        {
+            relativePath: "dist/cli/main.js",
+            source: 'import { a } from "../chunk-AAA.js";',
+        },
+    ]
+
+    assert.deepEqual(
+        findMissingChunkImports(entries, PACKAGE_DIR, {
+            exists: (target: string) => target === chunkA,
+            readSource: (target: string) => sources.get(target) ?? "",
+            chunkPaths: ["dist/chunk-AAA.js", "dist/chunk-BBB.js"],
+        }),
+        [{ entry: "dist/chunk-AAA.js", specifier: "./chunk-BBB.js" }],
+    )
+})
+
+test("findMissingChunkImports never resolves non-relative chunk-like specifiers", () => {
+    const resolved: string[] = []
+    const entries = [
+        {
+            relativePath: "dist/index.js",
+            source: [
+                'import { a } from "vendor/chunk-ABC123.js";',
+                'import { b } from "@scope/chunk-ABC123.js";',
+            ].join("\n"),
+        },
+    ]
+
+    assert.deepEqual(
+        findMissingChunkImports(entries, PACKAGE_DIR, {
+            exists: (target: string) => {
+                resolved.push(target)
+                return false
+            },
+            chunkPaths: ["dist/chunk-ABC123.js"],
+        }),
+        [],
+    )
+    assert.deepEqual(resolved, [])
+})
+
+test("findMissingChunkImports ignores relative imports that are not built chunks", () => {
+    const entries = [
+        {
+            relativePath: "dist/index.js",
+            source: 'import { helper } from "./helpers.js";',
+        },
+    ]
+
+    assert.deepEqual(
+        findMissingChunkImports(entries, PACKAGE_DIR, {
+            exists: () => false,
+            chunkPaths: ["dist/chunk-ABC123.js"],
+        }),
+        [],
+    )
+})
+
+test("findMissingChunkImports defaults to an empty chunk set", () => {
+    const entries = [
+        {
+            relativePath: "dist/index.js",
+            source: 'import "./chunk-ABC123.js";',
+        },
+    ]
+
+    assert.deepEqual(findMissingChunkImports(entries, PACKAGE_DIR, { exists: () => false }), [])
 })
 
 test("findMissingChunkImports rejects chunk imports that escape the package", () => {
@@ -109,9 +277,13 @@ test("findMissingChunkImports rejects chunk imports that escape the package", ()
     ]
     const exists = () => true
 
-    assert.deepEqual(findMissingChunkImports(entries, PACKAGE_DIR, exists), [
-        { entry: "dist/index.js", specifier: "../../chunk-ABC123.js" },
-    ])
+    assert.deepEqual(
+        findMissingChunkImports(entries, PACKAGE_DIR, {
+            exists,
+            chunkPaths: ["chunk-ABC123.js"],
+        }),
+        [{ entry: "dist/index.js", specifier: "../../chunk-ABC123.js" }],
+    )
 })
 
 test("isEntryPoint detects direct execution only", () => {

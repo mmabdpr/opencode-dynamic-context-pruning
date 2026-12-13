@@ -4,6 +4,7 @@ import {
     mkdirSync,
     mkdtempSync,
     readFileSync,
+    readdirSync,
     rmSync,
     statSync,
     symlinkSync,
@@ -78,8 +79,22 @@ export const NAMED_IMPORT_ALLOWLIST = new Map([
 
 const shippedEntries = ["dist/index.js", "dist/cli/main.js"]
 
-const chunkImportPattern = /(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g
-const contentHashedChunkPattern = /(?:^|\/)chunk-[^/"']+\.js$/
+// Matches `from "<specifier>"`, dynamic `import("<specifier>")`, and bare
+// side-effect `import "<specifier>"` forms, including the minified
+// `from"./x.js"` / `import"./x.js"` spellings. tsup/esbuild can emit any of them.
+const importSpecifierPattern = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s*)["']([^"']+)["']/g
+
+// Only `./` and `../` name files inside the package; bare and `node:`
+// specifiers are dependencies and must never be resolved locally.
+const relativeSpecifierPattern = /^\.\.?\//
+
+// Runtime modules the bundler can emit. Sourcemaps and declarations are not
+// importable and are filtered out by extension.
+const BUILT_MODULE_EXTENSIONS = new Set([".js", ".mjs", ".cjs"])
+
+function toPosix(value) {
+    return value.split(path.sep).join("/")
+}
 
 function fail(message) {
     console.error(`package verification failed: ${message}`)
@@ -240,33 +255,92 @@ export function packageLooksCommonJs(pkg) {
 }
 
 /**
- * Collect relative imports (static or dynamic) of content-hashed bundle chunks.
+ * Return every module specifier referenced by a static import or export, a
+ * dynamic import(), or a bare side-effect import.
  */
-export function getContentHashedChunkSpecifiers(source) {
-    return Array.from(source.matchAll(chunkImportPattern), (match) => match[1]).filter(
-        (specifier) => contentHashedChunkPattern.test(specifier),
-    )
+export function getImportSpecifiers(source) {
+    return Array.from(source.matchAll(importSpecifierPattern), (match) => match[1])
 }
 
 /**
- * Return every chunk imported by a shipped entry that is missing from the
- * packed package. Entry paths and specifiers are resolved inside `packageDir`,
- * so an import escaping the package is reported as missing too.
+ * Detect whether a specifier is package-local. Only `./` and `../` resolve
+ * against the importing file's directory.
  */
-export function findMissingChunkImports(entries, packageDir, exists = existsSync) {
+export function isRelativeSpecifier(specifier) {
+    return relativeSpecifierPattern.test(specifier)
+}
+
+function readRecursive(dir) {
+    return readdirSync(dir, { recursive: true })
+}
+
+/**
+ * Derive the bundle chunk paths from the actual build output: every emitted
+ * runtime module that is not a shipped entry is a chunk. Reading the real
+ * output means a chunk rename or extension change cannot silently disable the
+ * packed-tarball gate.
+ */
+export function collectBuiltChunkPaths(
+    distDir,
+    entryPaths = shippedEntries,
+    readDir = readRecursive,
+) {
+    const packageDir = path.dirname(distDir)
+    const entries = new Set(entryPaths.map((entry) => toPosix(entry)))
+    return readDir(distDir)
+        .map((name) => toPosix(path.relative(packageDir, path.join(distDir, name))))
+        .filter((relativePath) => !entries.has(relativePath))
+        .filter((relativePath) => BUILT_MODULE_EXTENSIONS.has(path.extname(relativePath)))
+        .sort()
+}
+
+/**
+ * Return every chunk imported by a shipped entry, or transitively by another
+ * chunk, that is missing from the packed package. Only `./` and `../`
+ * specifiers are resolved, and only against the importing file's directory.
+ * Chunk membership comes from `chunkPaths`, which callers derive from the
+ * actual build output. Entry paths and specifiers are resolved inside
+ * `packageDir`, so an import escaping the package is reported as missing too.
+ */
+export function findMissingChunkImports(entries, packageDir, options = {}) {
+    const {
+        exists = existsSync,
+        readSource = (filePath) => readFileSync(filePath, "utf8"),
+        chunkPaths = [],
+    } = options
+    const chunks = new Set(chunkPaths.map((chunkPath) => toPosix(chunkPath)))
+    const pending = entries.map(({ relativePath, source }) => ({ relativePath, source }))
+    const visited = new Set()
     const missing = []
-    for (const { relativePath, source } of entries) {
-        for (const specifier of getContentHashedChunkSpecifiers(source)) {
-            const target = specifier.startsWith(".")
-                ? path.resolve(packageDir, path.dirname(relativePath), specifier)
-                : path.resolve(packageDir, specifier)
+
+    while (pending.length > 0) {
+        const { relativePath, source } = pending.shift()
+        for (const specifier of getImportSpecifiers(source)) {
+            if (!isRelativeSpecifier(specifier)) continue
+
+            const target = path.resolve(packageDir, path.dirname(relativePath), specifier)
             const insidePackage =
                 target === packageDir || target.startsWith(`${packageDir}${path.sep}`)
-            if (!insidePackage || !exists(target)) {
+            if (!insidePackage) {
                 missing.push({ entry: relativePath, specifier })
+                continue
             }
+
+            const isChunk = chunks.has(toPosix(path.relative(packageDir, target)))
+            if (!exists(target)) {
+                if (isChunk) missing.push({ entry: relativePath, specifier })
+                continue
+            }
+
+            if (!isChunk || visited.has(target)) continue
+            visited.add(target)
+            pending.push({
+                relativePath: toPosix(path.relative(packageDir, target)),
+                source: readSource(target),
+            })
         }
     }
+
     return missing
 }
 
@@ -386,7 +460,10 @@ function assertPackedCliRuns() {
             entrySources.push({ relativePath: entry, source: readFileSync(entryPath, "utf8") })
         }
 
-        const missingChunks = findMissingChunkImports(entrySources, packageDir)
+        const builtChunkPaths = collectBuiltChunkPaths(path.join(root, "dist"))
+        const missingChunks = findMissingChunkImports(entrySources, packageDir, {
+            chunkPaths: builtChunkPaths,
+        })
         if (missingChunks.length > 0) {
             fail(
                 `packed tarball is missing chunks imported by shipped entries: ${missingChunks
