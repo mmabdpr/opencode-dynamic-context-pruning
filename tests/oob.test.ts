@@ -5727,17 +5727,44 @@ function setupFallbackPrompts() {
     }
 }
 
-test("setup constructs its default shared lock when the host injects none", async () => {
-    // The host calls setup without a lock. Constructing the default lock must
-    // stay lazy: registration may not acquire it or touch the filesystem.
+test("setup resolves its shared lock through the injected factory without acquiring it", async () => {
+    // The host supplies no lock instance, so setup resolves the lock through
+    // the injected factory seam. Registration may build that lock but must
+    // never acquire it, persist state, or touch the logger filesystem.
     const harness = setupFallbackContext("/mem/setup-lock")
     const storage = memoryStorage()
+    const logWrites: string[] = []
+    let factoryCalls = 0
+    let acquisitions = 0
+    const fakeLock: OobSessionLock = {
+        directory: "/mem/setup-lock",
+        tryAcquire: async () => {
+            acquisitions += 1
+            throw new Error("registration must not acquire the shared lock")
+        },
+    }
     const cleanup = await setup(harness.ctx as any, {
         storage: storage.storage,
         config: setupFallbackConfig(),
         prompts: setupFallbackPrompts(),
+        createLock: () => {
+            factoryCalls += 1
+            return fakeLock
+        },
+        logger: {
+            env: {},
+            homedir: () => "/mem/setup-home",
+            existsSync: () => false,
+            mkdir: async () => ({}),
+            writeFile: async (path: string) => {
+                logWrites.push(path)
+            },
+        },
     })
     try {
+        assert.equal(factoryCalls, 1, "setup constructs one lock through the injected factory")
+        assert.equal(acquisitions, 0, "registration must not acquire the shared lock")
+        assert.deepEqual(logWrites, [], "registration must not write a log file")
         assert.ok(harness.handlers.compress, "the compress RPC handler is registered")
         assert.ok(harness.tools.has("compress"), "the compress tool is registered")
         assert.deepEqual(storage.writes, [], "registration must not persist state")
