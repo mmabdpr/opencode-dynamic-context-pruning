@@ -67,3 +67,57 @@ export interface SdkClient {
 }
 
 export type SdkClientFactory = (server: ServerInfo) => SdkClient
+
+/** Request accepted by the plugin's `dcp.compress` RPC. */
+export interface CompressRpcRequest {
+    sessionID: string
+    instruction?: string
+    timeoutMinutes?: number
+    dryRun?: boolean
+}
+
+export interface CompressRpcPlan {
+    sessionID: string
+    instruction: string
+    timeoutMinutes: number
+    permission: PermissionAction
+    before: number
+}
+
+export type CompressStopReason = "completed" | "timeout" | "budget" | "no-progress" | "failed"
+
+/** Result returned by the plugin's `dcp.compress` RPC. */
+export interface CompressRpcResult {
+    sessionID: string
+    dryRun: boolean
+    plan?: CompressRpcPlan
+    stopped?: CompressStopReason
+    chunks?: number
+    rounds?: number
+    before?: number
+    after?: number
+    blocks?: number
+    blocksBefore?: number
+    runId?: string
+    childSessionID?: string
+}
+
+export type CompressProgressPhase = "preparing" | "locked"
+
+export type CompressEvent =
+    | { kind: "progress"; phase: CompressProgressPhase; message: string }
+    | { kind: "round"; round: number; runId: string; childSessionID: string }
+
+export type CompressFailureCode = "already-running" | "permission-denied" | "run-failed"
+
+export type CompressOutcome =
+    | { kind: "result"; result: CompressRpcResult }
+    | { kind: "error"; code: CompressFailureCode }
+
+/** Injectable transport so command tests never touch the network. */
+export interface CompressTransport {
+    compress(
+        request: CompressRpcRequest,
+        onEvent?: (event: CompressEvent) => void,
+    ): Promise<CompressOutcome>
+}
