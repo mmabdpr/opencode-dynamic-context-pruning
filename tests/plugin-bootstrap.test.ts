@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test, { mock } from "node:test"
 import opencodeDcp, { createServer } from "../index"
 import type { PluginConfig } from "../lib/config"
+import { setCommandStorageDefault } from "../lib/hooks"
 import { Logger } from "../lib/logger"
 import { PromptStore } from "../lib/prompts/store"
 import type { StorageIo, StorageOptions } from "../lib/state"
@@ -270,42 +271,59 @@ test("the legacy V1 server command path fails closed for out-of-band compression
     const config = buildConfig({
         compress: { ...buildConfig().compress, mode: "range", permission: "allow" },
     })
-    const memory = memoryStorageIo()
-    const h = buildServer(config, {
-        storageOptions: {
-            baseDir: "/mem/state",
-            defaultIo: memory.io,
-            now: () => 1,
-        },
+    // The fallback is the in-memory default the pre-seam factory would use when
+    // it ignores the forwarded adapter. Installing it means an adapter-forwarding
+    // regression fails on the fallback counter here without ever probing the real
+    // data directory.
+    const fallback = memoryStorageIo()
+    setCommandStorageDefault({
+        baseDir: "/mem/fallback",
+        defaultIo: fallback.io,
+        now: () => 1,
     })
-    const ctx = fakeContext()
-    ctx.client = {
-        session: {
-            messages: async () => ({ data: [] }),
-        },
-    }
-    const hooks: any = await h.server(ctx)
-
-    // The V1 server factory has no V2 command host to delegate to. This is the
-    // documented removal: /dcp-compress --oob through the legacy ./server
-    // subpath rejects instead of silently doing nothing.
-    await assert.rejects(
-        hooks["command.execute.before"](
-            {
-                command: "dcp-compress",
-                sessionID: "session-v1-oob",
-                arguments: "--oob keep auth decisions",
+    const forwarded = memoryStorageIo()
+    try {
+        const h = buildServer(config, {
+            storageOptions: {
+                baseDir: "/mem/state",
+                defaultIo: forwarded.io,
+                now: () => 1,
             },
-            { parts: [] },
-        ),
-        /Out-of-band compression is not available/,
-    )
+        })
+        const ctx = fakeContext()
+        ctx.client = {
+            session: {
+                messages: async () => ({ data: [] }),
+            },
+        }
+        const hooks: any = await h.server(ctx)
 
-    // The injected adapter is the only storage surface touched: session
-    // initialization checked the in-memory base directory, never the real
-    // OpenCode data directory, and the rejected command wrote nothing.
-    assert.deepEqual(memory.checked, ["/mem/state/session-v1-oob.json"])
-    assert.equal(memory.files.size, 0)
+        // The V1 server factory has no V2 command host to delegate to. This is the
+        // documented removal: /dcp-compress --oob through the legacy ./server
+        // subpath rejects instead of silently doing nothing.
+        await assert.rejects(
+            hooks["command.execute.before"](
+                {
+                    command: "dcp-compress",
+                    sessionID: "session-v1-oob",
+                    arguments: "--oob keep auth decisions",
+                },
+                { parts: [] },
+            ),
+            /Out-of-band compression is not available/,
+        )
+
+        // The forwarded adapter is the only storage surface touched: session
+        // initialization checked the in-memory base directory, never the real
+        // OpenCode data directory, and the rejected command wrote nothing.
+        assert.deepEqual(forwarded.checked, ["/mem/state/session-v1-oob.json"])
+        assert.equal(forwarded.files.size, 0)
+        // Explicit forwarding must win over the installed fallback.
+        assert.deepEqual(fallback.checked, [])
+        assert.equal(fallback.files.size, 0)
+    } finally {
+        setCommandStorageDefault(undefined)
+    }
 })
 
 test("bootstrap wires the range-mode compress tool with range arguments", async () => {

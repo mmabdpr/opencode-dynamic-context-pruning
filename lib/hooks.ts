@@ -244,6 +244,20 @@ export function requireManualTriggerPrompt(prompt: string | null): string {
     return prompt
 }
 
+/**
+ * Default storage adapter for the legacy command path. The legacy host has no
+ * V2 setup context to carry storage, so the command path falls back here when
+ * no adapter is threaded through; production leaves it unset and persistence
+ * resolves its Node adapter. Tests install an in-memory adapter so a dropped
+ * adapter forwarding still fails on the fallback counter instead of probing
+ * the real data directory.
+ */
+let commandStorageDefault: StorageOptions | undefined
+
+export function setCommandStorageDefault(options: StorageOptions | undefined): void {
+    commandStorageDefault = options
+}
+
 export function createCommandExecuteHandler(
     client: any,
     state: SessionState,
@@ -263,6 +277,7 @@ export function createCommandExecuteHandler(
         }
 
         if (input.command === "dcp" || input.command === "dcp-compress") {
+            const effectiveStorage = storage ?? commandStorageDefault
             const messagesResponse = await client.session.messages({
                 path: { id: input.sessionID },
             })
@@ -275,7 +290,7 @@ export function createCommandExecuteHandler(
                 logger,
                 messages,
                 config.manualMode.enabled,
-                storage,
+                effectiveStorage,
             )
 
             syncCompressPermissionState(state, config, hostPermissions, messages)
@@ -301,7 +316,7 @@ export function createCommandExecuteHandler(
                 logger,
                 sessionId: input.sessionID,
                 messages,
-                storage,
+                storage: effectiveStorage,
             }
 
             if (subcommand === "context") {
