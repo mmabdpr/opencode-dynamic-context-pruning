@@ -14,7 +14,6 @@ import {
     ensureSessionInitialized,
     checkSession,
     loadSessionStateResult,
-    persistedStateToken,
     PersistedBaselineChangedError,
     saveSessionState,
     sessionStateOutranks,
@@ -240,10 +239,17 @@ function assertStagedPublication(
 }
 
 /**
- * Persist a staged projection only after the publication fence still allows
- * it. The check and the save run inside the same critical section, so a
- * loader that resolves after its run ended (or whose projection is outranked
- * by the live cache) performs no disk write at all.
+ * Persist a staged projection's migration only after the publication fence
+ * still allows it. The fence is asserted first, so a revoked or outranked
+ * loader hands nothing to the save callback.
+ *
+ * The save callback itself is a guarded read-modify-write: it re-reads the
+ * session record while holding the per-file publication guard and refuses
+ * (typed PersistedBaselineChangedError, no write) unless that record still
+ * carries the baseline token captured by the staged read. Asserting the fence
+ * and running the save are separate steps; the atomicity that matters is the
+ * baseline revalidation and the write it gates sharing one publication-guard
+ * section, so no concurrent publisher can commit between them (R-0009).
  */
 export async function persistStagedSessionState(
     sessions: Map<string, SessionState>,
@@ -557,14 +563,6 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         deferSave?: (task: () => Promise<void>) => void,
     ) {
         const messages = mergeContextMessages(fullContext.get(sessionID), history(entries, session))
-        // Capture the exact persisted baseline this projection is built from.
-        // A migration save revalidates it under the publication guard, so an
-        // in-band commit that lands while the migration awaits the parent is
-        // never overwritten by the stale projection (R-0009).
-        const baseline = await loadSessionStateResult(sessionID, logger, storage)
-        if (baseline.kind === "failed") {
-            throw new OobPublicationBlockedError("validation-failed")
-        }
         const staged = await stageSessionState(
             client,
             sessionID,
@@ -586,16 +584,17 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         if (cached) {
             carryVolatileSessionState(state, cached)
         }
+        // The staged read's own baseline token is the only baseline this save
+        // validates. saveSessionState re-reads the record under the per-file
+        // publication guard and refuses if it moved, so a concurrent non-OOB
+        // publisher that committed during the migration wins instead of being
+        // overwritten by the projection staged before it (R-0009).
         await persistStagedSessionState(sessions, sessionID, staged, fence, async () => {
             try {
                 await saveSessionState(state, logger, undefined, {
                     ...storage,
                     throwOnError: true,
-                    expectedPersistedBaseline: {
-                        token: persistedStateToken(
-                            baseline.kind === "loaded" ? baseline.state : null,
-                        ),
-                    },
+                    expectedPersistedBaseline: { token: staged.baselineToken },
                 })
             } catch (error) {
                 if (error instanceof PersistedBaselineChangedError) {
@@ -701,13 +700,18 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
      * record before the write-capable loader can look up an agent or persist
      * migrated/compaction state. This closes the window where a target moves or
      * revokes permission between the preflight plan and the write-capable load.
+     *
+     * The publication fence is a required argument, not an optional overlay:
+     * every write-capable load must name the ownership token that guards its
+     * save and cache publication, so a future caller cannot publish unfenced.
      * Snapshot and manual keep using the shared loader unchanged.
      */
     async function loadCompressionTarget(
         sessionID: string,
-        agentID?: string,
-        reload = false,
-        storageOverride?: StorageOptions,
+        agentID: string | undefined,
+        reload: boolean,
+        storageOverride: StorageOptions | undefined,
+        fence: CompressionLoadFence,
         expected?: CompressionTargetExpectation,
         deferSave?: (task: () => Promise<void>) => void,
     ) {
@@ -732,22 +736,19 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 throw new OobPermissionDeniedError("subagent")
             }
         }
-        // Every compression load stages off-cache: the storage override
-        // carries the run's cancellation signal and ownership fence, and the
-        // staged state replaces the cache only after both still hold.
-        return loadResolved(
-            sessionID,
-            session,
-            entries,
-            agent,
-            reload,
-            storageOverride,
-            deferSave,
-            {
-                signal: storageOverride?.signal,
-                assertOwnership: storageOverride?.assertOwnership,
-            },
-        )
+        // The fence is the single source of the run's cancellation signal and
+        // ownership assertion: storage writes cannot be handed a weaker fence
+        // than the one that guards publication. Callers pass the session's
+        // storage, so composing it with the fence keeps one adapter for the
+        // entire write-capable load.
+        const storage: StorageOptions = {
+            ...storageOverride,
+            signal: fence.signal,
+            assertOwnership: fence.assertOwnership,
+        }
+        // Every compression load stages off-cache and replaces the cache only
+        // after the fence still holds.
+        return loadResolved(sessionID, session, entries, agent, reload, storage, deferSave, fence)
     }
 
     function compressPermissionFor(
@@ -1041,8 +1042,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     sessionID,
                     undefined,
                     false,
+                    options.storage,
                     {
-                        ...options.storage,
                         signal: loadOptions?.signal,
                         assertOwnership: loadOptions?.assertOwnership,
                     },
@@ -1625,8 +1626,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     sessionID,
                     undefined,
                     true,
+                    options.storage,
                     {
-                        ...options.storage,
                         signal: loadOptions.signal,
                         assertOwnership: loadOptions.assertOwnership,
                     },

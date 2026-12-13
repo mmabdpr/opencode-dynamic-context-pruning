@@ -36,6 +36,7 @@ import {
     carryVolatileSessionState,
     checkSession,
     createSessionState,
+    ensureSessionInitialized,
     type SessionState,
     type StorageIo,
     type StorageOptions,
@@ -2715,10 +2716,13 @@ test("a staged migration refuses to overwrite a baseline committed while it awai
             await new Promise((resolve) => setImmediate(resolve))
         }
 
-        // Another process commits in-band state while the migration awaits the
-        // parent. Its record must survive, and the stale migration must be
-        // refused instead of overwriting it.
-        const committed = persisted(777, { "in-band-tool": 1 })
+        // Another process commits in-band state (toggling manual mode on)
+        // while the migration awaits the parent. Its record must survive, and
+        // the stale migration must be refused instead of overwriting it.
+        const committed = JSON.stringify({
+            ...JSON.parse(persisted(777, { "in-band-tool": 1 })),
+            manualMode: true,
+        })
         memory.files.set(stateFile, committed)
         const writesBefore = memory.writes.length
         releaseLoad()
@@ -2727,10 +2731,139 @@ test("a staged migration refuses to overwrite a baseline committed while it awai
         assert.equal(failureType(output), "runFailed", JSON.stringify(output))
         assert.equal(h.created.length, 0, "a refused migration must not start a worker")
         assert.equal(memory.files.get(stateFile), committed, "the in-band commit must survive")
+        assert.equal(
+            (JSON.parse(memory.files.get(stateFile)!) as { manualMode?: boolean }).manualMode,
+            true,
+            "the concurrent manual-mode toggle must not be replaced by the staged projection",
+        )
         assert.equal(memory.writes.length, writesBefore, "the stale migration must not write")
     } finally {
         await cleanup()
     }
+})
+
+test("the shared loader revalidates its fork-migration baseline under the guard", async () => {
+    const sessionID = "ses_shared_migration_guard"
+    const parentID = "ses_shared_migration_guard_parent"
+    const stateFile = join("/mem/dcp", `${sessionID}.json`)
+    const memory = memoryStorage()
+    const persisted = (
+        totalPruneTokens: number,
+        tools: Record<string, number>,
+        byMessageId: Record<
+            string,
+            { tokenCount: number; allBlockIds: number[]; activeBlockIds: number[] }
+        > = {},
+        manualMode = false,
+    ) =>
+        JSON.stringify({
+            manualMode,
+            prune: {
+                tools,
+                messages: {
+                    byMessageId,
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: [],
+            },
+            stats: { pruneTokenCounter: 0, totalPruneTokens },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        })
+    // The fork has no committed state of its own, so initialization migrates
+    // the parent's committed prune state.
+    memory.files.set(stateFile, persisted(0, {}))
+    memory.files.set(
+        join("/mem/dcp", `${parentID}.json`),
+        persisted(
+            5,
+            { "parent-tool": 1 },
+            { "u-1": { tokenCount: 1, allBlockIds: [], activeBlockIds: [] } },
+        ),
+    )
+    const messages = [
+        {
+            info: { id: "u-1", role: "user", time: { created: 1 }, sessionID },
+            parts: [{ type: "tool", callID: "parent-tool" }],
+        },
+        { info: { id: "a-1", role: "assistant", time: { created: 2 }, sessionID }, parts: [] },
+    ] as WithParts[]
+    // A concurrent non-OOB process toggles manual mode on while the migration
+    // is still resolving the parent prefix, after the baseline read.
+    const committed = persisted(777, { "in-band-tool": 1 }, {}, true)
+    const client = {
+        session: {
+            get: async ({ path }: { path: { id: string } }) => ({
+                data:
+                    path.id === sessionID
+                        ? { id: sessionID, fork: { sessionID: parentID } }
+                        : { id: parentID },
+            }),
+            messages: async () => {
+                memory.files.set(stateFile, committed)
+                return { data: messages }
+            },
+        },
+    }
+    const state = createSessionState("compact")
+
+    await ensureSessionInitialized(
+        client,
+        state,
+        sessionID,
+        new Logger(false, memoryLogger()),
+        messages,
+        false,
+        memory.storage,
+    )
+
+    // The migration still populates the in-memory projection ...
+    assert.equal(state.prune.tools.get("parent-tool"), 1)
+    // ... but the guarded save sees the concurrent commit and refuses it.
+    assert.equal(memory.writes.length, 0, "a stale migration must not write")
+    assert.equal(memory.files.get(stateFile), committed, "the concurrent commit must survive")
+    assert.equal(
+        (JSON.parse(memory.files.get(stateFile)!) as { manualMode?: boolean }).manualMode,
+        true,
+        "the concurrent manual-mode toggle must survive the refused migration",
+    )
+})
+
+test("the shared loader refuses to initialize over an unreadable record", async () => {
+    const sessionID = "ses_shared_unreadable"
+    const memory = memoryStorage()
+    const io = memory.storage.io!
+    const read = io.readFile.bind(io)
+    io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
+        if (args[0] === join("/mem/dcp", `${sessionID}.json`)) {
+            throw new Error("EIO: transient read failure")
+        }
+        return read(...args)
+    }
+    const state = createSessionState("compact")
+
+    await ensureSessionInitialized(
+        { session: { get: async () => ({ data: { id: sessionID } }) } },
+        state,
+        sessionID,
+        new Logger(false, memoryLogger()),
+        [],
+        false,
+        memory.storage,
+    )
+
+    // An unreadable record is not an empty one: initialization applies no
+    // persisted state and never writes over the record it could not read.
+    assert.equal(state.sessionId, sessionID)
+    assert.equal(state.prune.tools.size, 0)
+    assert.equal(memory.writes.length, 0)
 })
 
 test("publishStagedSessionState revokes a loader whose token expired", () => {
@@ -2822,7 +2955,7 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
         persistStagedSessionState(
             sessions,
             sessionID,
-            { state: staged, needsSave: true },
+            { state: staged, baselineToken: null, needsSave: true },
             { signal: expired.signal },
             persist,
         ),
@@ -2834,7 +2967,7 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
         persistStagedSessionState(
             sessions,
             sessionID,
-            { state: staged, needsSave: true },
+            { state: staged, baselineToken: null, needsSave: true },
             {
                 assertOwnership: () => {
                     throw new OobWriteRevokedError()
@@ -2852,7 +2985,7 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
         persistStagedSessionState(
             sessions,
             sessionID,
-            { state: staged, needsSave: true },
+            { state: staged, baselineToken: null, needsSave: true },
             {},
             persist,
         ),
@@ -2867,7 +3000,7 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
     await persistStagedSessionState(
         sessions,
         sessionID,
-        { state: fresh, needsSave: false },
+        { state: fresh, baselineToken: null, needsSave: false },
         {},
         persist,
     )
@@ -2877,7 +3010,7 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
     await persistStagedSessionState(
         sessions,
         sessionID,
-        { state: fresh, needsSave: true },
+        { state: fresh, baselineToken: null, needsSave: true },
         {},
         persist,
     )
@@ -3460,10 +3593,11 @@ test("an unreadable staging read after the baseline read fails closed before any
         io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
             if (args[0] === stateFile) {
                 stateReads += 1
-                // The write load's own baseline read succeeds; the staging
-                // read that follows must fail closed instead of staging empty.
-                if (stateReads >= 4) {
-                    throw new Error("EIO: staging read failure")
+                // The two plan reads and the first staged read succeed; a later
+                // staged read (cleanup validation) must fail closed instead of
+                // staging an empty projection over the committed prune state.
+                if (stateReads >= 5) {
+                    throw new Error("EIO: staged read failure")
                 }
             }
             return read(...args)
@@ -3476,8 +3610,11 @@ test("an unreadable staging read after the baseline read fails closed before any
             rpcCallContext(),
         )) as CompressResult
         assert.equal(failureType(output), "runFailed", JSON.stringify(output))
-        assert.equal(stateReads, 4, "the pre-read must succeed before the staging read fails")
-        assert.equal(h.created.length, 0, "a failed staging read must not start a worker")
+        assert.ok(
+            stateReads >= 5,
+            "the first staged read must succeed before the later staged read fails",
+        )
+        assert.equal(h.created.length, 0, "a failed staged read must not start a worker")
         assert.equal(memory.writes.length, writesBefore)
         assert.equal(memory.files.get(stateFile), persistedState)
     } finally {
