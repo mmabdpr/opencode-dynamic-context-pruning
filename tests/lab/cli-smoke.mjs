@@ -30,7 +30,12 @@
  *   DCP_SMOKE_ROOT          isolated root (default: /lab/cli-smoke)
  *   DCP_SMOKE_TOKEN         local server Basic-auth password
  *   DCP_SMOKE_HOLD_MS       first OOB response delay / lock hold (default 15000)
+ *   DCP_SMOKE_SELFTEST=1    run only the mock-provider response self-test and exit
+ *                           (no server, CLI, or plugin requirement; no hold sleep)
  *   DCP_SMOKE_KEEP=1        keep the isolated root for inspection
+ *
+ * All inherited OPENCODE_* variables are scrubbed from the server and CLI
+ * environment so a developer's real OpenCode config cannot change the outcome.
  */
 
 import assert from "node:assert/strict"
@@ -40,6 +45,7 @@ import { createServer } from "node:http"
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
+const selftest = process.env.DCP_SMOKE_SELFTEST === "1"
 const binary = process.env.DCP_SMOKE_OPENCODE_BIN || "opencode2"
 const cli = process.env.DCP_SMOKE_CLI
 const plugin = process.env.DCP_SMOKE_PLUGIN
@@ -47,8 +53,10 @@ const root = process.env.DCP_SMOKE_ROOT || "/lab/cli-smoke"
 const token = process.env.DCP_SMOKE_TOKEN || "dcp-cli-smoke"
 const holdMs = Number(process.env.DCP_SMOKE_HOLD_MS ?? 15000)
 const keep = process.env.DCP_SMOKE_KEEP === "1"
-assert.ok(cli, "DCP_SMOKE_CLI must point at dist/cli/main.js")
-assert.ok(plugin, "DCP_SMOKE_PLUGIN must point at the installed DCP package")
+if (!selftest) {
+    assert.ok(cli, "DCP_SMOKE_CLI must point at dist/cli/main.js")
+    assert.ok(plugin, "DCP_SMOKE_PLUGIN must point at the installed DCP package")
+}
 
 const project = join(root, "project")
 const home = join(root, "home")
@@ -231,7 +239,8 @@ async function respond(input, tools) {
         if (!delayed) {
             delayed = true
             // Hold the lock long enough for the contender CLI to reach the RPC.
-            await sleep(holdMs)
+            // The self-test only exercises the script and must not sleep.
+            if (!selftest) await sleep(holdMs)
         }
         return events(undefined, { name: "dcp_oob_overview", arguments: {} })
     }
@@ -276,7 +285,7 @@ async function respond(input, tools) {
     return events("DCP-OOB: DONE")
 }
 
-if (process.env.DCP_SMOKE_SELFTEST === "1") {
+if (selftest) {
     const tools = [{ name: "dcp_oob_overview" }]
     const outputItem = (list) =>
         list.find(
@@ -399,6 +408,14 @@ function run(file, args, options) {
     }
 }
 
+function isolatedEnv(overrides) {
+    const env = {}
+    for (const [key, value] of Object.entries(process.env)) {
+        if (!key.startsWith("OPENCODE_")) env[key] = value
+    }
+    return { ...env, ...overrides }
+}
+
 let serverProcess
 let first
 let second
@@ -433,8 +450,7 @@ try {
         pruneNotification: "off",
     })
 
-    const env = {
-        ...process.env,
+    const env = isolatedEnv({
         HOME: home,
         PWD: project,
         XDG_CONFIG_HOME: join(home, "config"),
@@ -446,7 +462,7 @@ try {
         OPENCODE_SERVER_USERNAME: "opencode",
         OPENCODE_LOG_LEVEL: "INFO",
         LAB_API_KEY: "lab",
-    }
+    })
 
     serverProcess = run(binary, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
         cwd: project,

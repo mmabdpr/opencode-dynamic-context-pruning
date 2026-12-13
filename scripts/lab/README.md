@@ -31,6 +31,11 @@ npm run build
 node --import tsx tests/lab/cli-fixture.mjs
 ```
 
+The fixture holds its lock until the contender has been driven and asserted, so
+the "one lock during, none after" checks cannot race a fixed timeout. Set
+`DCP_FIXTURE_HOLD_MS=<ms>` only to add a minimum hold for manual inspection
+(default `0`); it never shortens the wait for the contender.
+
 Expected tail:
 
 ```json
@@ -50,15 +55,16 @@ Build the pinned V2 image once (same Dockerfile used by `scripts/lab.mjs`):
 docker build -t dcp-lab:2.0.4 tests/lab
 ```
 
-Then run the orchestrator. It rebuilds DCP, packs it, installs the tarball in
-the container, and starts `opencode2 serve` with an isolated data dir:
+Then run the orchestrator. It checks its prerequisites, rebuilds DCP, packs it,
+installs the tarball in the container, and starts `opencode2 serve` with an
+isolated data dir:
 
 ```sh
 node scripts/lab/cli-smoke.mjs
 ```
 
 Pass `--built` to reuse an existing `dist/`, `--keep` to retain the temporary
-artifacts, or `--image TAG` for another lab image.
+artifacts even on success, or `--image TAG` for another lab image.
 
 Container command executed by the orchestrator (for auditability):
 
@@ -81,6 +87,58 @@ DCP_SMOKE_OPENCODE_BIN=/absolute/path/to/opencode2 \
   node scripts/lab/cli-smoke.mjs --host
 ```
 
+## Self-test (no prerequisites)
+
+The runner has a script-only self-test that exercises the mock provider's
+turn-by-turn response script without starting a server or spawning the CLI. It
+needs no Docker, no binary, and no `DCP_SMOKE_CLI`/`DCP_SMOKE_PLUGIN`, and it
+does not sleep:
+
+```sh
+DCP_SMOKE_SELFTEST=1 node tests/lab/cli-smoke.mjs
+```
+
+Expected output (single JSON object, exit `0`):
+
+```json
+{
+    "selfTest": true,
+    "tools": ["dcp_oob_overview", "dcp_oob_read", "dcp_oob_compress"],
+    "text": "Compressed the disposable smoke context.\nDCP-OOB: DONE"
+}
+```
+
+## Prerequisites and exit 2 (SKIPPED)
+
+Prerequisites are checked **before** any build, so a missing prerequisite never
+wastes a build. On a missing prerequisite the orchestrator prints a precise
+`SKIPPED: …` line to stderr and exits `2`; it is a skip, not a failure.
+
+```sh
+# No Docker daemon:
+$ node scripts/lab/cli-smoke.mjs
+$ echo $?
+2
+
+# Host mode without a binary:
+$ node scripts/lab/cli-smoke.mjs --host
+$ echo $?
+2
+
+# Host mode with a nonexistent absolute binary:
+$ DCP_SMOKE_OPENCODE_BIN=/nope/opencode2 node scripts/lab/cli-smoke.mjs --host
+$ echo $?
+2
+```
+
+A missing Docker image is the same skip:
+
+```sh
+docker rmi dcp-lab:2.0.4   # if present
+node scripts/lab/cli-smoke.mjs
+# SKIPPED: Docker image dcp-lab:2.0.4 is missing. Build it with: docker build -t dcp-lab:2.0.4 tests/lab
+```
+
 ## Expected result
 
 `tests/lab/cli-smoke.mjs` prints one JSON object with, among others:
@@ -99,19 +157,28 @@ DCP_SMOKE_OPENCODE_BIN=/absolute/path/to/opencode2 \
 ```
 
 The isolated root is removed on success. Set `DCP_SMOKE_KEEP=1` (or `--keep`) to
-keep it for inspection. On failure the root is always kept and printed.
+keep it for inspection. On failure the root is always kept and its exact path is
+printed, whether the run used Docker or the host path.
 
 ## Environment
 
-| Variable                 | Meaning                                             |
-| ------------------------ | --------------------------------------------------- |
-| `DCP_SMOKE_OPENCODE_BIN` | OpenCode 2 binary (host path)                       |
-| `DCP_SMOKE_CLI`          | built thin CLI entry (`dist/cli/main.js`)           |
-| `DCP_SMOKE_PLUGIN`       | installed plugin package directory                  |
-| `DCP_SMOKE_ROOT`         | isolated root (default `/lab/cli-smoke`)            |
-| `DCP_SMOKE_TOKEN`        | local server Basic-auth password                    |
-| `DCP_SMOKE_HOLD_MS`      | first OOB response delay / lock hold (default 15 s) |
-| `DCP_SMOKE_KEEP`         | `1` keeps the isolated root                         |
+| Variable                 | Meaning                                                                |
+| ------------------------ | ---------------------------------------------------------------------- |
+| `DCP_SMOKE_OPENCODE_BIN` | OpenCode 2 binary (host path)                                          |
+| `DCP_SMOKE_CLI`          | built thin CLI entry (`dist/cli/main.js`)                              |
+| `DCP_SMOKE_PLUGIN`       | installed plugin package directory                                     |
+| `DCP_SMOKE_ROOT`         | isolated root (default `/lab/cli-smoke`)                               |
+| `DCP_SMOKE_TOKEN`        | local server Basic-auth password                                       |
+| `DCP_SMOKE_HOLD_MS`      | live first OOB response delay / lock hold (default 15 s)               |
+| `DCP_SMOKE_SELFTEST`     | `1` runs only the response-script self-test and exits                  |
+| `DCP_SMOKE_KEEP`         | `1` keeps the isolated root                                            |
+| `DCP_FIXTURE_HOLD_MS`    | fixture minimum lock hold in ms (default `0`; never shortens the wait) |
+| `DCP_FIXTURE_KEEP`       | `1` keeps the fixture directory                                        |
+
+Both runners scrub every inherited `OPENCODE_*` variable and give the spawned
+CLI an explicit isolated `OPENCODE_CONFIG_DIR`, so a developer's real OpenCode
+configuration cannot change the result. In particular the self-test requires
+neither `DCP_SMOKE_CLI` nor `DCP_SMOKE_PLUGIN`.
 
 ## Known environment block
 
@@ -122,5 +189,6 @@ The repository worker that added this harness runs with:
 - Fleet policy forbidding the worker itself from invoking the OpenCode CLI.
 
 The live runner above is therefore committed but was **not executed** in that
-environment. The offline fixture was executed and passes; it is clearly labeled
+environment. The self-test (`DCP_SMOKE_SELFTEST=1 node tests/lab/cli-smoke.mjs`)
+and the offline fixture were executed and pass; the fixture is clearly labeled
 and does not claim to prove real-server compression.

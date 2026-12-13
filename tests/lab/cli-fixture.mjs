@@ -23,17 +23,19 @@
  *   node --import tsx tests/lab/cli-fixture.mjs
  *
  * Environment:
- *   DCP_FIXTURE_HOLD_MS   lock hold window in ms (default 3000)
+ *   DCP_FIXTURE_HOLD_MS   optional minimum lock hold in ms (default 0). The
+ *                         winner always waits for the contender to finish, so
+ *                         this only adds a lower bound for manual inspection.
  *   DCP_FIXTURE_KEEP=1    keep the temporary directory for inspection
  */
 
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { createServer } from "node:http"
-import { mkdtemp, mkdir, readFile, readdir, rm, stat } from "node:fs/promises"
+import { mkdtemp, mkdir, readdir, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { fileURLToPath } from "node:url"
 import { createOobSessionLock } from "../../lib/compress/oob-lock.ts"
 import { createCompressRpcHandler } from "../../lib/v2/compress-rpc.ts"
 import { createSessionState } from "../../lib/state/state.ts"
@@ -41,15 +43,23 @@ import { createSessionState } from "../../lib/state/state.ts"
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
 const cli = join(repo, "dist/cli/main.js")
 const sessionID = "ses_fixture"
-const holdMs = Number(process.env.DCP_FIXTURE_HOLD_MS ?? 3000)
+const holdMs = Number(process.env.DCP_FIXTURE_HOLD_MS ?? 0)
 const keep = process.env.DCP_FIXTURE_KEEP === "1"
 
 const root = await mkdtemp(join(tmpdir(), "dcp-cli-fixture-"))
 const project = join(root, "project")
 const data = join(root, "data")
+const configDir = join(root, "config/opencode")
 const locks = join(data, "opencode/storage/plugin/dcp/locks")
 const lockName = `${encodeURIComponent(sessionID)}.lock`
 const lockPath = join(locks, lockName)
+
+// The worker holds the lock until the test has driven the contender, so the
+// "one lock during, none after" assertions cannot race a fixed timeout.
+let releaseWinner
+const contenderDriven = new Promise((resolve) => {
+    releaseWinner = resolve
+})
 
 const entries = [
     {
@@ -108,7 +118,10 @@ const handler = createCompressRpcHandler({
     load: target,
     lock,
     run: async () => {
-        await new Promise((done) => setTimeout(done, holdMs))
+        const started = Date.now()
+        await contenderDriven
+        const remaining = holdMs - (Date.now() - started)
+        if (remaining > 0) await new Promise((done) => setTimeout(done, remaining))
         return {
             chunks: 1,
             rounds: 1,
@@ -193,18 +206,26 @@ const server = createServer(async (request, response) => {
     }
 })
 
+function isolatedEnv(overrides) {
+    const env = {}
+    for (const [key, value] of Object.entries(process.env)) {
+        if (!key.startsWith("OPENCODE_")) env[key] = value
+    }
+    return { ...env, ...overrides }
+}
+
 function runCli(args) {
     const child = spawn(process.execPath, [cli, ...args], {
         cwd: project,
-        env: {
-            ...process.env,
+        env: isolatedEnv({
             HOME: root,
             PWD: project,
             XDG_CONFIG_HOME: join(root, "config"),
             XDG_DATA_HOME: data,
             XDG_STATE_HOME: join(root, "state"),
             XDG_CACHE_HOME: join(root, "cache"),
-        },
+            OPENCODE_CONFIG_DIR: configDir,
+        }),
         stdio: ["ignore", "pipe", "pipe"],
     })
     let stdout = ""
@@ -247,6 +268,7 @@ try {
     )
     await mkdir(project, { recursive: true })
     await mkdir(data, { recursive: true })
+    await mkdir(configDir, { recursive: true })
     await new Promise((done) => server.listen(0, "127.0.0.1", done))
     const url = `http://127.0.0.1:${server.address().port}`
 
@@ -279,6 +301,9 @@ try {
     )
     assert.equal((await stat(lockPath)).ino, winnerInode, "the winner's lock inode changed")
 
+    // All contender assertions are done; only now may the winner finish.
+    releaseWinner()
+
     const winner = await first.done
     assert.equal(winner.code, 0, `winner exit code was ${winner.code}: ${winner.stderr}`)
     const result = JSON.parse(winner.stdout)
@@ -304,6 +329,7 @@ try {
     )
     success = true
 } finally {
+    releaseWinner()
     for (const run of [first, second]) {
         if (run) {
             try {
