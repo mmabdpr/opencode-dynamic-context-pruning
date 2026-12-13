@@ -3221,8 +3221,6 @@ test("the compression loader reloads persisted state under the acquired lock", a
         assert.equal(output.stopped, "completed")
         assert.ok(reads.length > 0)
         assert.ok(readsAfterLock > 0, "the handler must read persisted state under the lock")
-        console.error("DEBUG_FILES", JSON.stringify([...memory.files.entries()], null, 1))
-        console.error("DEBUG_WRITES", JSON.stringify(memory.writes))
         const stored = JSON.parse(memory.files.get(stateFile)!) as { manualMode: boolean }
         assert.equal(stored.manualMode, true)
     } finally {
