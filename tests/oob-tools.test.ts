@@ -1160,6 +1160,7 @@ test("a lock takeover observed alongside the deadline reports the takeover, not 
     const state = harness.target.state
     const childID = "child-takeover-deadline"
     const interrupts: string[] = []
+    const notices: string[] = []
     const deadline = 60_000
     let clock = 0
     let releases = 0
@@ -1232,7 +1233,9 @@ test("a lock takeover observed alongside the deadline reports the takeover, not 
                 outcome: "succeeded",
             }
         },
-        async synthetic() {},
+        async synthetic(input: any) {
+            notices.push(input.text)
+        },
         async interrupt({ sessionID }: { sessionID: string }) {
             interrupts.push(sessionID)
         },
@@ -1254,7 +1257,6 @@ test("a lock takeover observed alongside the deadline reports the takeover, not 
         removeChild: async (sessionID: string) => {
             interrupts.push(sessionID)
         },
-        suppressSyntheticNotice: true,
     })
 
     assert.equal(result.stopped, "failed", "the observed takeover must win the settlement")
@@ -1264,6 +1266,18 @@ test("a lock takeover observed alongside the deadline reports the takeover, not 
     assert.equal(harness.runtime.runs.size, 0)
     assert.deepEqual(interrupts, [childID], "the takeover disposes the child exactly once")
     assert.equal(releases, 1, "the lock is released exactly once")
+    assert.equal(notices.length, 1, "the takeover must surface one user-visible notice")
+    assert.match(
+        notices[0],
+        /the out-of-band compression lock was taken over by another process/,
+        "the takeover reason must survive to the user-visible stop detail",
+    )
+    assert.doesNotMatch(
+        notices[0],
+        /did not report a successful terminal outcome/,
+        "the generic missing-outcome detail must not replace the takeover reason",
+    )
+    assert.doesNotMatch(notices[0], /wall-clock limit/, "the deadline must not mask the takeover")
 })
 
 test("runs an autonomous child that reads, decides, writes, and reports", async () => {

@@ -2588,6 +2588,13 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 // timeout fallback must never mask the lost lock as a deadline
                 // partial.
                 if (lockLost) {
+                    // The takeover already ended the round. Mark the round
+                    // failed so the post-disposal check breaks here instead of
+                    // falling through to the generic missing-terminal-outcome
+                    // overwrite, which would replace the takeover reason with a
+                    // misleading "did not report a successful terminal outcome"
+                    // stop detail.
+                    roundFailed = true
                     run.status = "revoked"
                     run.ownership.active = false
                     run.ownership.controller.abort()
@@ -2600,6 +2607,20 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     run.status === "timeout" ||
                     now() >= deadline
                 ) {
+                    // The deadline decides the stop reason, but a generic
+                    // rejection that reached this branch is still a real
+                    // worker error. Keep it observable instead of silently
+                    // replacing it with the timeout detail.
+                    if (!(roundError instanceof OobDeadlineExceededError)) {
+                        logger.debug(
+                            "Out-of-band worker round settled at the deadline after a non-deadline rejection",
+                            {
+                                sessionID,
+                                round: roundNumber,
+                                error: roundError?.message ?? String(roundError),
+                            },
+                        )
+                    }
                     roundTimedOut = true
                     run.status = "timeout"
                     run.ownership.active = false
