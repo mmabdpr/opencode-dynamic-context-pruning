@@ -1,17 +1,20 @@
 import type { Plugin } from "@opencode/plugin"
-import { tool, type ToolDefinition } from "@opencode-ai/plugin"
-import { Logger } from "../logger"
-import { PromptStore } from "../prompts/store"
+import type { ConfigOptions, PluginConfig } from "../config"
+import { Logger, type LoggerDependencies } from "../logger"
+import { PromptStore, type PromptStoreOptions } from "../prompts/store"
 import { createCompressMessageTool, createCompressRangeTool } from "../compress"
 import { attachCompressionDuration } from "../compress/state"
-import { createCommandExecuteHandler, createSystemPromptHandler } from "../hooks"
+import { createCommandExecuteHandler, createSystemPromptHandler, type CommandHost } from "../hooks"
 import {
+    applyPersistedState,
     createSessionState,
     ensureSessionInitialized,
     checkSession,
+    loadSessionStateResult,
     saveSessionState,
     syncToolCache,
     type SessionState,
+    type StorageOptions,
     type WithParts,
 } from "../state"
 import { assignMessageRefs } from "../message-ids"
@@ -40,18 +43,34 @@ import {
     DCP_NOTICE_PREFIX,
     isolateOutOfBandTools,
     notifyOverLimit as notifyOutOfBandOverLimit,
+    OobPermissionDeniedError,
+    OobPublicationBlockedError,
+    OobTargetLocationError,
+    OobWriteRevokedError,
     removeDcpNotices,
     runOutOfBandAgent,
     type OutOfBandResult,
+    type OutOfBandSessionApi,
     type OutOfBandToolHost,
+    type RemoveChild,
 } from "../compress/oob"
-import { createOobGate, isCompressionCommand } from "../compress/oob-guard"
+import { createOobGate, isCompressionCommand, type OobGateEntry } from "../compress/oob-guard"
 import {
+    OOB_LOCK_HEARTBEAT_MS,
+    OOB_LOCK_LEASE_MS,
     createOobSessionLock,
     notifyIfOobLocked,
+    type OobLockHandle,
     type OobNoticeSession,
+    type OobSessionLock,
 } from "../compress/oob-lock"
-import { rpc } from "./rpc"
+import { rpc, type CompressInput } from "./rpc"
+import { assertTargetLocation as assertTargetLocationIn } from "./location"
+import {
+    createCompressRpcHandler,
+    createOutOfBandRunAdapter,
+    type CompressEmit,
+} from "./compress-rpc"
 import { getPluginIdentity } from "../plugin-identity"
 import { registerV2CommandHost } from "./command-host"
 
@@ -59,6 +78,73 @@ import { registerV2CommandHost } from "./command-host"
 // here: its text would enter the model's context, unlike V1 ignored messages.
 export async function report(logger: Logger, text: string, sessionID?: string) {
     logger.debug("V2 report (display pending)", { sessionID, text })
+}
+
+/**
+ * Portable JSON Schema for the V2 tool registry. The shared compression
+ * executors still own argument validation and error text; this schema only
+ * describes the accepted shape across the plugin boundary.
+ */
+function toolSchema(
+    properties: Record<string, unknown>,
+    required: string[],
+): Record<string, unknown> {
+    return {
+        type: "object",
+        properties,
+        required,
+        additionalProperties: false,
+    }
+}
+
+function compressInputSchema(mode: PluginConfig["compress"]["mode"]): Record<string, unknown> {
+    const entry =
+        mode === "message"
+            ? {
+                  messageId: {
+                      type: "string",
+                      description: "Raw message ID to compress.",
+                  },
+                  topic: {
+                      type: "string",
+                      description: "Short label (3-5 words) for this one message summary.",
+                  },
+                  summary: {
+                      type: "string",
+                      description: "Complete technical summary replacing that one message.",
+                  },
+              }
+            : {
+                  startId: {
+                      type: "string",
+                      description: "Message or block ID marking the beginning of the range.",
+                  },
+                  endId: {
+                      type: "string",
+                      description: "Message or block ID marking the end of the range.",
+                  },
+                  summary: {
+                      type: "string",
+                      description: "Complete technical summary replacing all content in range.",
+                  },
+              }
+    return toolSchema(
+        {
+            topic: {
+                type: "string",
+                description: "Short label (3-5 words) for display.",
+            },
+            content: {
+                type: "array",
+                items: toolSchema(entry, Object.keys(entry)),
+                description:
+                    mode === "message"
+                        ? "Batch of individual message summaries to create in one tool call."
+                        : "One or more ranges to compress, each with start/end boundaries and a summary.",
+            },
+        },
+        ["topic", "content"],
+    )
 }
 
 export interface OobCommandRunDeps {
@@ -93,7 +179,25 @@ export async function runOobCommandWithLockNotice(
     }
 }
 
-export async function setup(ctx: Plugin.Context) {
+export interface SetupOptions {
+    /** Injects the persistence seam for tests without changing production paths. */
+    storage?: StorageOptions
+    /** Injects the shared per-session lock for tests without changing production paths. */
+    lock?: OobSessionLock
+    /** Injects configuration I/O so tests never write a real default config. */
+    config?: ConfigOptions
+    /** Injects logger environment/home access so tests never probe the real home. */
+    logger?: LoggerDependencies
+    /**
+     * Injects prompt-store I/O and environment so registration tests never read
+     * or write the real prompt directories. Production keeps the real adapters.
+     */
+    prompts?: PromptStoreOptions
+    /** Injects the clock used to detect an expired queued lock admission. */
+    now?: () => number
+}
+
+export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     // Loaded lazily so importing this module (for example in unit tests of the
     // command seam) does not eagerly parse configuration or resolver plugins.
     const { getConfig } = await import("../config")
@@ -104,7 +208,10 @@ export async function setup(ctx: Plugin.Context) {
             },
         },
     }
-    const config = getConfig({ directory: ctx.location.directory, client: warnings })
+    const config = getConfig(
+        { directory: ctx.location.directory, client: warnings },
+        options.config,
+    )
     if (!config.enabled) {
         await ctx.rpc.register(
             { ...rpc, methods: { status: rpc.methods.status } },
@@ -112,12 +219,13 @@ export async function setup(ctx: Plugin.Context) {
         )
         return
     }
-    const logger = new Logger(config.debug)
+    const logger = new Logger(config.debug, options.logger)
     const prompts = new PromptStore(
         logger,
         ctx.location.directory,
         config.experimental.customPrompts,
         "compact",
+        options.prompts,
     )
     const sessions = new Map<string, SessionState>()
     const queues = new Map<string, Promise<unknown>>()
@@ -138,8 +246,62 @@ export async function setup(ctx: Plugin.Context) {
         const historyIds = new Set(historyMessages.map((message) => message.info.id))
         return [...cached.filter((message) => !historyIds.has(message.info.id)), ...historyMessages]
     }
-    const oobLock = createOobSessionLock()
+    const oobLock = options.lock ?? createOobSessionLock()
+    const now = options.now ?? (() => Date.now())
+
+    /**
+     * A command claims the shared lock before it enters the session queue.
+     * Another process cannot reclaim that lock while its heartbeat is fresh,
+     * but heartbeats only start with the runner. If the queue wait outlives
+     * the lease, the handle is stale: another process may already be running.
+     * Measure from the handle's own acquisition metadata, never from a clock
+     * sampled after `tryAcquire()` resolves: a slow acquisition must not
+     * reset the lease baseline and admit a handle another process can reclaim.
+     */
+    function admissionLeaseExpired(handle: OobLockHandle): boolean {
+        return now() - handle.metadata.heartbeatAt > OOB_LOCK_LEASE_MS
+    }
+
+    /**
+     * Fail-closed ownership check between asynchronous preparation and the
+     * runner. `renew` is strict: it reads the lock under the reclaim mutex and
+     * fails when the mutex cannot be obtained, when ownership cannot be
+     * verified, or when the renewed lease cannot cover the runner's first
+     * scheduled refresh. The cached-flag `heartbeat` path is deliberately not
+     * used here: another process may already have reclaimed the lock.
+     *
+     * Admission invariant: the boolean returned here is measured from the
+     * heartbeat the refresh actually wrote, after the reclaim mutex was
+     * released. A runner may start only from that measurement, and no awaited
+     * work may run between this call and the runner invocation.
+     */
+    async function renewAdmissionLease(handle: OobLockHandle): Promise<boolean> {
+        try {
+            return await handle.renew(OOB_LOCK_HEARTBEAT_MS)
+        } catch {
+            return false
+        }
+    }
     const oobRuntime = createOutOfBandRuntime()
+    // Worker writes must save through the plugin's injected adapter and a
+    // failed save must surface instead of being swallowed.
+    const oobWriteStorage: StorageOptions = { ...options.storage, throwOnError: true }
+    // The pinned @opencode/plugin 2.0.4 adapter exposes create/get/prompt/
+    // wait/context/synthetic/interrupt but no session removal method. Build an
+    // explicit adapter for the OOB runner instead of casting ctx.session, and
+    // dispose children through the supported interrupt/abort surface.
+    const oobSessionApi: OutOfBandSessionApi = {
+        create: (input) => ctx.session.create(input),
+        prompt: (input) => ctx.session.prompt(input),
+        wait: (input) => ctx.session.wait(input),
+        context: (input) => ctx.session.context(input),
+        get: (input) => ctx.session.get(input),
+        synthetic: (input) => ctx.session.synthetic(input),
+        interrupt: (input) => ctx.session.interrupt(input),
+    }
+    const removeOobChild: RemoveChild = async (sessionID) => {
+        await ctx.session.interrupt({ sessionID })
+    }
 
     async function isOutOfBandSession(sessionID: string): Promise<boolean> {
         if (oobSessions.has(sessionID)) {
@@ -171,8 +333,18 @@ export async function setup(ctx: Plugin.Context) {
             if (aliases[name] && !list.includes(aliases[name]!)) list.push(aliases[name]!)
     }
 
+    /**
+     * Per-session critical section. This is a plain promise queue with NO
+     * reentrancy: an independently dispatched worker tool callback must be able
+     * to acquire it normally. Callers that need a nested write must either run
+     * inline inside an explicit section they already hold (worker write body) or
+     * release the section before starting work that waits on another process
+     * (the command paths release it before the runner).
+     */
     function serial<T>(sessionID: string, operation: () => Promise<T>): Promise<T> {
-        const pending = (queues.get(sessionID) ?? Promise.resolve()).catch(() => {}).then(operation)
+        const pending = (queues.get(sessionID) ?? Promise.resolve())
+            .catch(() => {})
+            .then(() => operation())
         queues.set(sessionID, pending)
         void pending
             .finally(() => {
@@ -180,6 +352,67 @@ export async function setup(ctx: Plugin.Context) {
             })
             .catch(() => {})
         return pending
+    }
+
+    /**
+     * Entry fence for a write-capable load that is about to join the session's
+     * critical section. Cancellation and deadline/lease revocation are checked
+     * only once the section is actually held, so a load queued behind an
+     * in-band publisher cannot begin writing on stale authorization.
+     */
+    function assertSerialWriteEntry(
+        loadOptions: { signal?: AbortSignal; assertOwnership?: () => void } | undefined,
+    ): void {
+        if (loadOptions?.signal?.aborted) {
+            throw new OobWriteRevokedError()
+        }
+        loadOptions?.assertOwnership?.()
+    }
+
+    interface PendingAutomaticSaves {
+        defer: (task: () => Promise<void>) => void
+        settled: () => Promise<void>
+    }
+
+    /**
+     * Automatic saves (anchor cleanup and compaction resets) must never outlive
+     * the serial section that triggered them: a write that is still pending
+     * when the section resolves can land after another publisher's read. Each
+     * section collects those saves, runs them in order, and awaits settlement
+     * before the queue entry resolves. A failure is logged rather than
+     * surfacing as an unhandled rejection.
+     */
+    function collectAutomaticSaves(): PendingAutomaticSaves {
+        let tail: Promise<void> = Promise.resolve()
+        return {
+            defer: (task) => {
+                tail = tail.then(task).catch((error: any) => {
+                    logger.warn("Failed to save automatic session state", {
+                        error: error?.message ?? String(error),
+                    })
+                })
+            },
+            settled: () => tail,
+        }
+    }
+
+    /**
+     * Wraps one serial-section body so its automatic saves are collected and
+     * settled before the section resolves, on every exit path including a
+     * thrown body. Keeping the wrapper out of the body preserves the existing
+     * indentation of the long hook implementations.
+     */
+    function withAutomaticSaves<T>(
+        body: (saves: PendingAutomaticSaves) => Promise<T>,
+    ): () => Promise<T> {
+        return async () => {
+            const saves = collectAutomaticSaves()
+            try {
+                return await body(saves)
+            } finally {
+                await saves.settled()
+            }
+        }
     }
 
     const client = {
@@ -208,17 +441,20 @@ export async function setup(ctx: Plugin.Context) {
         },
     }
 
-    async function load(sessionID: string, agentID?: string) {
-        const [session, entries] = await Promise.all([
-            ctx.session.get({ sessionID }),
-            ctx.session.context({ sessionID }),
-        ])
-        const selected =
-            agentID ??
-            session.agent ??
-            entries.findLast((entry) => entry.type === "assistant")?.agent
-        if (!selected) throw new Error("DCP commands require a session with a selected agent")
-        const { data: agent } = await ctx.agent.get({ agentID: selected })
+    type SessionRecord = Awaited<ReturnType<typeof ctx.session.get>>
+    type AgentRecord = Awaited<ReturnType<typeof ctx.agent.get>>["data"]
+    type ContextEntries = Awaited<ReturnType<typeof ctx.session.context>>
+
+    async function loadResolved(
+        sessionID: string,
+        session: SessionRecord,
+        entries: ContextEntries,
+        agent: AgentRecord,
+        reload: boolean,
+        storageOverride: StorageOptions | undefined,
+        deferSave?: (task: () => Promise<void>) => void,
+    ) {
+        const storage = storageOverride ?? options.storage
         let state = sessions.get(sessionID)
         if (!state) {
             state = createSessionState("compact")
@@ -232,20 +468,171 @@ export async function setup(ctx: Plugin.Context) {
             logger,
             messages,
             config.manualMode.enabled,
+            storage,
+            reload,
         )
-        await checkSession(client, state, logger, messages, config.manualMode.enabled)
-        const rule = [...agent.permissions, ...(session.permissions ?? [])].findLast(
-            (rule) => matchesGlob("compress", rule.action) && matchesGlob("*", rule.resource),
+        await checkSession(
+            client,
+            state,
+            logger,
+            messages,
+            config.manualMode.enabled,
+            storage,
+            deferSave,
         )
-        state.compressPermission =
-            config.compress.permission === "deny"
-                ? "deny"
-                : rule?.effect === "deny"
-                  ? "deny"
-                  : config.compress.permission === "ask" || rule?.effect === "ask"
-                    ? "ask"
-                    : "allow"
+        state.compressPermission = compressPermissionFor(agent, session)
         return { state, entries, session, messages }
+    }
+
+    function selectAgent(
+        session: SessionRecord,
+        entries: ContextEntries,
+        agentID?: string,
+    ): string {
+        const selected =
+            agentID ??
+            session.agent ??
+            entries.findLast((entry) => entry.type === "assistant")?.agent
+        if (!selected) throw new Error("DCP commands require a session with a selected agent")
+        return selected
+    }
+
+    async function load(
+        sessionID: string,
+        agentID?: string,
+        reload = false,
+        storageOverride?: StorageOptions,
+        deferSave?: (task: () => Promise<void>) => void,
+    ) {
+        const [session, entries] = await Promise.all([
+            ctx.session.get({ sessionID }),
+            ctx.session.context({ sessionID }),
+        ])
+        const selected = selectAgent(session, entries, agentID)
+        const { data: agent } = await ctx.agent.get({ agentID: selected })
+        return loadResolved(sessionID, session, entries, agent, reload, storageOverride, deferSave)
+    }
+
+    interface CompressionTargetExpectation {
+        permission: "ask" | "allow" | "deny"
+        allowSubAgents: boolean
+    }
+
+    /**
+     * Loads a target that this process will compress. The exact session record
+     * is fetched, location-validated, and permission/subagent-checked on that
+     * record before the write-capable loader can look up an agent or persist
+     * migrated/compaction state. This closes the window where a target moves or
+     * revokes permission between the preflight plan and the write-capable load.
+     * Snapshot and manual keep using the shared loader unchanged.
+     */
+    async function loadCompressionTarget(
+        sessionID: string,
+        agentID?: string,
+        reload = false,
+        storageOverride?: StorageOptions,
+        expected?: CompressionTargetExpectation,
+        deferSave?: (task: () => Promise<void>) => void,
+    ) {
+        const session = await ctx.session.get({ sessionID })
+        // A record for another id must never be initialized or saved while
+        // this request holds the requested session's lock. Reject it before
+        // any context lookup, agent lookup, or state initialization.
+        if (session.id !== sessionID) {
+            throw new OobTargetLocationError(
+                "The target session record does not match the requested session.",
+            )
+        }
+        assertTargetLocation(session)
+        const entries = await ctx.session.context({ sessionID })
+        const selected = selectAgent(session, entries, agentID)
+        const { data: agent } = await ctx.agent.get({ agentID: selected })
+        if (expected) {
+            if (compressPermissionFor(agent, session) !== expected.permission) {
+                throw new OobPermissionDeniedError("permission")
+            }
+            if (session.parentID && !expected.allowSubAgents) {
+                throw new OobPermissionDeniedError("subagent")
+            }
+        }
+        return loadResolved(sessionID, session, entries, agent, reload, storageOverride, deferSave)
+    }
+
+    function compressPermissionFor(
+        agent: { permissions?: Array<{ action: string; resource: string; effect: string }> },
+        session: { permissions?: Array<{ action: string; resource: string; effect: string }> },
+    ): "ask" | "allow" | "deny" {
+        const rule = [...(agent.permissions ?? []), ...(session.permissions ?? [])].findLast(
+            (candidate) =>
+                matchesGlob("compress", candidate.action) && matchesGlob("*", candidate.resource),
+        )
+        return config.compress.permission === "deny"
+            ? "deny"
+            : rule?.effect === "deny"
+              ? "deny"
+              : config.compress.permission === "ask" || rule?.effect === "ask"
+                ? "ask"
+                : "allow"
+    }
+
+    function assertTargetLocation(session: {
+        location?: { directory?: string; workspaceID?: string }
+    }): void {
+        assertTargetLocationIn(session.location, ctx.location)
+    }
+
+    async function verifyCompressTarget(sessionID: string): Promise<SessionRecord> {
+        const session = await ctx.session.get({ sessionID })
+        assertTargetLocation(session)
+        return session
+    }
+
+    /**
+     * Fetch the messages a write will consume and validate the exact session
+     * record they came from. The legacy range tool re-fetches the session, so
+     * this closes the window where a target moves between the run's load and
+     * the write's own read.
+     */
+    async function fetchValidatedTargetMessages(sessionID: string): Promise<WithParts[]> {
+        const session = await ctx.session.get({ sessionID })
+        assertTargetLocation(session)
+        const entries = await ctx.session.context({ sessionID })
+        return mergeContextMessages(fullContext.get(sessionID), history(entries, session))
+    }
+
+    /**
+     * Read-only plan load. It must not call ensureSessionInitialized or
+     * checkSession because those paths can persist migrated state, pending
+     * durations, or compaction resets. Only persisted prune state is applied
+     * to a throwaway state object.
+     */
+    async function loadPlan(sessionID: string): Promise<{
+        state: SessionState
+        messages: WithParts[]
+    }> {
+        const session = await ctx.session.get({ sessionID })
+        assertTargetLocation(session)
+        const entries = await ctx.session.context({ sessionID })
+        const selected = selectAgent(session, entries)
+        const { data: agent } = await ctx.agent.get({ agentID: selected })
+        const messages = mergeContextMessages(fullContext.get(sessionID), history(entries, session))
+        const state = createSessionState("compact")
+        // Publish the identity and subagent eligibility of the exact fetched
+        // record, never the request's sessionID. Cleanup validation compares
+        // this state against the target so a record whose id changed (or that
+        // now carries a parentID) can never be persisted.
+        state.sessionId = session.id
+        state.isSubAgent = Boolean(session.parentID)
+        // A missing file is a genuinely empty state. A failed read or parse
+        // must never be published as empty over committed state: report the
+        // existing typed no-write outcome and let cleanup skip its save.
+        const persisted = await loadSessionStateResult(sessionID, logger, options.storage)
+        if (persisted.kind === "failed") {
+            throw new OobPublicationBlockedError("validation-failed")
+        }
+        if (persisted.kind === "loaded") applyPersistedState(state, persisted.state)
+        state.compressPermission = compressPermissionFor(agent, session)
+        return { state, messages }
     }
 
     function allowed(state: SessionState) {
@@ -295,10 +682,13 @@ export async function setup(ctx: Plugin.Context) {
             if (outOfBand) {
                 return
             }
-            return serial(event.sessionID, async () => {
+            const runHook = withAutomaticSaves(async (saves) => {
                 const { state, entries, session, messages } = await load(
                     event.sessionID,
                     event.agent,
+                    false,
+                    undefined,
+                    saves.defer,
                 )
                 if (state.isSubAgent && !config.experimental.allowSubAgents) {
                     delete event.tools?.compress
@@ -369,6 +759,8 @@ export async function setup(ctx: Plugin.Context) {
                     prompts.getRuntimePrompts(),
                     priorities,
                     kind === "context",
+                    saves.defer,
+                    options.storage,
                 )
                 injectMessageIds(state, config, view.messages, priorities)
                 applyPendingManualTrigger(state, view.messages, logger)
@@ -393,15 +785,17 @@ export async function setup(ctx: Plugin.Context) {
                 }))
                 await logger.saveContext(event.sessionID, view.messages)
             })
+            return serial(event.sessionID, runHook)
         })
 
-    const define = (state: SessionState): ToolDefinition =>
+    const define = (state: SessionState) =>
         (config.compress.mode === "message" ? createCompressMessageTool : createCompressRangeTool)({
             client,
             state,
             logger,
             config,
             prompts,
+            storage: options.storage,
             activeMessageIds: state.sessionId ? activeContextIds.get(state.sessionId) : undefined,
         })
     const oobHost: OutOfBandToolHost = {
@@ -409,8 +803,47 @@ export async function setup(ctx: Plugin.Context) {
         logger,
         runtime: oobRuntime,
         lock: oobLock,
-        loadTarget: async (sessionID) => {
-            const loaded = await load(sessionID)
+        storage: oobWriteStorage,
+        serialize: serial,
+        loadTarget: async (sessionID, loadOptions) => {
+            // Projection/reload loads are read-only: they must never
+            // initialize, migrate, or save state. Write-capable loads carry the
+            // run's ownership token into the storage adapter and re-check the
+            // exact target record's permission/subagent eligibility first.
+            // Automatic saves triggered by the load belong to this section;
+            // settle them before the caller proceeds with the run, even when
+            // the load itself throws.
+            const load = withAutomaticSaves(async (saves) => {
+                if (loadOptions?.readOnly) {
+                    return loadPlan(sessionID)
+                }
+                assertSerialWriteEntry(loadOptions)
+                return loadCompressionTarget(
+                    sessionID,
+                    undefined,
+                    false,
+                    {
+                        ...options.storage,
+                        signal: loadOptions?.signal,
+                        assertOwnership: loadOptions?.assertOwnership,
+                    },
+                    {
+                        permission: "allow",
+                        allowSubAgents: config.experimental.allowSubAgents,
+                    },
+                    saves.defer,
+                )
+            })
+            // Write-capable loads and their deferred automatic saves join the
+            // session's critical section, the same one an in-band command
+            // publishes in. Read-only projections stay outside it. A caller
+            // that already holds the section (the worker write body) passes
+            // `alreadySerialized` so it runs inline instead of queueing behind
+            // itself.
+            const loaded =
+                loadOptions?.readOnly || loadOptions?.alreadySerialized
+                    ? await load()
+                    : await serial(sessionID, load)
             const params = getCurrentParams(loaded.state, loaded.messages, logger)
             if (params.providerId && params.modelId) {
                 const limit = limits.get(`${params.providerId}/${params.modelId}`)
@@ -428,7 +861,7 @@ export async function setup(ctx: Plugin.Context) {
                 : recentContextMessages(loaded.state, loaded.messages)
             return { state: loaded.state, messages, allMessages: loaded.messages }
         },
-        legacyFor: (state: SessionState) =>
+        legacyFor: (state: SessionState, hooks) =>
             createCompressRangeTool({
                 client,
                 state,
@@ -438,34 +871,49 @@ export async function setup(ctx: Plugin.Context) {
                 activeMessageIds: state.sessionId
                     ? activeContextIds.get(state.sessionId)
                     : undefined,
+                storage: hooks.storage,
+                fetchSessionMessages: fetchValidatedTargetMessages,
+                validateTarget: async (sessionID: string) => {
+                    await verifyCompressTarget(sessionID)
+                },
+                assertOwnership: hooks.assertOwnership,
+                manualModeBypass: hooks.manualModeBypass,
+                onPersistenceError: hooks.onPersistenceError,
             }) as any,
     }
     const oobToolDefinitions = createOutOfBandTools(oobHost)
 
-    async function executeOutOfBandCommand(input: {
+    type OobGateAdmission = Extract<OobGateEntry, { ok: true }>
+
+    async function announceOobGateRejection(
+        sessionID: string,
+        entry: Exclude<OobGateEntry, { ok: true }>,
+    ): Promise<void> {
+        const message =
+            entry.reason === "active"
+                ? `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`
+                : `${DCP_NOTICE_PREFIX}compression request ignored: an identical out-of-band compression completed recently; retry in ${Math.max(1, Math.ceil(entry.retryAfterMs / 1000))}s.`
+        await ctx.session.synthetic({
+            sessionID,
+            text: message,
+            description: "DCP command output",
+            resume: false,
+        })
+    }
+
+    async function runAdmittedOutOfBandCommand(input: {
         sessionID: string
         instruction: string
         state: SessionState
         messages: WithParts[]
+        entry: OobGateAdmission
+        /** A no-op-release view; the admission owner releases the real handle. */
+        lockHandle?: OobLockHandle
     }): Promise<OutOfBandResult | undefined> {
-        const entry = compressionGate.enterOob(input.sessionID, input.instruction)
-        if (!entry.ok) {
-            const message =
-                entry.reason === "active"
-                    ? `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`
-                    : `${DCP_NOTICE_PREFIX}compression request ignored: an identical out-of-band compression completed recently; retry in ${Math.max(1, Math.ceil(entry.retryAfterMs / 1000))}s.`
-            await ctx.session.synthetic({
-                sessionID: input.sessionID,
-                text: message,
-                description: "DCP command output",
-                resume: false,
-            })
-            return
-        }
         return runOobCommandWithLockNotice({
             run: () =>
                 runOutOfBandAgent({
-                    session: ctx.session as any,
+                    session: oobSessionApi,
                     host: oobHost,
                     state: input.state,
                     messages: input.messages,
@@ -474,10 +922,13 @@ export async function setup(ctx: Plugin.Context) {
                     instruction: input.instruction,
                     onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
                     onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
+                    removeChild: removeOobChild,
+                    storage: oobWriteStorage,
+                    lockHandle: input.lockHandle,
                 }),
-            session: ctx.session as any,
+            session: oobSessionApi,
             sessionID: input.sessionID,
-            onSettled: (completed) => entry.release(completed),
+            onSettled: (completed) => input.entry.release(completed),
         })
     }
 
@@ -487,15 +938,22 @@ export async function setup(ctx: Plugin.Context) {
             editor.add({
                 name: "compress",
                 description: definition.description,
-                input: tool.schema.object(definition.args),
+                input: compressInputSchema(config.compress.mode),
                 options: { codemode: false, permission: "compress" },
-                execute: (input, context) =>
-                    serial(context.sessionID, async () => {
-                        const { state } = await load(context.sessionID, context.agent)
+                execute: (input, context) => {
+                    const runTool = withAutomaticSaves(async (saves) => {
+                        const { state } = await load(
+                            context.sessionID,
+                            context.agent,
+                            false,
+                            undefined,
+                            saves.defer,
+                        )
                         allowed(state)
                         const started = Date.now()
                         const legacy = define(state)
-                        const content = await legacy.execute(input, {
+                        const legacyInput = input as Parameters<typeof legacy.execute>[0]
+                        const content = await legacy.execute(legacyInput, {
                             sessionID: context.sessionID,
                             messageID: context.messageID,
                             callID: context.id,
@@ -533,43 +991,132 @@ export async function setup(ctx: Plugin.Context) {
                             context.id,
                             Date.now() - started,
                         )
-                        await saveSessionState(state, logger)
+                        await saves.settled()
+                        await saveSessionState(state, logger, undefined, options.storage)
                         // Both shared compression executors return text; the V1 helper's
                         // public return type also permits unrelated attachment results.
                         return { content: content as string }
-                    }),
+                    })
+                    return serial(context.sessionID, runTool)
+                },
             })
         }
         for (const entry of oobToolDefinitions) {
             editor.add({
                 name: entry.name,
-                description: entry.definition.description,
-                input: tool.schema.object(entry.definition.args),
-                output: tool.schema.string(),
+                description: entry.description,
+                input: entry.input,
+                output: entry.output,
                 options: { codemode: false, permission: "dcp_oob" },
                 execute: (input, context) =>
-                    entry.definition.execute(input as any, context as any) as any,
+                    entry.execute(input as Record<string, unknown>, {
+                        sessionID: context.sessionID,
+                    }),
             })
         }
     })
     registerV2CommandHost(ctx.location.directory, {
-        runOutOfBand: async ({ sessionID, instruction }) =>
-            serial(sessionID, async () => {
-                const { state, messages } = await load(sessionID)
-                const params = getCurrentParams(state, messages, logger)
-                if (params.providerId && params.modelId) {
-                    const limit = limits.get(`${params.providerId}/${params.modelId}`)
-                    if (limit) {
-                        state.modelContextLimit = limit
-                    }
+        runOutOfBand: async ({ sessionID, instruction }) => {
+            // Fail-fast admission before entering the per-target serial queue:
+            // a second request must never wait behind a run it can never start
+            // (one out-of-band run per session). The gate and the cross-process
+            // lock are both claimed here, then the run itself stays serialized.
+            const entry = compressionGate.enterOob(sessionID, instruction)
+            if (!entry.ok) {
+                await announceOobGateRejection(sessionID, entry)
+                return
+            }
+            let lockHandle: OobLockHandle
+            try {
+                lockHandle = await oobLock.tryAcquire(sessionID)
+            } catch (error) {
+                entry.release(false)
+                if (await notifyIfOobLocked(error, oobSessionApi, sessionID, DCP_NOTICE_PREFIX)) {
+                    return
                 }
-                return executeOutOfBandCommand({
+                throw error
+            }
+            try {
+                // Probe the same strict renewal the final admission uses before
+                // any write-capable preparation. A busy reclaim mutex or a lease
+                // that cannot be renewed must reject here, before the target
+                // load can migrate/reset state and before the deferred save can
+                // write. The post-preparation renewal below stays as the final
+                // check against a takeover that starts during that work.
+                if (admissionLeaseExpired(lockHandle) || !(await renewAdmissionLease(lockHandle))) {
+                    await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
+                    return
+                }
+                const prepared = await serial(
+                    sessionID,
+                    withAutomaticSaves(async (saves) => {
+                        // The early probe can go stale while this callback waits
+                        // for the per-target serial queue. Re-probe inside the
+                        // queue immediately before the write-capable load so a
+                        // mutex that became busy (or a lease that can no longer
+                        // be renewed) rejects before any load or reset write.
+                        if (
+                            admissionLeaseExpired(lockHandle) ||
+                            !(await renewAdmissionLease(lockHandle))
+                        ) {
+                            await announceOobGateRejection(sessionID, {
+                                ok: false,
+                                reason: "active",
+                            })
+                            return undefined
+                        }
+                        const { state, messages } = await load(
+                            sessionID,
+                            undefined,
+                            false,
+                            undefined,
+                            saves.defer,
+                        )
+                        await saves.settled()
+                        const params = getCurrentParams(state, messages, logger)
+                        if (params.providerId && params.modelId) {
+                            const limit = limits.get(`${params.providerId}/${params.modelId}`)
+                            if (limit) {
+                                state.modelContextLimit = limit
+                            }
+                        }
+                        return { state, messages }
+                    }),
+                )
+                if (!prepared) {
+                    return
+                }
+                // The session section ends here. The strict renewal is the last
+                // await before the runner, and the runner must not hold the
+                // section: a worker write tool dispatched by the server is a
+                // separate async context and must be able to queue for it.
+                if (!(await renewAdmissionLease(lockHandle))) {
+                    await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
+                    return
+                }
+                // The runner must not release the real handle: this frame owns
+                // exactly-once release in the finally below. Delegating the
+                // other members keeps them unchanged by this branch.
+                const runnerHandle: OobLockHandle = {
+                    ...lockHandle,
+                    release: async () => {},
+                }
+                return await runAdmittedOutOfBandCommand({
                     sessionID,
                     instruction,
-                    state,
-                    messages,
+                    state: prepared.state,
+                    messages: prepared.messages,
+                    entry,
+                    lockHandle: runnerHandle,
                 })
-            }),
+            } finally {
+                // The gate release is idempotent: when the admitted command
+                // already settled it is a no-op; a load failure still frees the
+                // admission here.
+                entry.release(false)
+                await lockHandle.release()
+            }
+        },
     })
     if (config.commands.enabled)
         await ctx.command.transform((editor) => {
@@ -579,20 +1126,105 @@ export async function setup(ctx: Plugin.Context) {
                     description: name === "dcp" ? "DCP commands" : "Trigger DCP manual compression",
                     execute: async (invocation) => {
                         try {
-                            if (
-                                isCompressionCommand(name, invocation.prompt.text) &&
-                                compressionGate.isOob(invocation.sessionID)
-                            ) {
-                                await ctx.session.synthetic({
-                                    sessionID: invocation.sessionID,
-                                    text: `${DCP_NOTICE_PREFIX}compression request ignored: an out-of-band compression is already running for this session.`,
-                                    description: "DCP command output",
-                                    resume: false,
-                                })
-                                return
+                            // Resolve OOB admission and the shared cross-process
+                            // lock before entering the per-target serial queue.
+                            // A second compression request must fail closed here
+                            // instead of waiting behind a run it can never start.
+                            const isCompression = isCompressionCommand(name, invocation.prompt.text)
+                            let admitted:
+                                | {
+                                      entry: OobGateAdmission
+                                      lockHandle: OobLockHandle
+                                  }
+                                | undefined
+                            let realLock: OobLockHandle | undefined
+                            if (isCompression) {
+                                const entry = compressionGate.enterOob(
+                                    invocation.sessionID,
+                                    invocation.prompt.text,
+                                )
+                                if (!entry.ok) {
+                                    await announceOobGateRejection(invocation.sessionID, entry)
+                                    return
+                                }
+                                try {
+                                    const handle = await oobLock.tryAcquire(invocation.sessionID)
+                                    realLock = handle
+                                    // Nothing between the successful
+                                    // acquisition and the release scope below
+                                    // may sample a clock or otherwise throw:
+                                    // the handle must never be stranded.
+                                    admitted = {
+                                        entry,
+                                        lockHandle: {
+                                            ...handle,
+                                            release: async () => {},
+                                        },
+                                    }
+                                } catch (error) {
+                                    entry.release(false)
+                                    if (
+                                        await notifyIfOobLocked(
+                                            error,
+                                            oobSessionApi,
+                                            invocation.sessionID,
+                                            DCP_NOTICE_PREFIX,
+                                        )
+                                    )
+                                        return
+                                    throw error
+                                }
                             }
-                            const prompt = await serial(invocation.sessionID, async () => {
-                                const { state, messages } = await load(invocation.sessionID)
+                            let deferredRun:
+                                | {
+                                      sessionID: string
+                                      instruction: string
+                                      state: SessionState
+                                      messages: WithParts[]
+                                  }
+                                | undefined
+                            const runCommand = withAutomaticSaves(async (saves) => {
+                                // The early probe can go stale while this
+                                // callback waits for the per-target serial
+                                // queue. Re-probe inside the queue immediately
+                                // before the write-capable load so a mutex that
+                                // became busy (or a lease that can no longer be
+                                // renewed) rejects before any load or reset
+                                // write.
+                                if (
+                                    admitted &&
+                                    (admissionLeaseExpired(admitted.lockHandle) ||
+                                        !(await renewAdmissionLease(admitted.lockHandle)))
+                                ) {
+                                    await announceOobGateRejection(invocation.sessionID, {
+                                        ok: false,
+                                        reason: "active",
+                                    })
+                                    return
+                                }
+                                const { state, messages } = await load(
+                                    invocation.sessionID,
+                                    undefined,
+                                    false,
+                                    undefined,
+                                    saves.defer,
+                                )
+                                // Settle the deferred compaction reset before the
+                                // runner loads the target, exactly as the
+                                // delegated host does. A reset that lands after
+                                // the worker's read could erase its new block.
+                                await saves.settled()
+                                // The target load and the deferred reset are both
+                                // async. Re-prove the lease before any command
+                                // work so a takeover during either one cannot
+                                // launch a second run.
+                                if (admitted && !(await renewAdmissionLease(admitted.lockHandle))) {
+                                    await announceOobGateRejection(invocation.sessionID, {
+                                        ok: false,
+                                        reason: "active",
+                                    })
+                                    return
+                                }
                                 const params = getCurrentParams(state, messages, logger)
                                 if (params.providerId && params.modelId) {
                                     const limit = limits.get(
@@ -610,6 +1242,24 @@ export async function setup(ctx: Plugin.Context) {
                                 )
                                     allowed(state)
                                 const output = { parts: [] }
+                                const admittedRun = admitted
+                                const runOutOfBand: CommandHost["runOutOfBand"] = admittedRun
+                                    ? async ({ sessionID, instruction }) => {
+                                          // Capture the admitted run instead of
+                                          // starting it here: the outer frame
+                                          // releases the session section before
+                                          // the runner so a worker write tool
+                                          // dispatched by the server can queue
+                                          // for it normally.
+                                          deferredRun ??= {
+                                              sessionID,
+                                              instruction,
+                                              state,
+                                              messages,
+                                          }
+                                          return { accepted: true } as any
+                                      }
+                                    : undefined
                                 await createCommandExecuteHandler(
                                     client,
                                     state,
@@ -642,13 +1292,7 @@ export async function setup(ctx: Plugin.Context) {
                                                 resume: false,
                                             })
                                         },
-                                        runOutOfBand: ({ sessionID, instruction, messages }) =>
-                                            executeOutOfBandCommand({
-                                                sessionID,
-                                                instruction,
-                                                state,
-                                                messages,
-                                            }),
+                                        runOutOfBand,
                                     },
                                 )(
                                     {
@@ -665,12 +1309,61 @@ export async function setup(ctx: Plugin.Context) {
                                 state.pendingManualTrigger = null
                                 return pending.prompt
                             })
-                            if (prompt)
-                                await ctx.session.prompt({
-                                    sessionID: invocation.sessionID,
-                                    text: prompt,
-                                    delivery: invocation.delivery,
-                                })
+                            try {
+                                // Probe strict admission before the
+                                // write-capable preparation inside the serial
+                                // section: a busy reclaim mutex or an
+                                // unprovable lease must reject before the
+                                // target load or its deferred reset can write.
+                                // The post-preparation renewal remains the
+                                // final check for a takeover during that work.
+                                if (
+                                    admitted &&
+                                    (admissionLeaseExpired(admitted.lockHandle) ||
+                                        !(await renewAdmissionLease(admitted.lockHandle)))
+                                ) {
+                                    await announceOobGateRejection(invocation.sessionID, {
+                                        ok: false,
+                                        reason: "active",
+                                    })
+                                    return
+                                }
+                                const promptTask = serial(invocation.sessionID, runCommand)
+                                const prompt = await promptTask
+                                if (deferredRun && admitted) {
+                                    // The section is released. The strict
+                                    // renewal is the last await before the
+                                    // runner, and the runner is started outside
+                                    // the session queue.
+                                    if (!(await renewAdmissionLease(admitted.lockHandle))) {
+                                        await announceOobGateRejection(deferredRun.sessionID, {
+                                            ok: false,
+                                            reason: "active",
+                                        })
+                                        return
+                                    }
+                                    await runAdmittedOutOfBandCommand({
+                                        sessionID: deferredRun.sessionID,
+                                        instruction: deferredRun.instruction,
+                                        state: deferredRun.state,
+                                        messages: deferredRun.messages,
+                                        entry: admitted.entry,
+                                        lockHandle: admitted.lockHandle,
+                                    })
+                                }
+                                if (prompt)
+                                    await ctx.session.prompt({
+                                        sessionID: invocation.sessionID,
+                                        text: prompt,
+                                        delivery: invocation.delivery,
+                                    })
+                            } finally {
+                                // The gate release is idempotent: a settled run
+                                // already released it. The lock is released
+                                // exactly once after every queued save settles.
+                                if (admitted) admitted.entry.release(false)
+                                if (realLock) await realLock.release()
+                            }
                         } catch (error: any) {
                             const message = error?.message ?? String(error)
                             logger.error("DCP command failed", {
@@ -694,11 +1387,74 @@ export async function setup(ctx: Plugin.Context) {
                     },
                 })
         })
-    await ctx.rpc.register(rpc, {
+    let emitCompressEvent: CompressEmit = async () => {}
+    const compressRpc = createCompressRpcHandler({
+        config,
+        verifyTarget: verifyCompressTarget,
+        load: async (sessionID, loadOptions) => {
+            // Reload persisted state under the acquired lock so a later holder
+            // never overwrites what a previous process already saved. The
+            // signal cancels a stalled loader's writes if the RPC deadline
+            // expires before the load returns.
+            // Settle automatic saves before the write-capable load returns so
+            // no pending write can land between the runner's final read and
+            // its serialized save, including when the load itself throws.
+            const load = withAutomaticSaves(async (saves) => {
+                assertSerialWriteEntry(loadOptions)
+                const { state, messages } = await loadCompressionTarget(
+                    sessionID,
+                    undefined,
+                    true,
+                    {
+                        ...options.storage,
+                        signal: loadOptions.signal,
+                        assertOwnership: loadOptions.assertOwnership,
+                    },
+                    {
+                        permission: loadOptions.expectedPermission,
+                        allowSubAgents: config.experimental.allowSubAgents,
+                    },
+                    saves.defer,
+                )
+                return { state, messages }
+            })
+            // The reload and every automatic save it defers run inside the
+            // session's critical section, so an in-band command cannot publish
+            // a newer state between this read and those writes.
+            return await serial(sessionID, load)
+        },
+        loadPlan,
+        lock: oobLock,
+        emit: (name, data) => emitCompressEvent(name, data),
+        onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
+        onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
+        run: createOutOfBandRunAdapter({
+            run: runOutOfBandAgent,
+            session: oobSessionApi,
+            host: oobHost,
+            runtime: oobRuntime,
+            directory: ctx.location.directory,
+            storage: oobWriteStorage,
+            removeChild: removeOobChild,
+            // RPC runs are outside `serial`; the runner's final read and save
+            // join the session's existing critical section so an in-band save
+            // cannot land between them.
+            serialize: serial,
+        }),
+    })
+    const registration = await ctx.rpc.register(rpc, {
         status: async () => ({ enabled: config.commands.enabled, ...getPluginIdentity() }),
-        snapshot: ({ sessionID }) =>
-            serial(sessionID, async () => {
-                const { state, messages } = await load(sessionID)
+        snapshot: (input) => {
+            const { sessionID } = input as { sessionID: string }
+            const runSnapshot = withAutomaticSaves(async (saves) => {
+                const { state, messages } = await load(
+                    sessionID,
+                    undefined,
+                    false,
+                    undefined,
+                    saves.defer,
+                )
+                await saves.settled()
                 syncCompressionBlocks(state, logger, messages)
                 return {
                     manualMode: !!state.manualMode,
@@ -706,17 +1462,25 @@ export async function setup(ctx: Plugin.Context) {
                         state.compressPermission !== "deny" &&
                         (!state.isSubAgent || config.experimental.allowSubAgents),
                     context: analyzeContextTokens(state, messages),
-                    stats: await buildStatsReport(state, logger),
+                    stats: await buildStatsReport(state, logger, options.storage),
                 }
-            }),
-        manual: ({ sessionID, enabled }) =>
-            serial(sessionID, async () => {
-                const { state } = await load(sessionID)
+            })
+            return serial(sessionID, runSnapshot)
+        },
+        manual: (input) => {
+            const { sessionID, enabled } = input as { sessionID: string; enabled: boolean }
+            const runManual = withAutomaticSaves(async (saves) => {
+                const { state } = await load(sessionID, undefined, false, undefined, saves.defer)
+                await saves.settled()
                 state.manualMode = enabled ? "active" : false
-                await saveSessionState(state, logger)
+                await saveSessionState(state, logger, undefined, options.storage)
                 return {}
-            }),
+            })
+            return serial(sessionID, runManual)
+        },
+        compress: (input, context) => compressRpc(input as CompressInput, context.error),
     })
+    emitCompressEvent = (name, data) => registration.events.emit(name, data as never)
     logger.info("DCP V2 initialized")
     return () => {
         sessions.clear()

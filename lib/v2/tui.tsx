@@ -1,9 +1,20 @@
 /** @jsxImportSource @opentui/solid */
 import type { Plugin } from "@opencode/plugin/tui"
 import { ContextDialog, PanelDialog, StatsDialog, StatusDialog } from "../tui/dialogs"
-import type { ViewApi } from "../tui/types"
+import type { ViewApi, StatsReport } from "../tui/types"
+import type { analyzeContextTokens } from "../commands/context"
 import { rpc } from "./rpc"
 import { panelTheme } from "./theme"
+
+/** Results are portable JSON Schema, so the client returns untyped payloads. */
+type StatusResult = { enabled: boolean; version: string; commit: string }
+type SnapshotResult = {
+    manualMode: boolean
+    canCompress: boolean
+    blockedReason?: string
+    context: ReturnType<typeof analyzeContextTokens>
+    stats: StatsReport
+}
 
 export async function setup(ctx: Plugin.Context) {
     const client = ctx.client.rpc(rpc)
@@ -38,7 +49,7 @@ export async function setup(ctx: Plugin.Context) {
         }
         const sessionID = route.sessionID
         try {
-            const status = await client.status({}, options())
+            const status = (await client.status({}, options())) as StatusResult
             if (!status.enabled) {
                 show(() => (
                     <StatusDialog
@@ -50,7 +61,7 @@ export async function setup(ctx: Plugin.Context) {
                 ))
                 return
             }
-            const data = await client.snapshot({ sessionID }, options())
+            const data = (await client.snapshot({ sessionID }, options())) as SnapshotResult
             const back = () => {
                 void open()
             }

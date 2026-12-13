@@ -1,6 +1,6 @@
 import type { PluginConfig } from "../config"
 import type { Logger } from "../logger"
-import type { CompressionBlock, SessionState, WithParts } from "../state"
+import type { CompressionBlock, SessionState, StorageOptions, WithParts } from "../state"
 import { saveSessionState } from "../state"
 import { assignMessageRefs, formatBlockRef, parseBoundaryId } from "../message-ids"
 import { isIgnoredUserMessage } from "../messages/query"
@@ -20,6 +20,7 @@ import {
 import {
     createOobSessionLock,
     OOB_LOCK_HEARTBEAT_MS,
+    type OobLockHandle,
     type OobLockOptions,
     type OobSessionLock,
 } from "./oob-lock"
@@ -35,20 +36,163 @@ export interface OutOfBandSessionApi {
     get(input: any): Promise<any>
     synthetic(input: any): Promise<any>
     interrupt?(input: any): Promise<any>
-    remove?(input: any): Promise<any>
+}
+
+/**
+ * Disposes a child session through an injected adapter. The pinned
+ * `@opencode/plugin` 2.0.4 adapter exposes `interrupt` but no session removal
+ * method, so production supplies an abort-based implementation and a missing
+ * adapter must fail closed instead of silently leaking the child.
+ */
+export type RemoveChild = (childSessionID: string) => Promise<void>
+
+export interface LoadTargetOptions {
+    /** Cancels a load that outlives the run's absolute deadline. */
+    signal?: AbortSignal
+    /**
+     * Projection/reload path. The loader must not initialize, migrate, or
+     * persist state and must not require write ownership.
+     */
+    readOnly?: boolean
+    /** Publication fence for a write-capable load (run or lock token). */
+    assertOwnership?: () => void
+    /**
+     * The caller already holds the per-session critical section around this
+     * load. The loader must run inline instead of queueing behind the caller.
+     */
+    alreadySerialized?: boolean
 }
 
 export type LoadTarget = (
     sessionID: string,
+    options?: LoadTargetOptions,
 ) => Promise<{ state: SessionState; messages: WithParts[]; allMessages?: WithParts[] }>
+
+/**
+ * The plugin's existing per-session serial queue, exposed as a seam. The RPC
+ * path runs outside it, so its final read and publication must join the same
+ * critical section as in-band savers instead of inventing another lock.
+ */
+export type OobSerialize = <T>(sessionID: string, operation: () => Promise<T>) => Promise<T>
 
 export interface LegacyRangeExecutor {
     execute(args: CompressRangeToolArgs, toolCtx: any): Promise<string>
 }
 
-export type LegacyFor = (state: SessionState) => LegacyRangeExecutor
+export interface LegacyRangeHooks {
+    /** Carries a worker-write persistence failure back to the run. */
+    onPersistenceError?: (error: unknown) => void
+    /** Persistence seam bound to this run's ownership/cancellation signal. */
+    storage?: StorageOptions
+    /** Throws a typed error once this run no longer owns the target. */
+    assertOwnership?: () => void
+    /** Grants only this authorized invocation a manual-mode bypass. */
+    manualModeBypass?: boolean
+}
+
+export type LegacyFor = (state: SessionState, hooks: LegacyRangeHooks) => LegacyRangeExecutor
 
 export type OutOfBandStopReason = "completed" | "timeout" | "budget" | "no-progress" | "failed"
+
+/**
+ * A validated target left this plugin's workspace (directory or workspace ID
+ * changed) between the initial load and the runner's first reload. Callers
+ * must treat the run as failed without touching the now-foreign session state.
+ */
+export class OobTargetLocationError extends Error {
+    constructor(message = "The target session moved out of this plugin's workspace.") {
+        super(message)
+        this.name = "OobTargetLocationError"
+    }
+}
+
+/**
+ * A worker write could not be persisted with the plugin's storage adapter.
+ * The RPC layer must report a typed failure instead of a successful run.
+ */
+export class OobPersistenceError extends Error {
+    constructor(message = "The compressed session state could not be saved.") {
+        super(message)
+        this.name = "OobPersistenceError"
+    }
+}
+
+/**
+ * A worker write was still suspended when its run timed out, was revoked, or
+ * lost the session lock. The write must not commit over the next holder.
+ */
+export class OobWriteRevokedError extends Error {
+    constructor(message = "The out-of-band run no longer owns the target session.") {
+        super(message)
+        this.name = "OobWriteRevokedError"
+    }
+}
+
+/**
+ * A write fence was entered after the run's absolute monotonic deadline. The
+ * write must not start, and the expiry is a timeout rather than a persistence
+ * failure.
+ */
+export class OobDeadlineExceededError extends Error {
+    constructor(message = "The out-of-band run deadline expired before the write.") {
+        super(message)
+        this.name = "OobDeadlineExceededError"
+    }
+}
+
+/**
+ * The exact target record used for initialization no longer permits this
+ * compression (permission revoked or the session became a subagent). The run
+ * must fail before any state is initialized, migrated, or saved.
+ */
+export class OobPermissionDeniedError extends Error {
+    readonly reason: "permission" | "subagent"
+
+    constructor(reason: "permission" | "subagent") {
+        super("The target session is no longer eligible for out-of-band compression.")
+        this.name = "OobPermissionDeniedError"
+        this.reason = reason
+    }
+}
+
+/** A child session existed but no disposal adapter was configured. */
+export class OobChildDisposalError extends Error {
+    constructor(message = "The out-of-band child session could not be disposed.") {
+        super(message)
+        this.name = "OobChildDisposalError"
+    }
+}
+
+/**
+ * Cleanup could not re-validate the target, so this process must not publish
+ * the run's state. The RPC layer reports a typed failure and never saves.
+ */
+export class OobPublicationBlockedError extends Error {
+    readonly reason: "validation-timeout" | "validation-failed"
+
+    constructor(reason: "validation-timeout" | "validation-failed") {
+        super("The compressed session state could not be published.")
+        this.name = "OobPublicationBlockedError"
+        this.reason = reason
+    }
+}
+
+/**
+ * Ownership token captured when the run acquires the lock. Tool writes and
+ * cleanup persistence consult it before committing; aborting the signal also
+ * cancels any filesystem write already in flight.
+ */
+export interface OobRunOwnership {
+    runId: string
+    active: boolean
+    controller: AbortController
+}
+
+/**
+ * The single final-publication outcome. The runner owns the only authoritative
+ * save; a caller must never persist state unless this says `saved`.
+ */
+export type OutOfBandPublication = { kind: "saved" } | { kind: "skipped"; reason: "deadline" }
 
 export interface OutOfBandResult {
     chunks: number
@@ -62,6 +206,8 @@ export interface OutOfBandResult {
     report?: string
     runId?: string
     childSessionID?: string
+    /** Whether the runner committed the final state for this result. */
+    publication?: OutOfBandPublication
     budget?: {
         writes: number
         maxWrites: number
@@ -80,6 +226,8 @@ export const OOB_TOOL_NAMES = ["dcp_oob_overview", "dcp_oob_read", "dcp_oob_comp
 export const OOB_DEFAULT_INSTRUCTION =
     "Reduce the context as much as safely possible without losing information needed to continue the work."
 export const OOB_WALL_CLOCK_MS = 30 * 60 * 1000
+/** Bound for post-timeout cleanup (interrupt, child removal, validation, save). */
+export const OOB_CLEANUP_TIMEOUT_MS = 5_000
 /** Global read-token budget across all worker rounds. */
 export const OOB_READ_TOKEN_BUDGET = 8_000_000
 /** Per-worker read-token budget, so one child cannot fill its own context. */
@@ -119,6 +267,10 @@ export interface OobRun {
     runId: string
     startedAt: number
     expiresAt: number
+    /** Absolute monotonic deadline supplied by the caller, when present. */
+    deadlineAt?: number
+    /** Monotonic clock paired with `deadlineAt` for write fences. */
+    now: () => number
     agent?: string
     directory: string
     instruction: string
@@ -129,6 +281,12 @@ export interface OobRun {
     maxWrites: number
     maxReadTokens: number
     lastProjectedTokens: number
+    /**
+     * Tokens, active block count, and committed write count captured together
+     * at the latest successful write. The timeout fallback reads this as one
+     * unit so a later read-only projection cannot mix values from two commits.
+     */
+    committed?: { tokens: number; blocks: number; chunks: number }
     /**
      * Cumulative net token reduction used for projections. Starts with prior
      * rounds' total, then successful writes add to it.
@@ -144,6 +302,10 @@ export interface OobRun {
     blockReads: Map<number, string>
     /** Raw transcripts that the child has read to completion, keyed by start:end ref. */
     rangeReads: Map<string, string>
+    /** First worker-write persistence failure observed in this run. */
+    persistenceError?: unknown
+    /** Lock/write ownership token captured when the run acquired the lock. */
+    ownership: OobRunOwnership
 }
 
 export interface OutOfBandRuntime {
@@ -159,8 +321,17 @@ export interface OutOfBandToolHost {
     runtime: OutOfBandRuntime
     loadTarget: LoadTarget
     legacyFor: LegacyFor
+    /** Persistence seam for worker writes; defaults to the real filesystem. */
+    storage?: StorageOptions
     /** Cross-process per-session lock shared by every OOB entry point. */
     lock?: OobSessionLock
+    /**
+     * The plugin's per-session serial queue. The worker write tool wraps its
+     * complete read/validate/mutate/save in this seam; the command and RPC
+     * paths must release it before starting a runner so an independently
+     * dispatched tool callback can acquire it normally.
+     */
+    serialize?: OobSerialize
 }
 
 export interface OutOfBandAgentInput {
@@ -175,8 +346,32 @@ export interface OutOfBandAgentInput {
     onChildSessionCreated?: (childSessionID: string) => void
     /** Called after a child is removed, so cached isolation can be dropped. */
     onChildSessionRemoved?: (childSessionID: string) => void
+    /**
+     * Disposes a child session. Production wires this to the plugin SDK's
+     * supported abort surface; a missing adapter is recorded and fails closed
+     * for a late child instead of silently leaking it.
+     */
+    removeChild?: RemoveChild
+    /**
+     * Skip the legacy synthetic summary. RPC-driven runs stream their own
+     * result and must never copy worker text into the public transcript.
+     */
+    suppressSyntheticNotice?: boolean
     /** Test-only override for the wall-clock watchdog. */
     timeoutMs?: number
+    /**
+     * Monotonic clock used for every deadline comparison. The RPC handler and
+     * runner share one source so a work budget cannot be rebuilt from wall
+     * clock time.
+     */
+    now?: () => number
+    /**
+     * One absolute monotonic deadline computed by the caller. When present the
+     * runner must use it verbatim instead of deriving another deadline.
+     */
+    deadlineAt?: number
+    /** Test-only bound for post-timeout cleanup (interrupt/remove/validation). */
+    cleanupTimeoutMs?: number
     /** Test-only override for the per-round write budget. */
     roundWriteBudget?: number
     /** Test-only override for the per-round read-token budget. */
@@ -187,10 +382,26 @@ export interface OutOfBandAgentInput {
     roundToolCallBudget?: number
     /** Cross-process per-session lock; defaults to host.lock. */
     lock?: OobSessionLock
+    /**
+     * A lock already acquired by the caller (the fail-fast admission path).
+     * The runner takes ownership and releases it in its finally block.
+     */
+    lockHandle?: OobLockHandle
     /** Test-only options for the default lock when neither lock is injected. */
     lockOptions?: OobLockOptions
     /** Test-only override for the lock heartbeat cadence. */
     lockHeartbeatIntervalMs?: number
+    /**
+     * Persistence seam for the cleanup save. RPC-driven runs pass the plugin's
+     * setup storage so unit tests observe the save through an in-memory fake.
+     */
+    storage?: StorageOptions
+    /**
+     * Per-session serial seam used for the final cleanup read and save. The
+     * RPC path is not already serialized, so it must join the session's
+     * critical section; the command path already holds it and omits this.
+     */
+    serialize?: OobSerialize
 }
 
 export function isDcpNoticeMessage(message: any): boolean {
@@ -681,6 +892,12 @@ export interface RecompressedBlockInput {
     compressCallId?: string
     /** When set, reject if the block changed since this exact summary was read. */
     expectedSummary?: string
+    /** Persistence seam for the replacement save. */
+    storage?: StorageOptions
+    /** Re-checked immediately before the replacement is committed. */
+    assertOwnership?: () => void
+    /** Notified when the replacement save fails, before the error is rethrown. */
+    onPersistenceError?: (error: unknown) => void
 }
 
 export interface RecompressedBlockResult {
@@ -798,7 +1015,14 @@ export async function applyRecompressedBlock(
     if (created) {
         created.durationMs = Date.now() - started
     }
-    await saveSessionState(state, input.logger)
+    try {
+        input.assertOwnership?.()
+        await saveSessionState(state, input.logger, undefined, input.storage)
+    } catch (error) {
+        input.assertOwnership?.()
+        input.onPersistenceError?.(error)
+        throw error
+    }
 
     return {
         blockId,
@@ -923,6 +1147,20 @@ function requireRun(host: OutOfBandToolHost, childSessionID: string): OobRun {
     return run
 }
 
+/** Re-check the lock/write ownership token at a commit point. */
+export function assertRunOwnership(run: OobRun): void {
+    if (!run.ownership.active) {
+        throw new OobWriteRevokedError()
+    }
+    // The persistence adapter calls this fence twice: once before directory
+    // preparation and once immediately before `writeFile`. Checking the run's
+    // monotonic deadline here stops a write whose preparation crossed it.
+    if (run.deadlineAt !== undefined && run.now() >= run.deadlineAt) {
+        run.status = "timeout"
+        throw new OobDeadlineExceededError()
+    }
+}
+
 function assertRunMutable(host: OutOfBandToolHost, run: OobRun): void {
     if (host.runtime.runs.get(run.childSessionID) !== run) {
         throw new Error("DCP out-of-band run was revoked before the write.")
@@ -948,8 +1186,22 @@ function assertRunMutable(host: OutOfBandToolHost, run: OobRun): void {
 async function loadRunTarget(
     host: OutOfBandToolHost,
     run: OobRun,
+    writeCapable = false,
+    alreadySerialized = false,
 ): Promise<{ state: SessionState; messages: WithParts[] }> {
-    const loaded = await host.loadTarget(run.targetSessionID)
+    // Read-only projections must never initialize, migrate, or save state.
+    // Write-capable loads carry the run's ownership token into the storage
+    // adapter, so a load that resumes after lock hand-off cannot publish.
+    const loaded = await host.loadTarget(
+        run.targetSessionID,
+        writeCapable
+            ? {
+                  signal: run.ownership.controller.signal,
+                  assertOwnership: () => assertRunOwnership(run),
+                  alreadySerialized,
+              }
+            : { readOnly: true },
+    )
     if (loaded.state.sessionId !== run.targetSessionID) {
         throw new Error(
             "DCP out-of-band tool rejected: the loaded session does not match the bound target.",
@@ -992,9 +1244,132 @@ function sliceByTokenBudget(
     }
 }
 
+/**
+ * V2-facing descriptor for a worker tool. The legacy definition remains the
+ * internal implementation for the shared V1 executor, but the plugin
+ * registration consumes only this portable schema/executor pair.
+ */
 export interface OutOfBandToolDefinition {
     name: (typeof OOB_TOOL_NAMES)[number]
+    description: string
+    input: Record<string, unknown>
+    output: Record<string, unknown>
+    execute(
+        input: Record<string, unknown>,
+        context: { sessionID: string },
+    ): Promise<{ output: string }>
     definition: ToolDefinition
+}
+
+function toolSchema(
+    properties: Record<string, unknown>,
+    required: string[],
+): Record<string, unknown> {
+    return {
+        type: "object",
+        properties,
+        required,
+        additionalProperties: false,
+    }
+}
+
+function outOfBandInputSchema(name: (typeof OOB_TOOL_NAMES)[number]): Record<string, unknown> {
+    if (name === "dcp_oob_overview") {
+        return toolSchema(
+            {
+                cursor: {
+                    type: "integer",
+                    minimum: 0,
+                    description:
+                        "Candidate-range cursor returned as nextCursor by a previous call.",
+                },
+                limit: {
+                    type: "integer",
+                    minimum: 1,
+                    maximum: 25,
+                    description: "Maximum number of candidate ranges to return (default 8).",
+                },
+            },
+            [],
+        )
+    }
+    if (name === "dcp_oob_read") {
+        return toolSchema(
+            {
+                startRef: {
+                    type: "string",
+                    description: "Message ref from overview, or a single active block ref.",
+                },
+                endRef: {
+                    type: "string",
+                    description: "Optional end message ref for a raw range. Defaults to startRef.",
+                },
+                cursor: {
+                    type: "integer",
+                    minimum: 0,
+                    description: "Character cursor returned as nextCursor by a previous read.",
+                },
+                maxTokens: {
+                    type: "integer",
+                    minimum: 1,
+                    maximum: OOB_MAX_READ_TOKENS,
+                    description: `Maximum tokens for this read (default ${OOB_DEFAULT_READ_TOKENS}). The plugin also enforces a cumulative read budget.`,
+                },
+            },
+            ["startRef"],
+        )
+    }
+    return toolSchema(
+        {
+            topic: {
+                type: "string",
+                description: "Short label (3-5 words) for the compression block.",
+            },
+            startId: {
+                type: "string",
+                description:
+                    "Start ref. Use message refs for a raw range, or the same active block ref in both startId and endId to replace one block summary.",
+            },
+            endId: {
+                type: "string",
+                description:
+                    "End ref. Must be a message ref for a raw range, or match startId for a block.",
+            },
+            summary: {
+                type: "string",
+                description: "Dense, faithful summary replacing the selected content.",
+            },
+        },
+        ["topic", "startId", "endId", "summary"],
+    )
+}
+
+/**
+ * Typed V2 executor over the shared worker implementation. Errors propagate
+ * unchanged, and the established string result is exposed as the V2 output.
+ */
+function outOfBandExecutor(definition: ToolDefinition): OutOfBandToolDefinition["execute"] {
+    return async (input, context) =>
+        (await definition.execute(
+            input as never,
+            {
+                sessionID: context.sessionID,
+            } as never,
+        )) as { output: string }
+}
+
+function outOfBandDefinition(
+    name: (typeof OOB_TOOL_NAMES)[number],
+    definition: ToolDefinition,
+): OutOfBandToolDefinition {
+    return {
+        name,
+        description: definition.description,
+        input: outOfBandInputSchema(name),
+        output: { type: "string" },
+        execute: outOfBandExecutor(definition),
+        definition,
+    }
 }
 
 export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefinition[] {
@@ -1267,233 +1642,294 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
         },
         async execute(args, toolCtx) {
             const run = requireRun(host, toolCtx.sessionID)
-            if (run.status !== "running") {
-                throw new Error(
-                    run.status === "budget-exhausted"
-                        ? "DCP out-of-band write budget is exhausted; stop writing and report."
-                        : `DCP out-of-band run is ${run.status}; no further writes are allowed.`,
-                )
-            }
-
-            const loaded = await loadRunTarget(host, run)
-            if (loaded.state.compressPermission !== "allow") {
-                throw new Error(
-                    'DCP out-of-band compression requires compress permission "allow" for the target session.',
-                )
-            }
-            const actualRevision = targetRevision(loaded.state, loaded.messages)
-            if (run.revision !== actualRevision) {
-                throw new Error(
-                    "DCP out-of-band write rejected: the target context changed since the last successful write. Call dcp_oob_overview again, re-read the content, and retry.",
-                )
-            }
-            assertRunMutable(host, run)
-
-            const start = parseBoundaryId(args.startId, loaded.state.idFormat)
-            const end = parseBoundaryId(args.endId, loaded.state.idFormat)
-            if (!start || !end) {
-                throw new Error(
-                    "startId and endId must be message refs, or the same active block ref.",
-                )
-            }
-
-            const callId = `oob-${run.runId}-${run.writes + 1}`
-            let blockRef: string
-            let summaryTokens: number
-            let reclaimedTokens: number
-            let afterLoad = loaded
-
-            if (start.kind === "compressed-block" || end.kind === "compressed-block") {
-                if (
-                    start.kind !== "compressed-block" ||
-                    end.kind !== "compressed-block" ||
-                    start.blockId !== end.blockId
-                ) {
+            // The complete worker write (fresh read, revision/permission/
+            // ownership validation, mutation, and save) runs inside ONE
+            // per-target critical section. An in-band tool cannot publish a
+            // newer block between the read and the save. The registry exposes
+            // the same queue the command host uses; when no seam is supplied
+            // (unit fixtures) the body runs inline.
+            const executeWrite = async () => {
+                if (run.status !== "running") {
                     throw new Error(
-                        "Mixed or multi-block ranges are not supported. Compress raw message ranges with message refs, or replace exactly one active block with the same block ref in startId and endId.",
+                        run.status === "budget-exhausted"
+                            ? "DCP out-of-band write budget is exhausted; stop writing and report."
+                            : `DCP out-of-band run is ${run.status}; no further writes are allowed.`,
                     )
                 }
-                const block = loaded.state.prune.messages.blocksById.get(start.blockId)
-                if (!block || !block.active || block.deactivatedByUser) {
+
+                const loaded = await loadRunTarget(host, run, true, true)
+                if (loaded.state.compressPermission !== "allow") {
                     throw new Error(
-                        `Compressed block ${args.startId} is not active. Call dcp_oob_overview again.`,
+                        'DCP out-of-band compression requires compress permission "allow" for the target session.',
                     )
                 }
-                const readSummary = run.blockReads.get(block.blockId)
-                if (readSummary === undefined) {
+                const actualRevision = targetRevision(loaded.state, loaded.messages)
+                if (run.revision !== actualRevision) {
                     throw new Error(
-                        `Read compressed block ${args.startId} to completion with dcp_oob_read before replacing it.`,
-                    )
-                }
-                if (readSummary !== block.summary) {
-                    throw new Error(
-                        `Compressed block ${args.startId} changed since it was read. Read it again before replacing it.`,
+                        "DCP out-of-band write rejected: the target context changed since the last successful write. Call dcp_oob_overview again, re-read the content, and retry.",
                     )
                 }
                 assertRunMutable(host, run)
 
-                const replaced = await applyRecompressedBlock({
-                    state: loaded.state,
-                    messages: loaded.messages,
-                    logger: host.logger,
-                    block,
-                    summary: args.summary,
-                    topic: args.topic,
-                    compressCallId: callId,
-                    expectedSummary: readSummary,
-                })
-                run.blockReads.delete(block.blockId)
-                blockRef = formatBlockRef(replaced.blockId, loaded.state.idFormat)
-                summaryTokens = replaced.summaryTokens
-                reclaimedTokens = replaced.reclaimedTokens
-                afterLoad = await loadRunTarget(host, run)
-            } else {
-                const startMessageId = loaded.state.messageIds.byRef.get(start.ref)
-                const endMessageId = loaded.state.messageIds.byRef.get(end.ref)
-                if (!startMessageId || !endMessageId) {
+                const start = parseBoundaryId(args.startId, loaded.state.idFormat)
+                const end = parseBoundaryId(args.endId, loaded.state.idFormat)
+                if (!start || !end) {
                     throw new Error(
-                        "startId or endId is not mapped to a current message. Call dcp_oob_overview again.",
-                    )
-                }
-                const startIndex = loaded.messages.findIndex(
-                    (message) => message.info.id === startMessageId,
-                )
-                const endIndex = loaded.messages.findIndex(
-                    (message) => message.info.id === endMessageId,
-                )
-                if (startIndex === -1 || endIndex === -1) {
-                    throw new Error(
-                        "startId or endId is no longer in the target context. Call dcp_oob_overview again.",
-                    )
-                }
-                if (startIndex > endIndex) {
-                    throw new Error("startId appears after endId.")
-                }
-                const readText = run.rangeReads.get(`${start.ref}:${end.ref}`)
-                if (readText === undefined) {
-                    throw new Error(
-                        `Read messages ${start.ref}..${end.ref} to completion with dcp_oob_read before compressing this range.`,
-                    )
-                }
-                if (buildTranscript(loaded.messages, startIndex, endIndex) !== readText) {
-                    throw new Error(
-                        "DCP out-of-band write rejected: the raw range changed since it was read. Re-read it and retry.",
+                        "startId and endId must be message refs, or the same active block ref.",
                     )
                 }
 
-                const beforeBlockIds = new Set(loaded.state.prune.messages.blocksById.keys())
-                const messageID =
-                    [...loaded.messages]
+                const callId = `oob-${run.runId}-${run.writes + 1}`
+                let blockRef: string
+                let summaryTokens: number
+                let reclaimedTokens: number
+                let afterLoad = loaded
+
+                /**
+                 * Record the committed write's metrics before any post-commit
+                 * await. The write has already mutated `loaded.state` in place, so
+                 * the timeout fallback can read one coherent {tokens, blocks,
+                 * chunks} snapshot even when the immediate reload that follows
+                 * stalls or fails. Without this, a persistence success followed by
+                 * a stalled reload reports the previous projection and omits the
+                 * committed chunk.
+                 */
+                const recordCommit = (reclaimed: number): void => {
+                    run.writes += 1
+                    run.reclaimedTokens += reclaimed
+                    const projection = projectContextTokens(
+                        loaded.state,
+                        loaded.messages,
+                        run.reclaimedTokens,
+                    )
+                    run.lastProjectedTokens = projection.projectedContextTokens
+                    run.committed = {
+                        tokens: projection.projectedContextTokens,
+                        blocks: loaded.state.prune.messages.activeBlockIds.size,
+                        chunks: run.writes,
+                    }
+                    run.revision = targetRevision(loaded.state, loaded.messages)
+                    if (reclaimed <= 0) {
+                        run.consecutiveNoProgress++
+                    } else {
+                        run.consecutiveNoProgress = 0
+                    }
+                }
+
+                if (start.kind === "compressed-block" || end.kind === "compressed-block") {
+                    if (
+                        start.kind !== "compressed-block" ||
+                        end.kind !== "compressed-block" ||
+                        start.blockId !== end.blockId
+                    ) {
+                        throw new Error(
+                            "Mixed or multi-block ranges are not supported. Compress raw message ranges with message refs, or replace exactly one active block with the same block ref in startId and endId.",
+                        )
+                    }
+                    const block = loaded.state.prune.messages.blocksById.get(start.blockId)
+                    if (!block || !block.active || block.deactivatedByUser) {
+                        throw new Error(
+                            `Compressed block ${args.startId} is not active. Call dcp_oob_overview again.`,
+                        )
+                    }
+                    const readSummary = run.blockReads.get(block.blockId)
+                    if (readSummary === undefined) {
+                        throw new Error(
+                            `Read compressed block ${args.startId} to completion with dcp_oob_read before replacing it.`,
+                        )
+                    }
+                    if (readSummary !== block.summary) {
+                        throw new Error(
+                            `Compressed block ${args.startId} changed since it was read. Read it again before replacing it.`,
+                        )
+                    }
+                    assertRunMutable(host, run)
+
+                    const replaced = await applyRecompressedBlock({
+                        state: loaded.state,
+                        messages: loaded.messages,
+                        logger: host.logger,
+                        block,
+                        summary: args.summary,
+                        topic: args.topic,
+                        compressCallId: callId,
+                        expectedSummary: readSummary,
+                        storage: {
+                            ...host.storage,
+                            signal: run.ownership.controller.signal,
+                            assertOwnership: () => assertRunOwnership(run),
+                        },
+                        assertOwnership: () => assertRunOwnership(run),
+                        onPersistenceError: (error) => {
+                            run.persistenceError ??= error
+                        },
+                    })
+                    run.blockReads.delete(block.blockId)
+                    blockRef = formatBlockRef(replaced.blockId, loaded.state.idFormat)
+                    summaryTokens = replaced.summaryTokens
+                    reclaimedTokens = replaced.reclaimedTokens
+                    recordCommit(reclaimedTokens)
+                    afterLoad = await loadRunTarget(host, run, true, true)
+                } else {
+                    const startMessageId = loaded.state.messageIds.byRef.get(start.ref)
+                    const endMessageId = loaded.state.messageIds.byRef.get(end.ref)
+                    if (!startMessageId || !endMessageId) {
+                        throw new Error(
+                            "startId or endId is not mapped to a current message. Call dcp_oob_overview again.",
+                        )
+                    }
+                    const startIndex = loaded.messages.findIndex(
+                        (message) => message.info.id === startMessageId,
+                    )
+                    const endIndex = loaded.messages.findIndex(
+                        (message) => message.info.id === endMessageId,
+                    )
+                    if (startIndex === -1 || endIndex === -1) {
+                        throw new Error(
+                            "startId or endId is no longer in the target context. Call dcp_oob_overview again.",
+                        )
+                    }
+                    if (startIndex > endIndex) {
+                        throw new Error("startId appears after endId.")
+                    }
+                    const readText = run.rangeReads.get(`${start.ref}:${end.ref}`)
+                    if (readText === undefined) {
+                        throw new Error(
+                            `Read messages ${start.ref}..${end.ref} to completion with dcp_oob_read before compressing this range.`,
+                        )
+                    }
+                    if (buildTranscript(loaded.messages, startIndex, endIndex) !== readText) {
+                        throw new Error(
+                            "DCP out-of-band write rejected: the raw range changed since it was read. Re-read it and retry.",
+                        )
+                    }
+
+                    const beforeBlockIds = new Set(loaded.state.prune.messages.blocksById.keys())
+                    // The range was read successfully, so at least one non-notice
+                    // message with a string id exists in the loaded context.
+                    const anchor = [...loaded.messages]
                         .reverse()
                         .find(
                             (message) =>
                                 typeof message.info?.id === "string" &&
                                 !isDcpNoticeMessage(message),
-                        )?.info?.id ?? loaded.messages[loaded.messages.length - 1]?.info?.id
-                if (!messageID) {
-                    throw new Error("The target session has no messages to anchor a compression.")
-                }
+                        )
+                    const messageID = anchor!.info.id
 
-                assertRunMutable(host, run)
-                // The command host already holds serial(targetSessionID). The
-                // child must apply directly to the target and never re-enter it.
-                loaded.state.manualMode = "compress-pending"
-                await host.legacyFor(loaded.state).execute(
-                    {
-                        topic: args.topic.slice(0, 80),
-                        content: [
-                            {
-                                startId: start.ref,
-                                endId: end.ref,
-                                summary: args.summary,
+                    assertRunMutable(host, run)
+                    // The command host already holds serial(targetSessionID). The
+                    // child must apply directly to the target and never re-enter it.
+                    // The bypass is scoped to this one authorized invocation and
+                    // never lives on SessionState, so an ordinary compress tool
+                    // sharing the target state can neither see nor inherit it.
+                    await host
+                        .legacyFor(loaded.state, {
+                            onPersistenceError: (error) => {
+                                run.persistenceError ??= error
                             },
-                        ],
-                    },
-                    {
-                        sessionID: run.targetSessionID,
-                        messageID,
-                        callID: callId,
-                        agent: run.agent ?? "build",
-                        directory: run.directory,
-                        worktree: run.directory,
-                        abort: new AbortController().signal,
-                        ask: async () => {},
-                        metadata: () => {},
-                    },
-                )
+                            storage: {
+                                ...host.storage,
+                                signal: run.ownership.controller.signal,
+                                assertOwnership: () => assertRunOwnership(run),
+                            },
+                            assertOwnership: () => assertRunOwnership(run),
+                            manualModeBypass: true,
+                        })
+                        .execute(
+                            {
+                                topic: args.topic.slice(0, 80),
+                                content: [
+                                    {
+                                        startId: start.ref,
+                                        endId: end.ref,
+                                        summary: args.summary,
+                                    },
+                                ],
+                            },
+                            {
+                                sessionID: run.targetSessionID,
+                                messageID,
+                                callID: callId,
+                                agent: run.agent ?? "build",
+                                directory: run.directory,
+                                worktree: run.directory,
+                                abort: new AbortController().signal,
+                                ask: async () => {},
+                                metadata: () => {},
+                            },
+                        )
 
-                afterLoad = await loadRunTarget(host, run)
-                const created =
-                    [...afterLoad.state.prune.messages.blocksById.values()].find(
-                        (block) => block.compressCallId === callId,
-                    ) ??
-                    [...afterLoad.state.prune.messages.blocksById.values()]
-                        .filter((block) => !beforeBlockIds.has(block.blockId))
-                        .sort((left, right) => right.blockId - left.blockId)[0]
-                if (!created) {
-                    throw new Error("The range compressor did not create a compression block.")
+                    const created =
+                        [...loaded.state.prune.messages.blocksById.values()].find(
+                            (block) => block.compressCallId === callId,
+                        ) ??
+                        [...loaded.state.prune.messages.blocksById.values()]
+                            .filter((block) => !beforeBlockIds.has(block.blockId))
+                            .sort((left, right) => right.blockId - left.blockId)[0]
+                    if (!created) {
+                        throw new Error("The range compressor did not create a compression block.")
+                    }
+                    blockRef = activeBlockRef(created, loaded.state)
+                    summaryTokens = created.summaryTokens
+                    const consumedSummaryTokens = created.consumedBlockIds.reduce(
+                        (sum, blockId) =>
+                            sum +
+                            (loaded.state.prune.messages.blocksById.get(blockId)?.summaryTokens ??
+                                0),
+                        0,
+                    )
+                    reclaimedTokens =
+                        created.compressedTokens + consumedSummaryTokens - created.summaryTokens
+                    recordCommit(reclaimedTokens)
+                    afterLoad = await loadRunTarget(host, run, true, true)
                 }
-                blockRef = activeBlockRef(created, afterLoad.state)
-                summaryTokens = created.summaryTokens
-                const consumedSummaryTokens = created.consumedBlockIds.reduce(
-                    (sum, blockId) =>
-                        sum +
-                        (afterLoad.state.prune.messages.blocksById.get(blockId)?.summaryTokens ??
-                            0),
-                    0,
+
+                // The commit snapshot was recorded before the reload. Recompute a
+                // read-only projection only for the tool response; never let it
+                // replace the committed metrics the timeout fallback reads.
+                const projection = projectContextTokens(
+                    afterLoad.state,
+                    afterLoad.messages,
+                    run.reclaimedTokens,
                 )
-                reclaimedTokens =
-                    created.compressedTokens + consumedSummaryTokens - created.summaryTokens
-            }
 
-            run.writes++
-            run.reclaimedTokens += reclaimedTokens
-            const projection = projectContextTokens(
-                afterLoad.state,
-                afterLoad.messages,
-                run.reclaimedTokens,
-            )
-            run.lastProjectedTokens = projection.projectedContextTokens
-            run.revision = targetRevision(afterLoad.state, afterLoad.messages)
-            if (reclaimedTokens <= 0) {
-                run.consecutiveNoProgress++
-            } else {
-                run.consecutiveNoProgress = 0
-            }
+                let budgetLine = `writesRemaining: ${Math.max(0, run.maxWrites - run.writes)}`
+                if (run.consecutiveNoProgress >= OOB_CONSECUTIVE_NO_PROGRESS_LIMIT) {
+                    run.status = "no-progress"
+                    budgetLine =
+                        "status: stopped after consecutive writes with no net token reduction; stop and report"
+                } else if (run.writes >= run.maxWrites) {
+                    run.status = "budget-exhausted"
+                    budgetLine =
+                        "status: round write budget exhausted; stop writing. If more compression is needed, finish with DCP-OOB: CONTINUE so the parent can start a fresh round."
+                }
 
-            let budgetLine = `writesRemaining: ${Math.max(0, run.maxWrites - run.writes)}`
-            if (run.consecutiveNoProgress >= OOB_CONSECUTIVE_NO_PROGRESS_LIMIT) {
-                run.status = "no-progress"
-                budgetLine =
-                    "status: stopped after consecutive writes with no net token reduction; stop and report"
-            } else if (run.writes >= run.maxWrites) {
-                run.status = "budget-exhausted"
-                budgetLine =
-                    "status: round write budget exhausted; stop writing. If more compression is needed, finish with DCP-OOB: CONTINUE so the parent can start a fresh round."
+                return {
+                    output: [
+                        "DCP out-of-band write applied.",
+                        `write: ${run.writes}/${run.maxWrites}`,
+                        `target: ${run.targetSessionID}`,
+                        `block: ${blockRef}`,
+                        `summaryTokens: ${summaryTokens}`,
+                        `reclaimedTokens: ${reclaimedTokens}`,
+                        `projectedContextTokens: ${projection.projectedContextTokens}`,
+                        `reportedContextTokens: ${projection.reportedContextTokens}`,
+                        `modelContextLimit: ${afterLoad.state.modelContextLimit && afterLoad.state.modelContextLimit > 0 ? afterLoad.state.modelContextLimit : "unknown"}`,
+                        `activeCompressionBlocks: ${[...afterLoad.state.prune.messages.blocksById.values()].filter((block) => block.active).length}`,
+                        budgetLine,
+                    ].join("\n"),
+                }
             }
-
-            return {
-                output: [
-                    "DCP out-of-band write applied.",
-                    `write: ${run.writes}/${run.maxWrites}`,
-                    `target: ${run.targetSessionID}`,
-                    `block: ${blockRef}`,
-                    `summaryTokens: ${summaryTokens}`,
-                    `reclaimedTokens: ${reclaimedTokens}`,
-                    `projectedContextTokens: ${run.lastProjectedTokens}`,
-                    `reportedContextTokens: ${projection.reportedContextTokens}`,
-                    `modelContextLimit: ${afterLoad.state.modelContextLimit && afterLoad.state.modelContextLimit > 0 ? afterLoad.state.modelContextLimit : "unknown"}`,
-                    `activeCompressionBlocks: ${[...afterLoad.state.prune.messages.blocksById.values()].filter((block) => block.active).length}`,
-                    budgetLine,
-                ].join("\n"),
-            }
+            return host.serialize
+                ? host.serialize(run.targetSessionID, executeWrite)
+                : executeWrite()
         },
     })
 
     return [
-        { name: "dcp_oob_overview", definition: overview },
-        { name: "dcp_oob_read", definition: read },
-        { name: "dcp_oob_compress", definition: compress },
+        outOfBandDefinition("dcp_oob_overview", overview),
+        outOfBandDefinition("dcp_oob_read", read),
+        outOfBandDefinition("dcp_oob_compress", compress),
     ]
 }
 
@@ -1520,10 +1956,56 @@ function stopReasonFor(
 export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<OutOfBandResult> {
     const { session, host, sessionID } = input
     const { config, logger } = host
+    // The final read and save must join the plugin's per-session section even
+    // when the caller (the command path) no longer holds it across the runner
+    // wait. Without a seam (unit fixtures) the save runs inline.
+    const serialize = input.serialize ?? host.serialize
     const instruction =
         input.instruction && input.instruction.trim() ? input.instruction : OOB_DEFAULT_INSTRUCTION
     const wallMs = Math.max(1, input.timeoutMs ?? OOB_WALL_CLOCK_MS)
-    const deadline = Date.now() + wallMs
+    // One monotonic clock for every deadline comparison. `deadlineAt` is
+    // computed once by the caller (the RPC handler) and reused verbatim, so the
+    // work budget is never rebuilt from wall clock time.
+    const now = input.now ?? (() => performance.now())
+    const deadline = input.deadlineAt ?? now() + wallMs
+    const cleanupBoundMs = Math.max(1, input.cleanupTimeoutMs ?? OOB_CLEANUP_TIMEOUT_MS)
+    /**
+     * Remaining work budget. The value is intentionally not floored at 1ms:
+     * callers must treat a non-positive value as already expired instead of
+     * letting a fast operation win a race it no longer owns.
+     */
+    function remainingMs(): number {
+        return deadline - now()
+    }
+    /** Race a promise against an explicit bound without rejecting on timeout. */
+    function bounded<T>(
+        promise: Promise<T>,
+        ms = cleanupBoundMs,
+    ): Promise<
+        { kind: "value"; value: T } | { kind: "error"; error: unknown } | { kind: "timeout" }
+    > {
+        return new Promise((resolve) => {
+            // This timer settles an awaited promise, so it must stay referenced.
+            // Unref'ing it let the event loop drain before the timeout fired,
+            // leaving the caller's await permanently pending when no other
+            // handle was active (Node 20 test runner).
+            const timer = setTimeout(() => resolve({ kind: "timeout" }), ms)
+            promise.then(
+                (value) => {
+                    clearTimeout(timer)
+                    resolve({ kind: "value", value })
+                },
+                (error) => {
+                    clearTimeout(timer)
+                    resolve({ kind: "error", error })
+                },
+            )
+        })
+    }
+    /** Bound a cleanup await; a stall must never strand the caller or the lock. */
+    async function settleWithinBound(promise: Promise<unknown>): Promise<void> {
+        await bounded(promise)
+    }
     const globalMaxWrites = Math.max(
         1,
         Number.isInteger(config.compress.outOfBandMaxChunks)
@@ -1535,14 +2017,16 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     const globalReadBudget = Math.max(1, input.readTokenBudget ?? OOB_READ_TOKEN_BUDGET)
     const roundToolCallBudget = Math.max(1, input.roundToolCallBudget ?? OOB_ROUND_TOOL_CALL_BUDGET)
 
-    let previousManualMode = input.state.manualMode
     let loaded:
         | { state: SessionState; messages: WithParts[]; allMessages?: WithParts[] }
         | undefined
-    let before = 0
-    let after = 0
-    let blocks = 0
-    let blocksBefore = 0
+    // Start from the caller's locked, permission-checked load. If the initial
+    // projection times out this stays the last verified baseline instead of
+    // reporting zero (or stale) metrics as current.
+    let before = projectContextTokens(input.state, input.messages, 0).projectedContextTokens
+    let after = before
+    let blocks = input.state.prune.messages.activeBlockIds.size
+    let blocksBefore = blocks
     let roundsStarted = 0
     let totalWrites = 0
     let totalReadTokens = 0
@@ -1555,11 +2039,92 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     let stopDetail = "the run failed"
     let errorText: string | undefined
     let roundTimer: ReturnType<typeof setTimeout> | undefined
+    /**
+     * The target failed its first reload because it left this workspace. Its
+     * state now belongs to another plugin process, so neither the cleanup save
+     * here nor the caller's persist may write it.
+     */
+    let targetMoved = false
+    /** The cleanup validation observed revoked permission or a subagent. */
+    let permissionRevoked = false
+    let permissionRevokedReason: "permission" | "subagent" = "permission"
+    /** A child creation was still unresolved at the cleanup bound. */
+    let lateChildUnconfirmed = false
+    /** Cleanup could not validate the target; no layer may publish. */
+    let publicationBlocked: "validation-timeout" | "validation-failed" | undefined
+    /** The single final-publication outcome for this run. */
+    let publication: OutOfBandPublication = { kind: "skipped", reason: "deadline" }
+    /** First worker-write persistence failure; surfaces as a typed failure. */
+    let persistenceFailure: unknown
+    /** A late child that could not be disposed because no adapter exists. */
+    let disposalFailure: unknown
+    /** Every ownership token this run handed to a worker. */
+    const ownershipTokens: OobRunOwnership[] = []
+    /** Cancels any cleanup save that outlives the cleanup budget. */
+    const cleanupAbort = new AbortController()
+    /** Cancels write-capable target loads when the run loses ownership. */
+    const runAbort = new AbortController()
+    /** Set when any bounded target load hit the absolute deadline. */
+    let loadTimedOut = false
+    /** A unique sentinel so the catch can distinguish a deadline load. */
+    const LOAD_TIMEOUT = Symbol("out-of-band load timeout")
 
     let activeChildID: string | undefined
     let activeRun: OobRun | undefined
 
     const lock = input.lock ?? host.lock ?? createOobSessionLock(input.lockOptions)
+
+    // Resolve disposal capability before the lock or any child exists. The
+    // pinned SDK exposes interrupt (not remove), so fall back to it; when
+    // neither is available the run fails closed instead of leaking a child.
+    const disposal: RemoveChild | undefined =
+        input.removeChild ??
+        (typeof session.interrupt === "function"
+            ? async (childID: string) => {
+                  await session.interrupt!({ sessionID: childID })
+              }
+            : undefined)
+    if (!disposal) {
+        throw new OobChildDisposalError("No child disposal capability is available.")
+    }
+
+    function assertRunLevelOwnership(): void {
+        if (lockLost) {
+            throw new OobWriteRevokedError()
+        }
+        // A write-capable reload that started before the deadline but returns
+        // after it must not commit. Throwing the load-timeout sentinel makes
+        // the outer catch report a timeout partial instead of a generic failure.
+        if (now() >= deadline) {
+            throw LOAD_TIMEOUT
+        }
+    }
+
+    async function removeChildSession(childID: string): Promise<void> {
+        await disposal!(childID)
+    }
+
+    /**
+     * Work loads (initial, pre-round, and post-round projection) are bounded by
+     * the run's remaining work time only. The 5-second cleanup budget is
+     * reserved for post-timeout cleanup, never used to cut a work load short.
+     */
+    async function loadTargetWithin(
+        options: LoadTargetOptions,
+    ): Promise<
+        | { kind: "value"; value: Awaited<ReturnType<LoadTarget>> }
+        | { kind: "error"; error: unknown }
+        | { kind: "timeout" }
+    > {
+        const remaining = remainingMs()
+        if (remaining <= 0) {
+            return { kind: "timeout" }
+        }
+        return bounded(
+            host.loadTarget(sessionID, { ...options, signal: options.signal ?? runAbort.signal }),
+            remaining,
+        )
+    }
 
     async function disposeActiveWorker(status?: OobRunStatus): Promise<void> {
         const childID = activeChildID
@@ -1569,19 +2134,40 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         if (activeRun && status) {
             activeRun.status = status
         }
+        if (activeRun) {
+            activeRun.ownership.active = false
+            activeRun.ownership.controller.abort()
+        }
         host.runtime.revoke(childID, activeRun?.status)
         activeChildID = undefined
         activeRun = undefined
-        try {
-            await session.remove?.({ sessionID: childID })
-        } catch {
-            // Child sessions are disposable; failing to remove one must not fail compression.
+        const outcome = await bounded(removeChildSession(childID))
+        if (outcome.kind !== "value") {
+            // An undisposed active child is a hard failure: it can keep
+            // executing tools against the target after the lock is released.
+            disposalFailure ??= new OobChildDisposalError()
+            logger.warn("Failed to dispose an out-of-band child session", {
+                sessionID,
+                childSessionID: childID,
+                reason: outcome.kind,
+            })
         }
         input.onChildSessionRemoved?.(childID)
     }
 
-    async function loadReadyTarget(activate: boolean) {
-        const current = await host.loadTarget(sessionID)
+    async function loadReadyTarget(
+        readOnly: boolean,
+    ): Promise<{ kind: "value"; current: Awaited<ReturnType<LoadTarget>> } | { kind: "timeout" }> {
+        const outcome = readOnly
+            ? await loadTargetWithin({ readOnly: true })
+            : await loadTargetWithin({ assertOwnership: assertRunLevelOwnership })
+        if (outcome.kind === "timeout") {
+            return { kind: "timeout" }
+        }
+        if (outcome.kind === "error") {
+            throw outcome.error
+        }
+        const current = outcome.value
         if (current.state.sessionId !== sessionID) {
             throw new Error("Loaded session does not match the out-of-band target.")
         }
@@ -1589,20 +2175,23 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         assignMessageRefs(current.state, allMessages)
         syncCompressionBlocks(current.state, logger, allMessages)
         if (current.state.compressPermission !== "allow") {
-            throw new Error(
-                'DCP out-of-band compression requires compress permission "allow" for the target session.',
-            )
+            throw new OobPermissionDeniedError("permission")
         }
-        if (activate) {
-            current.state.manualMode = "compress-pending"
+        // The loader resolves `isSubAgent` from the exact record's parentID.
+        // A transient disallowed parentID on any runner reload is terminal, so
+        // a later clean read cannot turn the denial into a successful save.
+        if (current.state.isSubAgent && !config.experimental.allowSubAgents) {
+            throw new OobPermissionDeniedError("subagent")
         }
-        return current
+        return { kind: "value", current }
     }
 
     // Fail closed before any target work or child creation when another
-    // process already holds this session's lock. The lock is released in the
-    // finally below so it covers every success and failure path.
-    const lockHandle = await lock.tryAcquire(sessionID)
+    // process already holds this session's lock. A caller that already admitted
+    // the run (fail-fast command path) hands the held handle in and keeps
+    // ownership here; the lock is released in the finally below so it covers
+    // every success and failure path.
+    const lockHandle = input.lockHandle ?? (await lock.tryAcquire(sessionID))
 
     // If the heartbeat reports the lock was taken over, a suspended process
     // must not resume compressing. Stop through the existing revoke/interrupt
@@ -1620,26 +2209,22 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         logger.warn("Out-of-band compression lock was taken over; stopping the run", {
             sessionID,
         })
+        // Cancel any in-flight write-capable load or cleanup save; the next
+        // holder may already be publishing to the authoritative file.
+        runAbort.abort()
+        cleanupAbort.abort()
         if (activeRun) {
             activeRun.status = "revoked"
+            activeRun.ownership.active = false
+            activeRun.ownership.controller.abort()
         }
         const childID = activeChildID
         if (childID) {
             host.runtime.revoke(childID, "revoked")
         }
         signalLockLost?.()
-        if (childID) {
-            void Promise.resolve(session.interrupt?.({ sessionID: childID })).catch(
-                (error: any) => {
-                    logger.debug(
-                        "Failed to interrupt the out-of-band child after losing the lock",
-                        {
-                            error: error?.message ?? String(error),
-                        },
-                    )
-                },
-            )
-        }
+        // The round's finally owns disposal. Interrupting here too would double
+        // dispose and could hide a failed disposal behind a successful one.
     }
 
     // Refresh the lease while the run is live. Prompting a child and loading
@@ -1669,18 +2254,24 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     heartbeatTimer.unref()
 
     try {
-        loaded = await host.loadTarget(sessionID)
+        const initialOutcome = await loadTargetWithin({
+            assertOwnership: assertRunLevelOwnership,
+        })
+        if (initialOutcome.kind === "timeout") {
+            throw LOAD_TIMEOUT
+        }
+        if (initialOutcome.kind === "error") {
+            throw initialOutcome.error
+        }
+        loaded = initialOutcome.value
         if (loaded.state.sessionId !== sessionID) {
             throw new Error("Loaded session does not match the out-of-band target.")
         }
-        previousManualMode = loaded.state.manualMode
         const allMessages = loaded.allMessages ?? loaded.messages
         assignMessageRefs(loaded.state, allMessages)
         syncCompressionBlocks(loaded.state, logger, allMessages)
         if (loaded.state.compressPermission !== "allow") {
-            throw new Error(
-                'DCP out-of-band compression requires compress permission "allow" for the target session.',
-            )
+            throw new OobPermissionDeniedError("permission")
         }
         before = projectContextTokens(loaded.state, loaded.messages, 0).projectedContextTokens
         after = before
@@ -1713,8 +2304,6 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             )
         }
 
-        loaded.state.manualMode = "compress-pending"
-
         while (true) {
             if (lockLost) {
                 stopped = "failed"
@@ -1734,20 +2323,30 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     "global read-token budget exhausted; the user's target may still need more compression"
                 break
             }
-            if (Date.now() >= deadline) {
+            if (now() >= deadline) {
                 stopped = "timeout"
                 stopDetail = "wall-clock limit reached; no new worker was started"
                 break
             }
 
             const roundNumber = roundsStarted + 1
+            let roundTimedOut = false
             lastReport = undefined
             const remainingWrites = globalMaxWrites - totalWrites
             const remainingRead = globalReadBudget - totalReadTokens
             const roundMaxWrites = Math.min(roundWriteBudget, remainingWrites)
             const roundMaxRead = Math.min(roundReadBudget, remainingRead)
 
-            const current = await loadReadyTarget(true)
+            const currentOutcome = await loadReadyTarget(false)
+            if (currentOutcome.kind === "timeout") {
+                loadTimedOut = true
+                stopped = "timeout"
+                stopDetail = "wall-clock limit reached while reloading the target"
+                errorText = stopDetail
+                break
+            }
+            const current = currentOutcome.current
+            loaded = current
             const projected = projectContextTokens(
                 current.state,
                 current.messages,
@@ -1759,14 +2358,54 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 errorText = stopDetail
                 break
             }
+            // The reload above can finish after the monotonic deadline. Do not
+            // let a fast reload start a child the deadline no longer allows.
+            if (now() >= deadline) {
+                stopped = "timeout"
+                stopDetail = "wall-clock limit reached before starting a worker"
+                errorText = stopDetail
+                break
+            }
             const roundId = `oob-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
-            // Do not set parentID here. OpenCode treats a parentID child as a
-            // task subagent: it wakes the target and injects a <subagent>
-            // report after every completed round, which races these writes and
-            // pollutes the target transcript. Metadata keeps the worker
-            // isolated while still giving it a fresh context.
-            const created = await session.create({
+            // The deadline covers worker startup too: a stalled create must not
+            // strand the RPC or the lock. If the child appears after the
+            // deadline, the late-resolution handler below disposes it.
+            const roundRemainingMs = remainingMs()
+            const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
+                // This timer settles an awaited race, so it stays referenced.
+                // An unref'd deadline could never fire once the event loop
+                // drained, stranding the run and its lock.
+                roundTimer = setTimeout(() => resolve({ kind: "timeout" }), roundRemainingMs)
+            })
+            let disposeLateChild = false
+            // Both the proactive continuation and the continuation the runner
+            // awaits share this one promise. Otherwise the first starts the
+            // disposal, sets a "done" flag, and the awaited one returns before a
+            // delayed interrupt failure is observable.
+            let lateChildDisposal: Promise<void> | undefined
+            function disposeLateCreated(created: unknown): Promise<void> {
+                lateChildDisposal ??= (async () => {
+                    const lateSessionID = (created as any)?.id ?? (created as any)?.data?.id
+                    if (typeof lateSessionID !== "string" || lateSessionID.length === 0) {
+                        return
+                    }
+                    host.runtime.revoke(lateSessionID, "timeout")
+                    try {
+                        await removeChildSession(lateSessionID)
+                    } catch (error) {
+                        disposalFailure ??= new OobChildDisposalError()
+                        logger.warn("Failed to dispose a late out-of-band child session", {
+                            sessionID,
+                            childSessionID: lateSessionID,
+                            error: String(error),
+                        })
+                    }
+                    input.onChildSessionRemoved?.(lateSessionID)
+                })()
+                return lateChildDisposal
+            }
+            const createPromise = session.create({
                 title: `DCP out-of-band compression (round ${roundNumber})`,
                 ...(childAgent ? { agent: childAgent } : {}),
                 ...(model ? { model } : {}),
@@ -1788,6 +2427,75 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     { action: "dcp_oob_compress", resource: "*", effect: "allow" },
                 ],
             })
+            void Promise.resolve(createPromise).then(
+                (created) => {
+                    if (!disposeLateChild) return
+                    void disposeLateCreated(created)
+                },
+                () => {},
+            )
+            async function settleLateChild(): Promise<void> {
+                // A single cleanup cutoff covers both the unresolved create
+                // and its disposal. A child that resolves just before the bound
+                // must not receive a second full window for disposal.
+                const cutoff = now() + cleanupBoundMs
+                const remainingCleanup = () => Math.max(0, cutoff - now())
+                const created = await bounded(createPromise, remainingCleanup())
+                if (created.kind !== "value") {
+                    // The create never resolved inside the cleanup bound, so we
+                    // cannot confirm that no child exists. Block publication
+                    // (fail closed) while the proactive continuation above
+                    // still disposes a child that appears later.
+                    lateChildUnconfirmed = true
+                    logger.warn("Child creation did not settle inside the cleanup bound", {
+                        sessionID,
+                    })
+                    return
+                }
+                const disposal = await bounded(
+                    disposeLateCreated(created.value),
+                    remainingCleanup(),
+                )
+                if (disposal.kind !== "value") {
+                    // The child exists but disposal did not settle inside the
+                    // cleanup bound. Fail closed instead of hoping a late
+                    // interrupt failure is observed before the result.
+                    disposalFailure ??= new OobChildDisposalError()
+                    logger.warn("Timed out disposing a late out-of-band child session", {
+                        sessionID,
+                    })
+                }
+            }
+            const createOutcome = await Promise.race([
+                createPromise.then((created) => ({ kind: "created" as const, created })),
+                timeoutPromise,
+                lockLostSignal,
+            ])
+            if (createOutcome.kind === "timeout") {
+                disposeLateChild = true
+                await settleLateChild()
+                roundTimedOut = true
+                stopped = "timeout"
+                stopDetail = "wall-clock limit reached while starting a worker"
+                if (roundTimer) {
+                    clearTimeout(roundTimer)
+                    roundTimer = undefined
+                }
+                break
+            }
+            if (createOutcome.kind === "lock-lost") {
+                disposeLateChild = true
+                await settleLateChild()
+                stopped = "failed"
+                stopDetail = "the out-of-band compression lock was taken over by another process"
+                errorText = stopDetail
+                if (roundTimer) {
+                    clearTimeout(roundTimer)
+                    roundTimer = undefined
+                }
+                break
+            }
+            const created = createOutcome.created
             const childSessionID = (created as any)?.id ?? (created as any)?.data?.id
             if (typeof childSessionID !== "string" || childSessionID.length === 0) {
                 throw new Error("Out-of-band child session was not created.")
@@ -1795,22 +2503,17 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             activeChildID = childSessionID
             input.onChildSessionCreated?.(childSessionID)
 
-            // session.create is unbounded, so the heartbeat can discover a
-            // takeover while the child is being created. Stop before the run
-            // is registered or prompted; the finally below disposes the child.
-            if (lockLost) {
-                stopped = "failed"
-                stopDetail = "the out-of-band compression lock was taken over by another process"
-                errorText = stopDetail
-                break
-            }
-
             const run: OobRun = {
                 targetSessionID: sessionID,
                 childSessionID,
                 runId: roundId,
                 startedAt: Date.now(),
-                expiresAt: deadline,
+                // Worker tools compare `expiresAt` against wall clock time, so
+                // convert the remaining monotonic budget once; the run itself
+                // uses the monotonic `deadline` for every decision.
+                expiresAt: Date.now() + Math.max(0, remainingMs()),
+                deadlineAt: deadline,
+                now,
                 agent: childAgent,
                 directory: input.directory,
                 instruction,
@@ -1828,12 +2531,15 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 revision: targetRevision(current.state, current.messages),
                 blockReads: new Map(),
                 rangeReads: new Map(),
+                ownership: { runId: roundId, active: true, controller: new AbortController() },
             }
+            ownershipTokens.push(run.ownership)
             activeRun = run
             const roundStartReclaimed = totalReclaimed
             let roundReport: string | undefined
-            let roundTimedOut = false
             let roundFailed = false
+            /** The child record's terminal execution outcome, when readable. */
+            let roundTerminalOutcome: string | undefined
 
             try {
                 host.runtime.register(run)
@@ -1841,30 +2547,43 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 lastRunId = roundId
                 lastChildSessionID = childSessionID
 
-                await session.prompt({
-                    sessionID: childSessionID,
-                    text: buildOutOfBandAgentPrompt({
-                        targetSessionID: sessionID,
-                        projectedTokens: projected,
-                        modelLimit,
-                        instruction,
-                        round: roundNumber,
-                        roundWriteBudget: roundMaxWrites,
-                        roundReadBudget: roundMaxRead,
-                        globalWritesRemaining: remainingWrites,
-                        globalReadsRemaining: remainingRead,
-                    }),
-                })
-
-                const waitPromise = session.wait({ sessionID: childSessionID }).then(
-                    () => ({ kind: "done" as const }),
-                    (error: any) => ({ kind: "error" as const, error }),
-                )
-                const remainingMs = Math.max(1, deadline - Date.now())
-                const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
-                    roundTimer = setTimeout(() => resolve({ kind: "timeout" }), remainingMs)
-                })
-                const outcome = await Promise.race([waitPromise, timeoutPromise, lockLostSignal])
+                // Prompt submission is unbounded too, so it must sit under the
+                // same deadline race; otherwise a stalled request strands the
+                // caller and the lock until the process dies.
+                const promptOutcome = await Promise.race([
+                    session
+                        .prompt({
+                            sessionID: childSessionID,
+                            text: buildOutOfBandAgentPrompt({
+                                targetSessionID: sessionID,
+                                projectedTokens: projected,
+                                modelLimit,
+                                instruction,
+                                round: roundNumber,
+                                roundWriteBudget: roundMaxWrites,
+                                roundReadBudget: roundMaxRead,
+                                globalWritesRemaining: remainingWrites,
+                                globalReadsRemaining: remainingRead,
+                            }),
+                        })
+                        .then(
+                            () => ({ kind: "prompted" as const }),
+                            (error: any) => ({ kind: "error" as const, error }),
+                        ),
+                    timeoutPromise,
+                    lockLostSignal,
+                ])
+                const outcome =
+                    promptOutcome.kind === "prompted"
+                        ? await Promise.race([
+                              session.wait({ sessionID: childSessionID }).then(
+                                  () => ({ kind: "done" as const }),
+                                  (error: any) => ({ kind: "error" as const, error }),
+                              ),
+                              timeoutPromise,
+                              lockLostSignal,
+                          ])
+                        : promptOutcome
                 if (roundTimer) {
                     clearTimeout(roundTimer)
                     roundTimer = undefined
@@ -1872,6 +2591,8 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
 
                 if (outcome.kind === "lock-lost") {
                     run.status = "revoked"
+                    run.ownership.active = false
+                    run.ownership.controller.abort()
                     stopped = "failed"
                     stopDetail =
                         "the out-of-band compression lock was taken over by another process"
@@ -1882,74 +2603,135 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 if (outcome.kind === "timeout") {
                     roundTimedOut = true
                     run.status = "timeout"
-                    // Revoke first so no tool call can write while we interrupt.
+                    // Revoke first so no tool call can write. Disposal below
+                    // owns the single interrupt/removal, so a failure is seen
+                    // and the run fails closed instead of masking it here.
+                    run.ownership.active = false
+                    run.ownership.controller.abort()
                     host.runtime.revoke(childSessionID, "timeout")
-                    try {
-                        await session.interrupt?.({ sessionID: childSessionID })
-                    } catch (interruptError: any) {
-                        logger.debug("Failed to interrupt timed-out out-of-band child", {
-                            error: interruptError?.message ?? String(interruptError),
-                        })
-                    }
                 } else if (outcome.kind === "error") {
                     throw outcome.error
                 } else if (run.status === "running") {
                     run.status = "completed"
                 }
 
-                try {
-                    const [entries, childSession] = await Promise.all([
-                        session.context({ sessionID: childSessionID }),
-                        session.get({ sessionID: childSessionID }),
-                    ])
-                    roundReport = extractAssistantText(history(entries as any, childSession as any))
-                    lastReport = roundReport
-                } catch (reportError: any) {
-                    logger.debug("Failed to read out-of-band worker report", {
-                        error: reportError?.message ?? String(reportError),
-                    })
+                // After a timeout the caller needs the partial result and the
+                // lock back, so never wait on the child's context/report with
+                // no bound. A live round still gets the remaining budget.
+                if (!roundTimedOut) {
+                    const reportOutcome = await bounded(
+                        Promise.all([
+                            session.context({ sessionID: childSessionID }),
+                            session.get({ sessionID: childSessionID }),
+                        ]),
+                        Math.max(0, remainingMs()),
+                    )
+                    if (reportOutcome.kind === "value") {
+                        const [entries, childSession] = reportOutcome.value
+                        // `wait` resolves on idle, not on a successful terminal
+                        // transition. Only the child record's outcome can tell
+                        // a failed/cancelled run apart from a successful one, so
+                        // read it before interpreting the report and never let a
+                        // failed child fall through to the DONE fallback.
+                        const terminal = (childSession as { outcome?: string } | undefined)?.outcome
+                        roundTerminalOutcome = terminal
+                        roundReport = extractAssistantText(
+                            history(entries as any, childSession as any),
+                        )
+                        lastReport = roundReport
+                        if (terminal !== "succeeded") {
+                            roundFailed = true
+                            run.status = "failed"
+                            stopped = "failed"
+                            stopDetail =
+                                terminal === "interrupted"
+                                    ? "the out-of-band worker run was cancelled"
+                                    : terminal === "failed"
+                                      ? "the out-of-band worker run failed"
+                                      : "the out-of-band worker did not report a successful terminal outcome"
+                            errorText = stopDetail
+                            logger.warn("Out-of-band worker did not finish successfully", {
+                                sessionID,
+                                outcome: terminal ?? "absent",
+                            })
+                        }
+                    } else {
+                        if (reportOutcome.kind === "timeout") {
+                            // A report we could not read before the deadline
+                            // must never be treated as a completed round.
+                            roundTimedOut = true
+                            run.status = "timeout"
+                            run.ownership.active = false
+                            run.ownership.controller.abort()
+                            host.runtime.revoke(childSessionID, "timeout")
+                        }
+                        logger.debug("Failed to read out-of-band worker report", {
+                            reason:
+                                reportOutcome.kind === "error"
+                                    ? String(reportOutcome.error)
+                                    : "timeout",
+                        })
+                    }
                 }
             } catch (roundError: any) {
-                roundFailed = true
-                errorText = roundError?.message ?? String(roundError)
-                if (run.status === "running") {
-                    run.status = "failed"
+                // A worker write fence that expired sets the run status to
+                // `timeout` before rejecting. A prompt or wait rejection that
+                // carries the typed deadline error must be routed through the
+                // timeout path; the generic failure path would turn the fence
+                // into a failed round and drop the timeout partial.
+                if (roundError instanceof OobDeadlineExceededError || run.status === "timeout") {
+                    roundTimedOut = true
+                    run.status = "timeout"
+                    run.ownership.active = false
+                    run.ownership.controller.abort()
+                    host.runtime.revoke(childSessionID, "timeout")
+                    stopped = "timeout"
+                    stopDetail = "wall-clock limit reached during a worker write"
+                    errorText = stopDetail
+                } else {
+                    roundFailed = true
+                    errorText = roundError?.message ?? String(roundError)
+                    if (run.status === "running") {
+                        run.status = "failed"
+                    }
+                    logger.warn("Out-of-band worker round failed", {
+                        sessionID,
+                        round: roundNumber,
+                        error: errorText,
+                    })
+                    stopped = "failed"
+                    stopDetail = "a worker round failed"
                 }
-                logger.warn("Out-of-band worker round failed", {
-                    sessionID,
-                    round: roundNumber,
-                    error: errorText,
-                })
-                stopped = "failed"
-                stopDetail = "a worker round failed"
             } finally {
-                totalWrites += run.writes
+                // Count committed chunk writes from the same snapshot the
+                // fallback reads. A write whose reload stalls after the commit
+                // must not disappear from the partial result.
+                totalWrites += run.committed?.chunks ?? run.writes
                 totalReadTokens += run.readTokens
                 totalToolCalls += run.toolCalls
                 totalReclaimed = run.reclaimedTokens
+                if (run.persistenceError !== undefined) {
+                    persistenceFailure ??= run.persistenceError
+                }
+                if (run.committed) {
+                    // A successful write recorded its verified projection,
+                    // block count, and chunk count together before the reload.
+                    // A verified round overwrites these with fresher record
+                    // metrics below; only a round whose post-round projection
+                    // timed out or failed keeps the committed snapshot.
+                    after = run.committed.tokens
+                    blocks = run.committed.blocks
+                }
                 await disposeActiveWorker(run.status)
             }
 
             if (roundFailed) {
                 break
             }
-
-            try {
-                const verified = await loadReadyTarget(false)
-                after = projectContextTokens(
-                    verified.state,
-                    verified.messages,
-                    totalReclaimed,
-                ).projectedContextTokens
-                blocks = verified.state.prune.messages.activeBlockIds.size
-            } catch (verifyError: any) {
-                errorText = verifyError?.message ?? String(verifyError)
-                logger.warn("Failed to verify out-of-band target state", {
-                    sessionID,
-                    localError: errorText,
-                })
+            if (disposalFailure !== undefined) {
                 stopped = "failed"
-                stopDetail = "the target state could not be verified"
+                stopDetail = "an out-of-band child session could not be disposed"
+                errorText = stopDetail
                 break
             }
 
@@ -1957,6 +2739,54 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 stopped = "timeout"
                 stopDetail =
                     "wall-clock limit reached; the active worker was revoked and interrupted"
+                break
+            }
+
+            // A round whose report could not be read leaves no terminal outcome
+            // to trust. Fail closed instead of treating the missing report as a
+            // successful DONE.
+            if (roundTerminalOutcome !== "succeeded") {
+                stopped = "failed"
+                stopDetail = "the out-of-band worker did not report a successful terminal outcome"
+                errorText = stopDetail
+                break
+            }
+
+            try {
+                const verifiedOutcome = await loadReadyTarget(true)
+                if (verifiedOutcome.kind === "timeout") {
+                    loadTimedOut = true
+                    stopped = "timeout"
+                    stopDetail = "wall-clock limit reached while verifying the target"
+                    errorText = stopDetail
+                    break
+                }
+                const verified = verifiedOutcome.current
+                loaded = verified
+                after = projectContextTokens(
+                    verified.state,
+                    verified.messages,
+                    totalReclaimed,
+                ).projectedContextTokens
+                blocks = verified.state.prune.messages.activeBlockIds.size
+            } catch (verifyError: any) {
+                // A target that left this workspace belongs to another plugin
+                // process, and a target that revoked permission or became a
+                // subagent must never be published. Rethrow both so the outer
+                // catch preserves the typed terminal outcome.
+                if (
+                    verifyError instanceof OobTargetLocationError ||
+                    verifyError instanceof OobPermissionDeniedError
+                ) {
+                    throw verifyError
+                }
+                errorText = verifyError?.message ?? String(verifyError)
+                logger.warn("Failed to verify out-of-band target state", {
+                    sessionID,
+                    localError: errorText,
+                })
+                stopped = "failed"
+                stopDetail = "the target state could not be verified"
                 break
             }
 
@@ -1998,58 +2828,267 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                     "global read-token budget exhausted; the user's target may still need more compression"
                 break
             }
-            if (Date.now() >= deadline) {
-                stopped = "timeout"
-                stopDetail = "wall-clock limit reached; no new worker was started"
-                break
-            }
         }
     } catch (error: any) {
-        errorText = error?.message ?? String(error)
-        logger.warn("Out-of-band compression run failed", { sessionID, error: errorText })
-        if (activeRun) {
-            activeRun.status = "failed"
+        // A load that outlived the absolute deadline is a partial timeout, not
+        // a generic failure: keep whatever was committed and skip persistence.
+        if (error === LOAD_TIMEOUT) {
+            loadTimedOut = true
+            stopped = "timeout"
+            stopDetail = "wall-clock limit reached while loading the target"
+            errorText = stopDetail
+        } else if (error instanceof OobPermissionDeniedError) {
+            // A denial observed during any work reload is terminal for this
+            // run. Cleanup must never turn a later `allow` read into a save.
+            permissionRevoked = true
+            permissionRevokedReason = error.reason
+            errorText = error.message
+            logger.warn("Out-of-band target is no longer eligible", {
+                sessionID,
+                reason: error.reason,
+            })
+            stopped = "failed"
+            stopDetail = "the target is no longer eligible for out-of-band compression"
+        } else {
+            // A target that left this workspace belongs to another plugin
+            // process now, so neither this cleanup save nor the caller may
+            // write its state. The runner can observe the move on any reload.
+            targetMoved = error instanceof OobTargetLocationError
+            errorText = error?.message ?? String(error)
+            logger.warn("Out-of-band compression run failed", { sessionID, error: errorText })
+            stopped = "failed"
+            stopDetail = targetMoved
+                ? "the target session moved out of this workspace"
+                : "the run failed"
         }
-        stopped = "failed"
-        stopDetail = "the run failed"
     } finally {
         try {
             // The round loop always clears its timer before it can leave the
             // try block, so an unconditional clear is a no-op on every path.
             clearTimeout(roundTimer)
             await disposeActiveWorker(activeRun?.status)
-            const restoreState = loaded?.state ?? input.state
-            restoreState.manualMode = previousManualMode
-            try {
-                await saveSessionState(restoreState, logger)
-            } catch (error: any) {
-                logger.debug("Failed to persist restored manual mode", {
-                    error: error?.message ?? String(error),
+            // The runner is the only layer allowed to publish the final state.
+            // A failed, timed-out, denied, revoked, or unfenced cleanup
+            // validation must structurally prevent that save.
+            const cleanupPublicationBlocked = (): boolean => {
+                const expired = now() >= deadline
+                // Deadline expiry is observed here (including after a serial
+                // queue wait) and must still return the timeout partial with
+                // the last verified metrics, even when another guard skips the
+                // read.
+                if (expired && stopped !== "failed" && stopped !== "timeout") {
+                    stopped = "timeout"
+                    stopDetail = "wall-clock limit reached before publishing the compressed state"
+                    errorText = stopDetail
+                }
+                return (
+                    targetMoved ||
+                    lockLost ||
+                    loadTimedOut ||
+                    stopped === "timeout" ||
+                    persistenceFailure !== undefined ||
+                    disposalFailure !== undefined ||
+                    lateChildUnconfirmed ||
+                    expired
+                )
+            }
+
+            const publishCleanupState = async (): Promise<void> => {
+                if (cleanupPublicationBlocked()) {
+                    logger.debug("Skipping cleanup state save while the run owns no target", {
+                        sessionID,
+                    })
+                    return
+                }
+                const validation = await bounded(host.loadTarget(sessionID, { readOnly: true }))
+                if (validation.kind === "timeout") {
+                    publicationBlocked = "validation-timeout"
+                    logger.warn("Timed out re-validating the out-of-band target before cleanup", {
+                        sessionID,
+                    })
+                    return
+                }
+                if (validation.kind === "error") {
+                    if (validation.error instanceof OobTargetLocationError) {
+                        targetMoved = true
+                        logger.warn("Out-of-band target left this workspace during cleanup", {
+                            sessionID,
+                        })
+                    } else {
+                        publicationBlocked = "validation-failed"
+                        logger.warn("Failed to re-validate the out-of-band target before cleanup", {
+                            sessionID,
+                            error: String(validation.error),
+                        })
+                    }
+                    return
+                }
+                const record = validation.value
+                if (record.state.sessionId !== sessionID) {
+                    publicationBlocked = "validation-failed"
+                    logger.warn("Out-of-band cleanup validated a different session", {
+                        sessionID,
+                    })
+                    return
+                }
+                if (record.state.compressPermission !== "allow") {
+                    // Permission was revoked after the round. The exact record
+                    // that would be published no longer permits it.
+                    permissionRevoked = true
+                    permissionRevokedReason = "permission"
+                    logger.warn("Out-of-band target permission was revoked during cleanup", {
+                        sessionID,
+                    })
+                    return
+                }
+                if (record.state.isSubAgent && !config.experimental.allowSubAgents) {
+                    // The exact record now identifies a disallowed subagent;
+                    // the parentID is resolved by the loader.
+                    permissionRevoked = true
+                    permissionRevokedReason = "subagent"
+                    logger.warn("Out-of-band target became a subagent before cleanup", {
+                        sessionID,
+                    })
+                    return
+                }
+                // A failed run must not publish a final state. Worker writes
+                // that already committed stay intact; the cleanup validation
+                // above still runs read-only so each observation keeps its
+                // typed classification, but the final save is suppressed.
+                if (stopped === "failed") {
+                    logger.debug("Skipping cleanup state save while the run owns no target", {
+                        sessionID,
+                    })
+                    return
+                }
+                if (cleanupPublicationBlocked()) {
+                    logger.debug("Skipping cleanup state save while the run owns no target", {
+                        sessionID,
+                    })
+                    return
+                }
+                // Report the metrics of the exact record this save publishes,
+                // including an in-band save that landed after the post-round
+                // projection. The verified snapshot is the timeout fallback.
+                after = projectContextTokens(
+                    record.state,
+                    record.messages,
+                    totalReclaimed,
+                ).projectedContextTokens
+                blocks = record.state.prune.messages.activeBlockIds.size
+                // Publish the freshly validated record, never an earlier
+                // projection snapshot: an in-band save that landed after the
+                // post-round read is part of this state and must survive.
+                const fresh = record.state
+                if (fresh !== input.state) {
+                    // Read-only reloads rebuild a throwaway state with the
+                    // default manual mode. The caller's locked state holds the
+                    // user's real setting (or internal pending marker), which
+                    // must survive the cleanup save.
+                    fresh.manualMode = input.state.manualMode
+                }
+                const savePromise = saveSessionState(fresh, logger, undefined, {
+                    ...input.storage,
+                    throwOnError: true,
+                    signal: cleanupAbort.signal,
+                    assertOwnership: () => {
+                        if (lockLost) {
+                            throw new OobWriteRevokedError()
+                        }
+                        // Directory preparation can await past the deadline.
+                        // The second fence (immediately before `writeFile`)
+                        // must stop the write and classify it as a timeout.
+                        if (now() >= deadline) {
+                            throw new OobDeadlineExceededError()
+                        }
+                    },
                 })
+                const saveOutcome = await bounded(savePromise)
+                if (saveOutcome.kind === "timeout") {
+                    // Cancel the underlying write and wait for it to observe
+                    // cancellation before releasing: a write from this run must
+                    // never commit after the lock moves to another holder.
+                    cleanupAbort.abort()
+                    await settleWithinBound(savePromise.catch(() => {}))
+                    persistenceFailure ??= new OobPersistenceError()
+                } else if (saveOutcome.kind === "error") {
+                    if (saveOutcome.error instanceof OobDeadlineExceededError) {
+                        // Expiry at a pre-write fence is a timeout partial, not
+                        // a persistence failure: nothing was written.
+                        if (stopped !== "timeout") {
+                            stopped = "timeout"
+                            stopDetail = "wall-clock limit reached during the cleanup save"
+                            errorText = stopDetail
+                        }
+                    } else {
+                        persistenceFailure ??= new OobPersistenceError()
+                        logger.debug("Failed to persist the restored out-of-band state", {
+                            error: String(saveOutcome.error),
+                        })
+                    }
+                } else {
+                    publication = { kind: "saved" }
+                }
+            }
+
+            // Only join the session queue when this run may still publish; a
+            // failed or timed-out run must not wait behind an in-band writer.
+            // The read and the save share this one critical section, so an
+            // in-band save can never land between them. Queue admission itself
+            // is bounded by the remaining work deadline: an in-band publisher
+            // may be waiting on user permission, and a stalled predecessor must
+            // not keep this run's lock past expiry.
+            if (serialize && !cleanupPublicationBlocked()) {
+                let queueExpired = false
+                const admission = await bounded(
+                    serialize(sessionID, async () => {
+                        // An expired admission is a strict no-op: no read, no
+                        // validation, no write.
+                        if (queueExpired) return
+                        await publishCleanupState()
+                    }),
+                    Math.max(0, remainingMs()),
+                )
+                if (admission.kind === "timeout") {
+                    queueExpired = true
+                    if (stopped !== "failed" && stopped !== "timeout") {
+                        stopped = "timeout"
+                        stopDetail =
+                            "wall-clock limit reached before the cleanup section became available"
+                        errorText = stopDetail
+                    }
+                } else if (admission.kind === "error") {
+                    throw admission.error
+                }
+            } else {
+                await publishCleanupState()
             }
         } finally {
             clearInterval(heartbeatTimer)
+            // No write from this run may commit after the lock is released.
+            cleanupAbort.abort()
+            for (const ownership of ownershipTokens) {
+                ownership.active = false
+                ownership.controller.abort()
+            }
             await lockHandle.release()
         }
     }
 
-    try {
-        const finalTarget = await host.loadTarget(sessionID)
-        if (finalTarget.state.sessionId === sessionID) {
-            const allMessages = finalTarget.allMessages ?? finalTarget.messages
-            assignMessageRefs(finalTarget.state, allMessages)
-            syncCompressionBlocks(finalTarget.state, logger, allMessages)
-            after = projectContextTokens(
-                finalTarget.state,
-                finalTarget.messages,
-                totalReclaimed,
-            ).projectedContextTokens
-            blocks = finalTarget.state.prune.messages.activeBlockIds.size
-        }
-    } catch (error: any) {
-        logger.debug("Failed to compute final out-of-band projection", {
-            error: error?.message ?? String(error),
-        })
+    if (targetMoved) {
+        throw new OobTargetLocationError()
+    }
+    if (permissionRevoked) {
+        throw new OobPermissionDeniedError(permissionRevokedReason)
+    }
+    if (publicationBlocked !== undefined) {
+        throw new OobPublicationBlockedError(publicationBlocked)
+    }
+    if (persistenceFailure !== undefined) {
+        throw new OobPersistenceError()
+    }
+    if (disposalFailure !== undefined) {
+        throw disposalFailure
     }
 
     const lines = [
@@ -2061,7 +3100,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     if (lastReport) {
         lines.push("", "Final worker report:", truncate(lastReport, MAX_CHILD_REPORT_CHARS))
     }
-    await notify(session, sessionID, lines.join("\n"), logger)
+    if (!input.suppressSyntheticNotice) {
+        await notify(session, sessionID, lines.join("\n"), logger)
+    }
 
     return {
         chunks: totalWrites,
@@ -2074,6 +3115,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
         report: lastReport,
         runId: lastRunId,
         childSessionID: lastChildSessionID,
+        publication,
         budget: {
             writes: totalWrites,
             maxWrites: globalMaxWrites,

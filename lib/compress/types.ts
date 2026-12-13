@@ -1,7 +1,13 @@
 import type { PluginConfig } from "../config"
 import type { Logger } from "../logger"
 import type { PromptStore } from "../prompts/store"
-import type { CompressionBlock, CompressionMode, SessionState, WithParts } from "../state"
+import type {
+    CompressionBlock,
+    CompressionMode,
+    SessionState,
+    StorageOptions,
+    WithParts,
+} from "../state"
 
 export interface ToolContext {
     client: any
@@ -11,6 +17,30 @@ export interface ToolContext {
     prompts: PromptStore
     /** Message IDs currently visible to the model; omit to use the recent-context fallback. */
     activeMessageIds?: Set<string>
+    /** Persistence seam; defaults to the real filesystem. */
+    storage?: StorageOptions
+    /**
+     * Fetches the messages for a write and validates the exact session record
+     * they came from. OOB writes use this to fail closed when the target left
+     * the workspace between the run's load and the legacy write.
+     */
+    fetchSessionMessages?: (sessionID: string) => Promise<WithParts[]>
+    /** Re-validates the target immediately before the legacy writer persists. */
+    validateTarget?: (sessionID: string) => Promise<void>
+    /**
+     * Re-checks that the out-of-band run that started this write still owns
+     * the session lock. A suspended write that resumes after a timeout or lock
+     * hand-off must fail before touching the target.
+     */
+    assertOwnership?: () => void
+    /**
+     * Grants this single authorized write a manual-mode bypass. Kept off
+     * SessionState so an ordinary compress tool sharing the same state can
+     * never observe or inherit it.
+     */
+    manualModeBypass?: boolean
+    /** Notified when a worker-write persistence attempt fails. */
+    onPersistenceError?: (error: unknown) => void
 }
 
 export interface CompressRangeEntry {

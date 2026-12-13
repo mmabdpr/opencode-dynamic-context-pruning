@@ -215,6 +215,25 @@ DCP provides a TUI panel and one prompt-producing slash command:
 
 Forked sessions inherit the parent's compression state when the fork boundary maps cleanly, so a fork does not reload the parent's full uncompressed history.
 
+### Plugin RPC
+
+The V2 plugin registers the `dcp` RPC domain. In addition to `status`, `snapshot`, and `manual`, it exposes `dcp.compress`, which runs out-of-band compression inside the plugin process. Worker write tools therefore resolve against the same runtime and per-session lock as the V2 plugin tools, instead of a separate CLI process.
+
+Request fields:
+
+- `sessionID` (required) — the target session.
+- `instruction` (optional) — free-form focus text passed to each worker. When omitted or blank, the plugin's standard out-of-band instruction is used.
+- `timeoutMinutes` (optional) — one monotonic deadline for the whole request: target loads, lock acquisition, worker rounds, cleanup, and release. Non-positive or non-finite values fall back to 30 minutes; larger values are clamped to the Node timer limit (35,791 minutes).
+- `dryRun` (optional) — when `true`, resolve the target and return a plan without acquiring the compression lock, starting a worker, or persisting anything.
+
+The effective `compress` permission is resolved from `compress.permission` and the last matching agent/session `compress` rule for the target. A live run requires `allow`; `ask` and `deny` return the `permissionDenied` error, and the RPC never prompts on the caller's behalf. Subagent targets are refused unless `experimental.allowSubAgents` is enabled, and a target outside the plugin's directory is refused before any lock or worker starts. Only one out-of-band run may be active per session: a caller that loses the shared lock gets the `alreadyRunning` error immediately and is never queued. The lock is owner-only: if a lock file already exists, acquisition fails closed and the plugin never takes it over, even when its recorded run looks stale. A crashed run can therefore leave a lock behind. To clear one, confirm that no compression is running for that session and delete the lock file named in the `alreadyRunning` error (`<data dir>/opencode/storage/plugin/dcp/locks/<session>.lock`), then retry.
+
+A dry run returns `{ sessionID, dryRun: true, plan }`, where `plan` is `{ sessionID, instruction, timeoutMinutes, permission, before }`. A live run returns `{ sessionID, dryRun: false, stopped, chunks, rounds, before, after, blocks, blocksBefore, runId, childSessionID }`; `stopped` is one of `completed`, `timeout`, `budget`, `no-progress`, or `failed`. A failed run is reported as the `runFailed` error rather than a success result. When the deadline expires, the call returns a partial result with `stopped: "timeout"` and the last verified context numbers, and performs no handler-side save.
+
+Typed errors are `alreadyRunning`, `permissionDenied`, and `runFailed` (load failure, moved target, publication or persistence failure, or a failed worker run).
+
+Progress is advisory and delivered over the same RPC transport as best-effort events: `compressProgress` (`sessionID`, `phase` — `preparing` or `locked` — and `message`), `compressRound` (`sessionID`, `round`, `runId`, `childSessionID`), `compressResult`, and `compressError` (`sessionID`, `code`, `message`). A rejected, throwing, or never-settling subscriber never delays or fails the run, so callers must treat the direct result or typed error as authoritative. Broadcast results omit the caller's instruction and plan; the dry-run direct response is the only place the resolved plan is returned.
+
 ### Prompt Overrides
 
 DCP exposes the following editable prompts:

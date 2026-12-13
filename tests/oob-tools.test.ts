@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
     buildTranscript,
+    DCP_NOTICE_PREFIX,
     createOutOfBandRuntime,
     createOutOfBandTools,
     OOB_DEFAULT_INSTRUCTION,
@@ -14,7 +15,9 @@ import {
     OOB_READ_TOKEN_BUDGET,
     OOB_ROUND_READ_TOKEN_BUDGET,
     OOB_WALL_CLOCK_MS,
+    OobDeadlineExceededError,
     parseOutOfBandWorkerDecision,
+    projectContextTokens,
     PROTECTED_CONTENT_HEADINGS,
     runOutOfBandAgent,
     targetRevision,
@@ -169,8 +172,10 @@ function createHarness(
     const runtime = createOutOfBandRuntime()
     const legacyCalls: Array<{ args: any; toolCtx: any }> = []
 
-    const fakeLegacyFor = (state: SessionState) => ({
+    const fakeLegacyFor = (state: SessionState, hooks?: { assertOwnership?: () => void }) => ({
         async execute(args: any, toolCtx: any) {
+            // Mirror the production legacy writer's commit fence.
+            hooks?.assertOwnership?.()
             legacyCalls.push({ args, toolCtx })
             const entry = args.content[0]
             const startId = state.messageIds.byRef.get(entry.startId)
@@ -254,9 +259,12 @@ function createHarness(
                     heartbeatAt: 1,
                 },
                 isHeld: () => true,
+                freshFor: () => true,
+                leaseRemainingMs: () => Number.MAX_SAFE_INTEGER,
                 async heartbeat() {
                     return true
                 },
+                renew: async () => true,
                 async release() {},
             }
         },
@@ -286,6 +294,7 @@ function createHarness(
             runId: "run-1",
             startedAt: Date.now(),
             expiresAt: Date.now() + 60_000,
+            now: () => Date.now(),
             agent: "build",
             directory: "/tmp/project",
             instruction: "test instruction",
@@ -303,6 +312,11 @@ function createHarness(
             revision: targetRevision(target.state, target.messages),
             blockReads: new Map(),
             rangeReads: new Map(),
+            ownership: {
+                runId: "run-1",
+                active: true,
+                controller: new AbortController(),
+            },
             ...overrides,
         }
         runtime.register(run)
@@ -600,6 +614,137 @@ test("concurrent target changes are rejected before a write", async () => {
     assert.equal(harness.legacyCalls.length, 1)
 })
 
+function rangeWriter(consumedBlockIds: number[], withCallId: boolean) {
+    return (state: SessionState, hooks?: { assertOwnership?: () => void }) => ({
+        async execute(args: any, toolCtx: any) {
+            hooks?.assertOwnership?.()
+            const entry = args.content[0]
+            const blockId = allocateBlockId(state)
+            const summary = wrapCompressedSummary(blockId, entry.summary, state.idFormat)
+            state.prune.messages.blocksById.set(blockId, {
+                blockId,
+                runId: 1,
+                active: true,
+                deactivatedByUser: false,
+                compressedTokens: 1000,
+                summaryTokens: countTokens(summary),
+                durationMs: 1,
+                topic: args.topic,
+                startId: entry.startId,
+                endId: entry.endId,
+                anchorMessageId: "m1",
+                compressMessageId: "m1",
+                compressCallId: withCallId ? toolCtx.callID : undefined,
+                includedBlockIds: [],
+                consumedBlockIds,
+                parentBlockIds: [],
+                directMessageIds: ["m1", "m2", "m3"],
+                directToolIds: [],
+                effectiveMessageIds: ["m1", "m2", "m3"],
+                effectiveToolIds: [],
+                createdAt: Date.now(),
+                summary,
+            } as any)
+            state.prune.messages.activeBlockIds.add(blockId)
+            state.prune.messages.activeByAnchorMessageId.set("m1", blockId)
+            return "Compressed messages."
+        },
+    })
+}
+
+test("a range writer without a call-id stamp is matched by the new-block diff", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const run = harness.registerRun()
+    run.rangeReads.set("@1@:@3@", buildTranscript(harness.target.messages, 0, 2))
+    // The diff fallback must find a new block when the writer does not stamp
+    // the call ID, and a consumed block that is already gone contributes zero.
+    harness.host.legacyFor = rangeWriter([999], false) as any
+
+    const output = await harness.call("dcp_oob_compress", {
+        topic: "diff fallback",
+        startId: "@1@",
+        endId: "@3@",
+        summary: "short",
+    })
+    assert.match(output, /write applied/)
+    assert.equal(run.writes, 1)
+})
+
+test("a range write that consumes an existing block subtracts its summary tokens", async () => {
+    const harness = createHarness({ maxWrites: 3, withBlock: true })
+    const run = harness.registerRun()
+    run.rangeReads.set("@1@:@3@", buildTranscript(harness.target.messages, 0, 2))
+    harness.host.legacyFor = rangeWriter([1], false) as any
+
+    const output = await harness.call("dcp_oob_compress", {
+        topic: "consumed block",
+        startId: "@1@",
+        endId: "@3@",
+        summary: "short",
+    })
+    assert.match(output, /write applied/)
+    assert.equal(run.writes, 1)
+    const created = harness.target.state.prune.messages.blocksById.get(2)!
+    const consumed = harness.target.block
+    const expected = created.compressedTokens + consumed.summaryTokens - created.summaryTokens
+    assert.equal(
+        run.reclaimedTokens,
+        expected,
+        "reclaimed tokens include the consumed block's summary tokens",
+    )
+    assert.match(output, new RegExp(`reclaimedTokens: ${expected}`))
+})
+
+test("a successful write response reports the post-reload token projection", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const run = harness.registerRun()
+    run.rangeReads.set("@1@:@3@", buildTranscript(harness.target.messages, 0, 2))
+    const baseLoadTarget = harness.host.loadTarget
+    let loads = 0
+    let commitSnapshot: OobRun["committed"]
+    harness.host.loadTarget = async (sessionID: string) => {
+        loads += 1
+        if (loads === 2) {
+            // Entry to the post-write reload: take a deep copy of the whole
+            // commit snapshot before the reload can mutate the target.
+            commitSnapshot = structuredClone(run.committed)
+            harness.target.messages.push(message("m-extra", "user", 99, "extra ".repeat(200)))
+        }
+        return baseLoadTarget(sessionID)
+    }
+
+    const output = await harness.call("dcp_oob_compress", {
+        topic: "Projection",
+        startId: "@1@",
+        endId: "@3@",
+        summary: "short summary",
+    })
+    const expected = projectContextTokens(
+        harness.target.state,
+        harness.target.messages,
+        run.reclaimedTokens,
+    )
+    const projected = Number(/projectedContextTokens: (\d+)/.exec(output)![1])
+    assert.equal(projected, expected.projectedContextTokens)
+    assert.ok(commitSnapshot, "the post-write reload must find a recorded commit")
+    assert.deepEqual(
+        run.committed,
+        commitSnapshot,
+        "the reload and tool response must not mutate the commit snapshot",
+    )
+    assert.notEqual(
+        run.lastProjectedTokens,
+        expected.projectedContextTokens,
+        "the commit snapshot must differ from the post-reload projection",
+    )
+    assert.equal(
+        commitSnapshot?.tokens,
+        run.lastProjectedTokens,
+        "the timeout fallback keeps the commit-time projection",
+    )
+    assert.match(output, new RegExp(`reportedContextTokens: ${expected.reportedContextTokens}`))
+})
+
 test("only one active out-of-band run is allowed per target", () => {
     const harness = createHarness()
     harness.registerRun()
@@ -625,6 +770,105 @@ test("unknown, expired, and over-budget runs fail closed", async () => {
     budget.registerRun()
     await budget.call("dcp_oob_overview", {})
     await assert.rejects(budget.call("dcp_oob_overview", {}), /tool-call budget exhausted/)
+})
+
+test("a worker write fence entered after the deadline writes nothing and the round times out", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const state = harness.target.state
+    const blocksBefore = state.prune.messages.activeBlockIds.size
+    let clock = 0
+    const interrupts: string[] = []
+    const files = new Map<string, string>()
+    const writes: string[] = []
+    const storage = {
+        baseDir: "/mem/oob-deadline",
+        throwOnError: true,
+        io: {
+            existsSync: (path: string) => files.has(path),
+            mkdir: async () => {},
+            readFile: async (path: string) => {
+                const content = files.get(path)
+                if (content === undefined) throw new Error(`ENOENT: ${path}`)
+                return content
+            },
+            writeFile: async (path: string, content: string) => {
+                writes.push(path)
+                files.set(path, content)
+            },
+            readdir: async (path: string) =>
+                [...files.keys()]
+                    .filter((file) => file.startsWith(`${path}/`))
+                    .map((file) => file.slice(path.length + 1)),
+        },
+    }
+    const session = {
+        async create() {
+            return { id: "child-deadline-write" }
+        },
+        async prompt({ sessionID }: { sessionID: string }) {
+            const overview = await harness.call("dcp_oob_overview", {}, sessionID)
+            assert.match(overview, /candidateRanges/)
+            await harness.call("dcp_oob_read", { startRef: "@1@", endRef: "@3@" }, sessionID)
+            // Cross the run's monotonic deadline before the worker's commit
+            // fence is consulted.
+            clock = 200
+            await assert.rejects(
+                harness.call(
+                    "dcp_oob_compress",
+                    {
+                        topic: "Too late",
+                        startId: "@1@",
+                        endId: "@3@",
+                        summary: "late summary",
+                    },
+                    sessionID,
+                ),
+                (error: unknown) => error instanceof OobDeadlineExceededError,
+            )
+        },
+        async wait() {},
+        async context() {
+            return childEntries("done\nDCP-OOB: DONE")
+        },
+        async get() {
+            return {
+                id: "child-deadline-write",
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
+        },
+        async synthetic() {},
+        async interrupt({ sessionID }: { sessionID: string }) {
+            interrupts.push(sessionID)
+        },
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: 100,
+        now: () => clock,
+        cleanupTimeoutMs: 10,
+        removeChild: async (sessionID: string) => {
+            interrupts.push(sessionID)
+        },
+        lock: harness.host.lock,
+        storage,
+        suppressSyntheticNotice: true,
+    })
+
+    assert.equal(result.stopped, "timeout")
+    assert.equal(result.rounds, 1)
+    assert.equal(state.prune.messages.activeBlockIds.size, blocksBefore)
+    assert.equal(harness.legacyCalls.length, 0, "the fenced write must not be applied")
+    assert.deepEqual(interrupts, ["child-deadline-write"])
+    assert.equal(writes.length, 0, "a deadlined run must not persist")
 })
 
 test("runs an autonomous child that reads, decides, writes, and reports", async () => {
@@ -671,15 +915,17 @@ test("runs an autonomous child that reads, decides, writes, and reports", async 
             return childEntries("Compressed one auth range; nothing else left.")
         },
         async get() {
-            return { id: childID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic(input: any) {
             notices.push(input)
         },
         async interrupt() {},
-        async remove(input: any) {
-            removals.push(input)
-        },
     }
 
     const result = await runOutOfBandAgent({
@@ -689,6 +935,9 @@ test("runs an autonomous child that reads, decides, writes, and reports", async 
         messages: harness.target.messages,
         sessionID: harness.target.sessionID,
         directory: "/tmp/project",
+        removeChild: async (sessionID: string) => {
+            removals.push({ sessionID })
+        },
         instruction,
         onChildSessionCreated: (id) => createdMarks.push(id),
     })
@@ -785,14 +1034,15 @@ test("starts a fresh worker round when the previous worker reports CONTINUE", as
             return childEntries(reports.get(sessionID)!)
         },
         async get({ sessionID }: any) {
-            return { id: sessionID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic() {},
         async interrupt() {},
-        async remove({ sessionID }: any) {
-            runsAtRemove.push(harness.runtime.runs.size)
-            marks.push(sessionID)
-        },
     }
     reports.set("child-round-1", "First range compressed.\nDCP-OOB: CONTINUE")
     reports.set("child-round-2", "Second range compressed.\nDCP-OOB: DONE")
@@ -805,6 +1055,10 @@ test("starts a fresh worker round when the previous worker reports CONTINUE", as
         sessionID: harness.target.sessionID,
         directory: "/tmp/project",
         instruction,
+        removeChild: async (sessionID: string) => {
+            runsAtRemove.push(harness.runtime.runs.size)
+            marks.push(sessionID)
+        },
     })
 
     assert.equal(result.rounds, 2)
@@ -880,11 +1134,15 @@ test("continues after a worker exhausts its round write budget even if it report
             )
         },
         async get({ sessionID }: any) {
-            return { id: sessionID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -940,11 +1198,11 @@ test("a worker that requests CONTINUE without net progress stops the loop", asyn
                 id: "child-stalled-1",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -991,11 +1249,11 @@ test("global write budget prevents another worker round", async () => {
                 id: "child-global-write-budget",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1081,11 +1339,15 @@ test("per-round read budgets refresh while global reads accumulate", async () =>
             )
         },
         async get({ sessionID }: any) {
-            return { id: sessionID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1143,11 +1405,11 @@ test("global read budget stops before another worker round", async () => {
                 id: "child-read-budget",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1192,11 +1454,11 @@ test("default round read budget is capped by the child model limit", async () =>
                 id: "child-read-cap",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1219,6 +1481,12 @@ test("timeout revokes the run before interrupting and reports the wall-clock sto
     const notices: string[] = []
     const childID = "child-timeout"
     let runsAtInterrupt = -1
+    // Advance the monotonic clock only once the worker has actually started
+    // waiting. A loaded host can otherwise reach the pre-create deadline check
+    // late and time out before any child exists, where no interrupt is a
+    // correct result and this assertion would be meaningless.
+    let waiting = false
+    const now = () => (waiting ? 11 : 0)
 
     const session = {
         async create() {
@@ -1226,13 +1494,19 @@ test("timeout revokes the run before interrupting and reports the wall-clock sto
         },
         async prompt() {},
         async wait() {
+            waiting = true
             return new Promise(() => {})
         },
         async context() {
             return []
         },
         async get() {
-            return { id: childID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic(input: any) {
             notices.push(input.text)
@@ -1240,7 +1514,6 @@ test("timeout revokes the run before interrupting and reports the wall-clock sto
         async interrupt() {
             runsAtInterrupt = harness.runtime.runs.size
         },
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1251,7 +1524,8 @@ test("timeout revokes the run before interrupting and reports the wall-clock sto
         sessionID: harness.target.sessionID,
         directory: "/tmp/project",
         instruction: "compress as much as possible",
-        timeoutMs: 10,
+        now,
+        deadlineAt: 10,
     })
 
     assert.equal(result.stopped, "timeout")
@@ -1294,13 +1568,17 @@ test("orchestrator reports budget exhaustion without claiming the target was rea
             return childEntries("Used the available write budget.\nDCP-OOB: CONTINUE")
         },
         async get() {
-            return { id: childID, agent: "build", model: { providerID: "provider", id: "model" } }
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
         },
         async synthetic(input: any) {
             notices.push(input.text)
         },
         async interrupt() {},
-        async remove() {},
     }
 
     const result = await runOutOfBandAgent({
@@ -1339,11 +1617,11 @@ test("an empty user instruction falls back to the default agent instruction", as
                 id: "child-default",
                 agent: "build",
                 model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
             }
         },
         async synthetic() {},
         async interrupt() {},
-        async remove() {},
     }
 
     await runOutOfBandAgent({
@@ -1357,4 +1635,124 @@ test("an empty user instruction falls back to the default agent instruction", as
     })
 
     assert.ok(prompts[0].text.includes(OOB_DEFAULT_INSTRUCTION))
+})
+
+test("worker writes reject invalid status, boundaries, refs, and unread ranges", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const run = harness.registerRun()
+    await harness.call("dcp_oob_overview", {})
+
+    run.status = "no-progress"
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Bad status",
+            startId: "@1@",
+            endId: "@2@",
+            summary: "short",
+        }),
+        /DCP out-of-band run is no-progress; no further writes are allowed/,
+    )
+    run.status = "running"
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Bad ref",
+            startId: "not-a-ref",
+            endId: "not-a-ref",
+            summary: "short",
+        }),
+        /must be message refs/,
+    )
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Unmapped",
+            startId: "@99@",
+            endId: "@99@",
+            summary: "short",
+        }),
+        /not mapped to a current message/,
+    )
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Reversed",
+            startId: "@3@",
+            endId: "@1@",
+            summary: "short",
+        }),
+        /startId appears after endId/,
+    )
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Unread",
+            startId: "@1@",
+            endId: "@3@",
+            summary: "short",
+        }),
+        /Read messages @1@\.\.@3@ to completion/,
+    )
+    assert.equal(harness.legacyCalls.length, 0)
+})
+
+test("replacing an inactive block is rejected", async () => {
+    const harness = createHarness({ withBlock: true, maxWrites: 3 })
+    const run = harness.registerRun()
+    const overview = await harness.call("dcp_oob_overview", {})
+    const blockRef = /@b\d+@/.exec(overview)?.[0] ?? "@b1@"
+    harness.target.block.active = false
+    harness.target.block.deactivatedByUser = true
+    run.revision = targetRevision(harness.target.state, harness.target.messages)
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Inactive",
+            startId: blockRef,
+            endId: blockRef,
+            summary: "short",
+        }),
+        /is not active/,
+    )
+    assert.equal(run.writes, 0)
+})
+
+test("consecutive writes with no net reduction stop the round", async () => {
+    const harness = createHarness({ maxWrites: 10 })
+    const run = harness.registerRun()
+    await harness.call("dcp_oob_overview", {})
+    await harness.call("dcp_oob_read", { startRef: "@4@", endRef: "@4@" })
+
+    let output = ""
+    for (let index = 0; index < 3; index++) {
+        output = await harness.call("dcp_oob_compress", {
+            topic: `Pointless ${index}`,
+            startId: "@4@",
+            endId: "@4@",
+            summary: "an intentionally verbose summary ".repeat(60),
+        })
+        await harness.call("dcp_oob_read", { startRef: "@4@", endRef: "@4@" })
+    }
+
+    assert.match(output, /stopped after consecutive writes with no net token reduction/)
+    assert.equal(run.status, "no-progress")
+})
+
+test("a reference that maps to a missing message is rejected", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const run = harness.registerRun()
+    await harness.call("dcp_oob_overview", {})
+    harness.target.state.messageIds.byRef.set("@9@", "ghost-message")
+    run.revision = targetRevision(harness.target.state, harness.target.messages)
+
+    await assert.rejects(
+        harness.call("dcp_oob_compress", {
+            topic: "Ghost",
+            startId: "@9@",
+            endId: "@9@",
+            summary: "short",
+        }),
+        /no longer in the target context/,
+    )
+    assert.equal(harness.legacyCalls.length, 0)
 })
