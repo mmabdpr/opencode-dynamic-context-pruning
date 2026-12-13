@@ -2581,7 +2581,21 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 // expiry check before the deadline timer callback runs, so the
                 // single stop-reason decision must read the monotonic deadline
                 // state rather than whichever rejection happened to win.
-                if (
+                //
+                // A takeover already observed by the heartbeat is the more
+                // specific outcome: a prompt or wait rejection can settle after
+                // `lockLost` was set while the deadline is also reached. The
+                // timeout fallback must never mask the lost lock as a deadline
+                // partial.
+                if (lockLost) {
+                    run.status = "revoked"
+                    run.ownership.active = false
+                    run.ownership.controller.abort()
+                    stopped = "failed"
+                    stopDetail =
+                        "the out-of-band compression lock was taken over by another process"
+                    errorText = stopDetail
+                } else if (
                     roundError instanceof OobDeadlineExceededError ||
                     run.status === "timeout" ||
                     now() >= deadline
