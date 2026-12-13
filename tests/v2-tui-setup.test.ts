@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import type { ConfigOptions } from "../lib/config"
 import { setup } from "../lib/v2/tui"
 
 type DialogCall = { kind: "set"; value: unknown } | { kind: "show"; render: () => unknown }
@@ -9,6 +10,30 @@ interface HarnessOptions {
     status?: () => Promise<{ enabled: boolean }>
     snapshot?: () => Promise<typeof DEFAULT_SNAPSHOT>
     command?: (input: Record<string, unknown>) => Promise<void>
+    config?: ConfigOptions
+    location?: { directory: string }
+}
+
+const GLOBAL_CONFIG = "/mem/home/.config/opencode/dcp.jsonc"
+
+/**
+ * Config seam with an in-memory global config file. `data === undefined`
+ * exercises the default-config path; any object is parsed as dcp.jsonc.
+ */
+function configSeam(data?: Record<string, unknown>, overrides: ConfigOptions = {}): ConfigOptions {
+    const content = data === undefined ? undefined : JSON.stringify(data)
+    return {
+        env: {},
+        homeDir: "/mem/home",
+        exists: (path) => content !== undefined && path === GLOBAL_CONFIG,
+        readFile: (path) => {
+            assert.equal(path, GLOBAL_CONFIG)
+            return content ?? ""
+        },
+        writeFile: () => {},
+        mkdir: () => {},
+        ...overrides,
+    }
 }
 
 const DEFAULT_SNAPSHOT = {
@@ -28,9 +53,11 @@ function createHarness(options: HarnessOptions = {}) {
         snapshotCalls: [] as Array<{ input: unknown; options: unknown }>,
         command: [] as Array<Record<string, unknown>>,
         dialogs: [] as DialogCall[],
+        toasts: [] as Array<Record<string, any>>,
     }
     let slot: any
     let commands: any[] = []
+    let layerRegistrations = 0
 
     const client = {
         status: async (input: unknown, callOptions: unknown) => {
@@ -65,6 +92,7 @@ function createHarness(options: HarnessOptions = {}) {
         data: { location: { default: () => ({ directory: "/tmp/dcp-tui-test" }) } },
         renderer: {},
         theme: {},
+        location: options.location,
         ui: {
             dialog: {
                 clear: () => {},
@@ -73,6 +101,11 @@ function createHarness(options: HarnessOptions = {}) {
                 },
                 show: (render: () => unknown) => {
                     calls.dialogs.push({ kind: "show", render })
+                },
+            },
+            toast: {
+                show: (value: Record<string, any>) => {
+                    calls.toasts.push(value)
                 },
             },
             router: {
@@ -84,6 +117,7 @@ function createHarness(options: HarnessOptions = {}) {
         },
         keymap: {
             layer: (factory: () => { commands: any[] }) => {
+                layerRegistrations++
                 commands = factory().commands
                 return () => {}
             },
@@ -95,12 +129,13 @@ function createHarness(options: HarnessOptions = {}) {
         calls,
         slot: () => slot,
         commands: () => commands,
+        layerRegistrations: () => layerRegistrations,
     }
 }
 
 async function boot(options: HarnessOptions = {}) {
     const harness = createHarness(options)
-    await setup(harness.ctx)
+    await setup(harness.ctx, { config: options.config ?? configSeam() })
     assert.ok(harness.slot(), "expected a registered UI slot")
     assert.equal(harness.slot().append, "app")
     assert.equal(harness.slot().render(), null)
@@ -117,6 +152,49 @@ test("setup registers the panel command without making an RPC request", async ()
     assert.equal(harness.commands()[0].palette, true)
     assert.deepEqual(harness.commands()[0].slash, { name: "dcp", arguments: true })
     assert.equal(harness.commands()[0].group, "DCP")
+})
+
+test("a disabled DCP config registers no slot, palette, or slash command", async () => {
+    const options = { config: configSeam({ enabled: false }) }
+    const harness = createHarness(options)
+
+    await setup(harness.ctx, { config: options.config })
+
+    assert.equal(harness.slot(), undefined)
+    assert.equal(harness.layerRegistrations(), 0)
+    assert.equal(harness.commands().length, 0)
+})
+
+test("disabled commands register no slot, palette, or slash command", async () => {
+    const options = { config: configSeam({ commands: { enabled: false } }) }
+    const harness = createHarness(options)
+
+    await setup(harness.ctx, { config: options.config })
+
+    assert.equal(harness.slot(), undefined)
+    assert.equal(harness.layerRegistrations(), 0)
+    assert.equal(harness.commands().length, 0)
+})
+
+test("the selected location drives config loading and RPC calls", async () => {
+    const harness = await boot({ location: { directory: "/mem/selected" } })
+
+    await harness.commands()[0].run()
+
+    assert.deepEqual(harness.calls.statusCalls[0], {
+        input: {},
+        options: { location: { directory: "/mem/selected" } },
+    })
+})
+
+test("config warnings surface through the TUI toast", async () => {
+    const config = configSeam({ bogus: true }, { schedule: (callback) => callback() })
+    const harness = await boot({ config })
+
+    assert.equal(harness.calls.toasts.length, 1)
+    assert.equal(harness.calls.toasts[0].variant, "warning")
+    assert.match(harness.calls.toasts[0].title, /config warning/)
+    assert.match(harness.calls.toasts[0].message, /Unknown keys: bogus/)
 })
 
 test("opening the panel checks status lazily and shows the disabled dialog", async () => {
