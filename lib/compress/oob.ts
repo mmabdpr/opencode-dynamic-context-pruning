@@ -1998,7 +1998,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     }
 
     function assertRunLevelOwnership(): void {
-        if (lockLost) {
+        if (lockLost || runAbort.signal.aborted) {
             throw new OobWriteRevokedError()
         }
         // A write-capable reload that started before the deadline but returns
@@ -2139,6 +2139,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
     // Refresh the lease while the run is live. Prompting a child and loading
     // the target are unbounded, so without this a slow round or an OS suspend
     // could make a live holder look stale and let another process steal it.
+    let runReleased = false
     const heartbeatTimer = setInterval(
         () => {
             if (lockLost) {
@@ -2147,7 +2148,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             void lockHandle
                 .heartbeat()
                 .then((stillHeld) => {
-                    if (!stillHeld) {
+                    if (!stillHeld && !runReleased) {
                         stopForLostLock()
                     }
                 })
@@ -2961,13 +2962,18 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 await publishCleanupState()
             }
         } finally {
+            runReleased = true
             clearInterval(heartbeatTimer)
-            // No write from this run may commit after the lock is released.
-            cleanupAbort.abort()
+            // Cleanup has settled by now. From here no load, write or child
+            // prompt from this run may start: deactivate every token and abort
+            // both signals before the lock is released. Aborting runAbort
+            // earlier would cancel cleanup that is still allowed to settle.
             for (const ownership of ownershipTokens) {
                 ownership.active = false
                 ownership.controller.abort()
             }
+            runAbort.abort()
+            cleanupAbort.abort()
             await lockHandle.release()
         }
     }
