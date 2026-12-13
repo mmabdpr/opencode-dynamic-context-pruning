@@ -1234,6 +1234,13 @@ function sliceByTokenBudget(
 
     const end = Math.max(1, low)
     const nextCursor = cursor + end
+    // A forced one-code-unit slice can consume the rest even when that unit
+    // costs more than the remaining budget. Reaching the end of the source is
+    // completion regardless of how the cursor got there; otherwise the read is
+    // never recorded and a later write is rejected as unread.
+    if (nextCursor >= text.length) {
+        return { chunk: rest.slice(0, end), nextCursor: null, unreadTokens: 0 }
+    }
     return {
         chunk: rest.slice(0, end),
         nextCursor,

@@ -29,6 +29,7 @@ import {
     createSessionState,
     saveSessionState,
     type SessionState,
+    type StorageOptions,
     type WithParts,
 } from "../lib/state"
 import { countAllMessageTokens, countTokens } from "../lib/token-utils"
@@ -86,6 +87,28 @@ function logger(): any {
     }
 }
 
+/** Persistence seam backed by a Map so worker writes never touch the disk. */
+function memoryStorage(): StorageOptions {
+    const files = new Map<string, string>()
+    return {
+        io: {
+            existsSync: (path) => files.has(path),
+            mkdir: async () => {},
+            readFile: async (path) => {
+                const content = files.get(path)
+                if (content === undefined) {
+                    throw new Error(`unexpected read: ${path}`)
+                }
+                return content
+            },
+            writeFile: async (path, content) => {
+                files.set(path, content)
+            },
+            readdir: async () => [...files.keys()],
+        },
+    }
+}
+
 function config(overrides: Record<string, any> = {}): any {
     return {
         compress: {
@@ -102,7 +125,7 @@ function config(overrides: Record<string, any> = {}): any {
 
 let sessionCounter = 0
 
-function createTarget(options: { withBlock?: boolean } = {}) {
+function createTarget(options: { withBlock?: boolean; blockSummary?: string } = {}) {
     const sessionID = `ses_oob_tools_${Date.now()}_${sessionCounter++}`
     sessionsToClean.add(sessionID)
     const state = createSessionState("compact")
@@ -124,7 +147,7 @@ function createTarget(options: { withBlock?: boolean } = {}) {
             PROTECTED_CONTENT_HEADINGS[0],
             "verbatim user prompt",
         ].join("\n")
-        const summary = wrapCompressedSummary(1, body, "compact")
+        const summary = options.blockSummary ?? wrapCompressedSummary(1, body, "compact")
         block = {
             blockId: 1,
             runId: 1,
@@ -166,7 +189,13 @@ function createTarget(options: { withBlock?: boolean } = {}) {
 }
 
 function createHarness(
-    options: { withBlock?: boolean; maxWrites?: number; maxToolCalls?: number } = {},
+    options: {
+        withBlock?: boolean
+        blockSummary?: string
+        storage?: StorageOptions
+        maxWrites?: number
+        maxToolCalls?: number
+    } = {},
 ) {
     const target = createTarget(options)
     const runtime = createOutOfBandRuntime()
@@ -283,6 +312,7 @@ function createHarness(
             return { state: target.state, messages: target.messages }
         },
         legacyFor: fakeLegacyFor,
+        storage: options.storage,
     }
     const definitions = createOutOfBandTools(host)
     const tools = new Map(definitions.map((entry) => [entry.name, entry]))
@@ -439,6 +469,37 @@ test("read of a block only marks it fully read after the cursor completes", asyn
     })
     assert.match(complete, /nextCursor: none/)
     assert.equal(run.blockReads.size, 1)
+})
+
+test("a final-character read completes the block so the follow-up write is accepted", async () => {
+    // One UTF-16 code unit whose NFKC form costs more than the read allowance.
+    // The forced one-character slice consumes the rest of the source, so the
+    // read must be recorded as complete even though it hit the token bound.
+    const summary = `${"filler ".repeat(400).trimEnd()}㍿`
+    assert.ok(countTokens("㍿") > 1)
+    const harness = createHarness({
+        withBlock: true,
+        blockSummary: summary,
+        storage: memoryStorage(),
+    })
+    const run = harness.registerRun()
+
+    const final = await harness.call("dcp_oob_read", {
+        startRef: "@b1@",
+        cursor: summary.length - 1,
+        maxTokens: 1,
+    })
+    assert.match(final, /nextCursor: none/)
+    assert.equal(run.blockReads.get(1), summary)
+
+    const output = await harness.call("dcp_oob_compress", {
+        topic: "Final character",
+        startId: "@b1@",
+        endId: "@b1@",
+        summary: "short replacement",
+    })
+    assert.match(output, /block: @b2@/)
+    assert.equal(harness.target.state.prune.messages.blocksById.get(1)?.active, false)
 })
 
 test("block replacement bypasses the range tool and preserves protected content", async () => {
