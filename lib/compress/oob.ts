@@ -10,7 +10,7 @@ import { countAllMessageTokens, countTokens, getCurrentParams } from "../token-u
 import { analyzeContextTokens } from "../commands/context"
 import { history } from "../v2/messages"
 import type { CompressRangeToolArgs } from "./types"
-import { tool, type ToolDefinition } from "@opencode-ai/plugin"
+import { defineTool, z, type ToolDefinition } from "./tool-spec"
 import {
     allocateBlockId,
     allocateRunId,
@@ -1373,17 +1373,17 @@ function outOfBandDefinition(
 }
 
 export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefinition[] {
-    const overview = tool({
+    const overview = defineTool({
         description:
             "Inspect the target session bound to this out-of-band run: projected context, model limit, active compressed blocks with block refs and summary sizes, and paginated uncompressed candidate ranges. Never returns a full transcript.",
         args: {
-            cursor: tool.schema
+            cursor: z
                 .number()
                 .int()
                 .min(0)
                 .optional()
                 .describe("Candidate-range cursor returned as nextCursor by a previous call."),
-            limit: tool.schema
+            limit: z
                 .number()
                 .int()
                 .min(1)
@@ -1477,24 +1477,24 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
         },
     })
 
-    const read = tool({
+    const read = defineTool({
         description:
             "Read a bounded, resumable part of one uncompressed raw message range or one active compressed block summary in the bound target session. Returns nextCursor when unread content remains; never silently truncates.",
         args: {
-            startRef: tool.schema
+            startRef: z
                 .string()
                 .describe("Message ref from overview, or a single active block ref."),
-            endRef: tool.schema
+            endRef: z
                 .string()
                 .optional()
                 .describe("Optional end message ref for a raw range. Defaults to startRef."),
-            cursor: tool.schema
+            cursor: z
                 .number()
                 .int()
                 .min(0)
                 .optional()
                 .describe("Character cursor returned as nextCursor by a previous read."),
-            maxTokens: tool.schema
+            maxTokens: z
                 .number()
                 .int()
                 .min(1)
@@ -1619,26 +1619,22 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
         },
     })
 
-    const compress = tool({
+    const compress = defineTool({
         description:
             "Compress one raw message range, or replace one active compressed block summary, in the bound target session. Read the content first. Raw ranges use the normal range compressor, so protected-content preservation and summary-size guards apply.",
         args: {
-            topic: tool.schema
-                .string()
-                .describe("Short label (3-5 words) for the compression block."),
-            startId: tool.schema
+            topic: z.string().describe("Short label (3-5 words) for the compression block."),
+            startId: z
                 .string()
                 .describe(
                     "Start ref. Use message refs for a raw range, or the same active block ref in both startId and endId to replace one block summary.",
                 ),
-            endId: tool.schema
+            endId: z
                 .string()
                 .describe(
                     "End ref. Must be a message ref for a raw range, or match startId for a block.",
                 ),
-            summary: tool.schema
-                .string()
-                .describe("Dense, faithful summary replacing the selected content."),
+            summary: z.string().describe("Dense, faithful summary replacing the selected content."),
         },
         async execute(args, toolCtx) {
             const run = requireRun(host, toolCtx.sessionID)

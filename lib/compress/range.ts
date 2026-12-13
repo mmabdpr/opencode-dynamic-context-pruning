@@ -1,4 +1,4 @@
-import { tool } from "@opencode-ai/plugin"
+import { defineTool, z, type ToolDefinition } from "./tool-spec"
 import type { ToolContext } from "./types"
 import { countTokens } from "../token-utils"
 import { rangeFormat } from "../prompts/extensions/tool"
@@ -29,23 +29,23 @@ import type { CompressRangeToolArgs } from "./types"
 
 function buildSchema(format: IdFormat) {
     return {
-        topic: tool.schema
+        topic: z
             .string()
             .describe("Short label (3-5 words) for display - e.g., 'Auth System Exploration'"),
-        content: tool.schema
+        content: z
             .array(
-                tool.schema.object({
-                    startId: tool.schema
+                z.object({
+                    startId: z
                         .string()
                         .describe(
                             `Message or block ID marking the beginning of range (e.g. ${formatMessageRef(1, format)}, ${formatBlockRef(2, format)})`,
                         ),
-                    endId: tool.schema
+                    endId: z
                         .string()
                         .describe(
                             `Message or block ID marking the end of range (e.g. ${formatMessageRef(12, format)}, ${formatBlockRef(5, format)})`,
                         ),
-                    summary: tool.schema
+                    summary: z
                         .string()
                         .describe("Complete technical summary replacing all content in range"),
                 }),
@@ -56,11 +56,11 @@ function buildSchema(format: IdFormat) {
     }
 }
 
-export function createCompressRangeTool(ctx: ToolContext): ReturnType<typeof tool> {
+export function createCompressRangeTool(ctx: ToolContext): ToolDefinition {
     ctx.prompts.reload()
     const runtimePrompts = ctx.prompts.getRuntimePrompts()
 
-    return tool({
+    return defineTool({
         description: runtimePrompts.compressRange + rangeFormat(ctx.state.idFormat),
         args: buildSchema(ctx.state.idFormat),
         async execute(args, toolCtx) {

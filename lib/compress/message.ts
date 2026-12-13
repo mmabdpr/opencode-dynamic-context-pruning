@@ -1,4 +1,4 @@
-import { tool } from "@opencode-ai/plugin"
+import { defineTool, z, type ToolDefinition } from "./tool-spec"
 import type { ToolContext } from "./types"
 import { countTokens } from "../token-utils"
 import { messageFormat } from "../prompts/extensions/tool"
@@ -16,23 +16,23 @@ import type { CompressMessageToolArgs } from "./types"
 
 function buildSchema(format: IdFormat) {
     return {
-        topic: tool.schema
+        topic: z
             .string()
             .describe(
                 "Short label (3-5 words) for the overall batch - e.g., 'Closed Research Notes'",
             ),
-        content: tool.schema
+        content: z
             .array(
-                tool.schema.object({
-                    messageId: tool.schema
+                z.object({
+                    messageId: z
                         .string()
                         .describe(
                             `Raw message ID to compress (e.g. ${formatMessageRef(1, format)})`,
                         ),
-                    topic: tool.schema
+                    topic: z
                         .string()
                         .describe("Short label (3-5 words) for this one message summary"),
-                    summary: tool.schema
+                    summary: z
                         .string()
                         .describe("Complete technical summary replacing that one message"),
                 }),
@@ -41,11 +41,11 @@ function buildSchema(format: IdFormat) {
     }
 }
 
-export function createCompressMessageTool(ctx: ToolContext): ReturnType<typeof tool> {
+export function createCompressMessageTool(ctx: ToolContext): ToolDefinition {
     ctx.prompts.reload()
     const runtimePrompts = ctx.prompts.getRuntimePrompts()
 
-    return tool({
+    return defineTool({
         description: runtimePrompts.compressMessage + messageFormat(ctx.state.idFormat),
         args: buildSchema(ctx.state.idFormat),
         async execute(args, toolCtx) {
