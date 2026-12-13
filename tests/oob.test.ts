@@ -5730,10 +5730,22 @@ function setupFallbackPrompts() {
 test("setup resolves its shared lock through the injected factory without acquiring it", async () => {
     // The host supplies no lock instance, so setup resolves the lock through
     // the injected factory seam. Registration may build that lock but must
-    // never acquire it, persist state, or touch the logger filesystem.
+    // never acquire it, persist state, or write to the logger sink.
+    //
+    // The zero-write assertion alone is too weak: `logger.info` is not awaited
+    // and the fake `writeFile` is only reached after async directory setup, so
+    // a write started during registration could land after this test returns.
+    // The injected `captureStack` is called synchronously by every log method
+    // before its first await (and before the `enabled` guard), so counting it
+    // observes a logging attempt immediately. `debug` is false, so the only
+    // legitimate attempt is the single "DCP V2 initialized" line at the end of
+    // setup; a registration-era log would raise the count.
     const harness = setupFallbackContext("/mem/setup-lock")
     const storage = memoryStorage()
     const logWrites: string[] = []
+    const logProbes: string[] = []
+    let logAttempts = 0
+    let loggerHomeCalls = 0
     let factoryCalls = 0
     let acquisitions = 0
     const fakeLock: OobSessionLock = {
@@ -5753,8 +5765,18 @@ test("setup resolves its shared lock through the injected factory without acquir
         },
         logger: {
             env: {},
-            homedir: () => "/mem/setup-home",
-            existsSync: () => false,
+            homedir: () => {
+                loggerHomeCalls += 1
+                return "/mem/setup-home"
+            },
+            existsSync: (path: string) => {
+                logProbes.push(path)
+                return false
+            },
+            captureStack: () => {
+                logAttempts += 1
+                return []
+            },
             mkdir: async () => ({}),
             writeFile: async (path: string) => {
                 logWrites.push(path)
@@ -5764,6 +5786,21 @@ test("setup resolves its shared lock through the injected factory without acquir
     try {
         assert.equal(factoryCalls, 1, "setup constructs one lock through the injected factory")
         assert.equal(acquisitions, 0, "registration must not acquire the shared lock")
+        assert.equal(
+            loggerHomeCalls,
+            1,
+            "the injected logger is constructed once and the default sink is never resolved",
+        )
+        assert.equal(
+            logAttempts,
+            1,
+            "registration makes exactly one synchronous log attempt (the single init line)",
+        )
+        assert.deepEqual(
+            logProbes,
+            [],
+            "the disabled logger must not probe the log directory during registration",
+        )
         assert.deepEqual(logWrites, [], "registration must not write a log file")
         assert.ok(harness.handlers.compress, "the compress RPC handler is registered")
         assert.ok(harness.tools.has("compress"), "the compress tool is registered")
