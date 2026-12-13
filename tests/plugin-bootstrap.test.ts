@@ -525,8 +525,8 @@ test("the default bootstrap sink reports through the console while debug is disa
     assert.deepEqual(consoleError.mock.calls[0]?.arguments, ["DCP bootstrap failed:", thrown])
 })
 
-test("default export keeps the plugin identity, setup and server wiring", () => {
+test("default export is the V2 plugin entry only", () => {
     assert.equal(opencodeDcp.id, "opencode-dcp")
     assert.equal(typeof opencodeDcp.setup, "function")
-    assert.equal(typeof opencodeDcp.server, "function")
+    assert.equal("server" in opencodeDcp, false)
 })
