@@ -233,7 +233,6 @@ test("a range writer that creates no block fails the round without a reload or c
         sessionID,
         directory: "/tmp/project",
         instruction: "compress",
-        cleanupTimeoutMs: 20,
         lock: inertLock(),
         storage: storage.storage,
         suppressSyntheticNotice: true,
