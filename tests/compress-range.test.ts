@@ -621,7 +621,8 @@ test("compress range rejects an oversized block-only replacement without touchin
             "Oversized block replacement",
             { messageID: "msg-compress-block-only-guard" },
         ),
-        /summary is too large/,
+        (error: unknown) =>
+            error instanceof Error && error.message.includes("1506 tokens of content"),
     )
 
     // Block-only ranges contribute their summary tokens to the budget; if that
@@ -691,15 +692,7 @@ test("compress range does not mutate shared state when ownership is revoked befo
         },
     })
 
-    const before = JSON.stringify({
-        sessionId: h.state.sessionId,
-        nextBlockId: h.state.prune.messages.nextBlockId,
-        nextRunId: h.state.prune.messages.nextRunId,
-        blocks: [...h.state.prune.messages.blocksById.keys()],
-        activeBlocks: [...h.state.prune.messages.activeBlockIds],
-        byMessageId: [...h.state.prune.messages.byMessageId.keys()],
-        byRawId: [...h.state.messageIds.byRawId.keys()],
-    })
+    const before = structuredClone(h.state)
 
     await assert.rejects(
         h.execute(
@@ -715,18 +708,10 @@ test("compress range does not mutate shared state when ownership is revoked befo
         /ownership revoked/,
     )
 
-    assert.equal(
-        JSON.stringify({
-            sessionId: h.state.sessionId,
-            nextBlockId: h.state.prune.messages.nextBlockId,
-            nextRunId: h.state.prune.messages.nextRunId,
-            blocks: [...h.state.prune.messages.blocksById.keys()],
-            activeBlocks: [...h.state.prune.messages.activeBlockIds],
-            byMessageId: [...h.state.prune.messages.byMessageId.keys()],
-            byRawId: [...h.state.messageIds.byRawId.keys()],
-        }),
-        before,
-    )
+    // Compare the entire shared state, not selected fields: publishing even a
+    // single staged field (for example isSubAgent) before the fence would
+    // change the object another tool is using.
+    assert.deepEqual(h.state, before)
     assert.deepEqual(h.memory.writes, [])
     assert.equal(h.memory.files.size, 0)
     assert.deepEqual(h.memory.events, ["fence", "fence", "fence", "validate", "fence"])

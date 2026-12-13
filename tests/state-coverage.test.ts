@@ -1769,33 +1769,35 @@ test("remapForkState returns null when the parent record has no message index", 
         ),
         null,
     )
-    assert.equal(
-        remapForkState(
-            {
-                prune: {
-                    tools: {},
-                    messages: {
-                        byMessageId: { m1: { tokenCount: 1, allBlockIds: [], activeBlockIds: [] } },
-                        blocksById: undefined,
-                        activeBlockIds: [],
-                        activeByAnchorMessageId: {},
-                        nextBlockId: 1,
-                        nextRunId: 1,
-                    },
+    const remapped = remapForkState(
+        {
+            prune: {
+                tools: {},
+                messages: {
+                    byMessageId: { m1: { tokenCount: 1, allBlockIds: [], activeBlockIds: [] } },
+                    blocksById: undefined,
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
                 },
-                nudges: {
-                    contextLimitAnchors: [],
-                    turnNudgeAnchors: [],
-                    iterationNudgeAnchors: [],
-                },
-                stats: {},
-            } as any,
-            parent,
-            fork,
-            undefined,
-        ) !== null,
-        true,
+            },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: [],
+            },
+            stats: {},
+        } as any,
+        parent,
+        fork,
+        undefined,
+        fixedNow,
     )
+    assert.ok(remapped)
+    // The injected clock must drive the migrated record; a missing now
+    // argument falls back to the real Date.now() and fails here.
+    assert.equal(remapped.state.lastUpdated, new Date(FIXED_NOW).toISOString())
 })
 
 test("migrateForkStateForSession accepts clients that return data directly", async () => {
@@ -1834,6 +1836,9 @@ test("migrateForkStateForSession accepts clients that return data directly", asy
     )
     assert.ok(result)
     assert.deepEqual(result.prune.tools, {})
+    // The wrapper must forward options.now into remapForkState; otherwise the
+    // migrated record is stamped with the real clock.
+    assert.equal(result.lastUpdated, new Date(FIXED_NOW).toISOString())
 })
 
 test("migrateForkStateForSession stringifies non-Error failures", async () => {

@@ -135,9 +135,16 @@ function buildServer(
         configureClientAuth?: (client: unknown) => unknown
         reportBootstrapError?: (error: unknown) => void
         events?: string[]
+        LoggerClass?: typeof Logger
     } = {},
 ) {
-    const logger = fakeLogger(options.events)
+    const logger = options.LoggerClass
+        ? {
+              LoggerClass: options.LoggerClass,
+              entries: [] as any[],
+              constructedWith: [] as boolean[],
+          }
+        : fakeLogger(options.events)
     const prompts = fakePromptStore()
     const startCalls: Array<{ ctx: unknown; enabled: boolean }> = []
     const authCalls: unknown[] = []
@@ -246,10 +253,14 @@ test("bootstrap wires the range-mode compress tool with range arguments", async 
 })
 
 test("bootstrap wires the message-mode compress tool with message arguments", async () => {
-    const config = buildConfig({ compress: { ...buildConfig().compress, mode: "message" } })
+    const config = buildConfig({
+        compress: { ...buildConfig().compress, mode: "message" },
+        autoUpdate: false,
+    })
     const h = buildServer(config)
+    const ctx = fakeContext()
 
-    const hooks: any = await h.server(fakeContext())
+    const hooks: any = await h.server(ctx)
 
     const messageArgs: any = hooks.tool.compress.args
     assert.deepEqual(Object.keys(messageArgs), ["topic", "content"])
@@ -258,6 +269,9 @@ test("bootstrap wires the message-mode compress tool with message arguments", as
         "topic",
         "summary",
     ])
+    // The configured update setting must be forwarded, not replaced by a
+    // constant: an always-enabled updater receives true here and fails.
+    assert.deepEqual(h.startCalls, [{ ctx, enabled: false }])
 })
 
 test("bootstrap configures client auth only in secure mode", async () => {
@@ -343,6 +357,7 @@ test("a non-Error bootstrap rejection is rethrown by identity through the sink",
 test("a throwing sink cannot replace a noncoercible bootstrap rejection", async () => {
     const thrown = Object.create(null)
     const events: string[] = []
+    const reported: unknown[] = []
     const h = buildServer(buildConfig(), {
         events,
         startAutoUpdate: () => {
@@ -350,7 +365,7 @@ test("a throwing sink cannot replace a noncoercible bootstrap rejection", async 
         },
         reportBootstrapError: (error) => {
             events.push("sink")
-            assert.equal(error, thrown)
+            reported.push(error)
             throw new Error("sink exploded")
         },
     })
@@ -362,6 +377,7 @@ test("a throwing sink cannot replace a noncoercible bootstrap rejection", async 
     })
 
     assert.equal(rethrown, thrown)
+    assert.deepEqual(reported, [thrown])
     // The sink runs first, then the logger formats the noncoercible value
     // without letting String(error) replace the original rejection.
     assert.deepEqual(events, ["info:DCP initialized", "sink", "error:DCP bootstrap failed"])
@@ -375,6 +391,116 @@ test("a throwing sink cannot replace a noncoercible bootstrap rejection", async 
             },
         ],
     )
+})
+
+test("a rejection with throwing primitive and toStringTag conversions is rethrown by identity", async () => {
+    const thrown = Object.create(null)
+    Object.defineProperty(thrown, Symbol.toStringTag, {
+        get(): never {
+            throw new Error("toStringTag exploded")
+        },
+    })
+    const reported: unknown[] = []
+    const h = buildServer(buildConfig(), {
+        startAutoUpdate: () => {
+            throw thrown
+        },
+        reportBootstrapError: (error) => {
+            reported.push(error)
+        },
+    })
+
+    let rethrown: unknown
+    await assert.rejects(h.server(fakeContext()), (error) => {
+        rethrown = error
+        return true
+    })
+
+    assert.equal(rethrown, thrown)
+    assert.deepEqual(reported, [thrown])
+    // String(error) and Object.prototype.toString both throw; the formatter
+    // must fall back to a literal instead of letting either replace the
+    // original rejection.
+    assert.deepEqual(
+        h.logger.entries.filter((entry) => entry.level === "error"),
+        [
+            {
+                level: "error",
+                message: "DCP bootstrap failed",
+                extra: { error: "Unknown bootstrap error" },
+            },
+        ],
+    )
+})
+
+test("an Error whose message getter throws is rethrown by identity", async () => {
+    const thrown = new Error("original message")
+    Object.defineProperty(thrown, "message", {
+        get(): never {
+            throw new Error("message getter exploded")
+        },
+    })
+    const reported: unknown[] = []
+    const h = buildServer(buildConfig(), {
+        startAutoUpdate: () => {
+            throw thrown
+        },
+        reportBootstrapError: (error) => {
+            reported.push(error)
+        },
+    })
+
+    let rethrown: unknown
+    await assert.rejects(h.server(fakeContext()), (error) => {
+        rethrown = error
+        return true
+    })
+
+    assert.equal(rethrown, thrown)
+    assert.deepEqual(reported, [thrown])
+    assert.deepEqual(
+        h.logger.entries.filter((entry) => entry.level === "error"),
+        [
+            {
+                level: "error",
+                message: "DCP bootstrap failed",
+                extra: { error: "Unknown bootstrap error" },
+            },
+        ],
+    )
+})
+
+test("a throwing logger cannot replace the original bootstrap rejection", async () => {
+    const thrown = new Error("update bootstrap exploded")
+    const reported: unknown[] = []
+    class ThrowingLogger {
+        constructor(_enabled: boolean) {}
+        info() {}
+        debug() {}
+        warn() {}
+        error(): never {
+            throw new Error("logger exploded")
+        }
+        async saveContext() {}
+    }
+    const h = buildServer(buildConfig(), {
+        LoggerClass: ThrowingLogger as unknown as typeof Logger,
+        startAutoUpdate: () => {
+            throw thrown
+        },
+        reportBootstrapError: (error) => {
+            reported.push(error)
+        },
+    })
+
+    let rethrown: unknown
+    await assert.rejects(h.server(fakeContext()), (error) => {
+        rethrown = error
+        return true
+    })
+
+    assert.equal(rethrown, thrown)
+    assert.deepEqual(reported, [thrown])
 })
 
 test("the default bootstrap sink reports through the console while debug is disabled", async () => {
