@@ -7,14 +7,19 @@ import { createCompressRangeDescriptor } from "../compress/range"
 import { attachCompressionDuration } from "../compress/state"
 import { createCommandExecuteHandler, createSystemPromptHandler, type CommandHost } from "../hooks"
 import {
+    applyHistoryDerivedState,
     applyPersistedState,
+    carryVolatileSessionState,
     createSessionState,
     ensureSessionInitialized,
     checkSession,
     loadSessionStateResult,
     saveSessionState,
+    sessionStateOutranks,
+    stageSessionState,
     syncToolCache,
     type SessionState,
+    type StagedProjection,
     type StorageOptions,
     type WithParts,
 } from "../state"
@@ -32,7 +37,7 @@ import {
 } from "../messages"
 import { cleanResponsesEvent, cleanResponsesStream } from "../messages/utils"
 import { countTokens, getCurrentParams } from "../token-utils"
-import { isMessageCompacted } from "../state/utils"
+import { isMessageCompacted, countTurns } from "../state/utils"
 import { recentContextMessages } from "../compress/context-window"
 import { matchesGlob } from "../protected-patterns"
 import { history, project } from "./messages"
@@ -196,6 +201,71 @@ export interface SetupOptions {
     prompts?: PromptStoreOptions
     /** Injects the clock used to detect an expired queued lock admission. */
     now?: () => number
+}
+
+export interface StagedPublicationFence {
+    /** Revoked when the run times out or exits before the load publishes. */
+    signal?: AbortSignal
+    /** Re-checks the lock, lease, and deadline at publication time. */
+    assertOwnership?: () => void
+}
+
+/**
+ * Fail closed unless this staged projection may still become the live cache:
+ * the run's token must not be aborted, the caller's ownership assertion (lock,
+ * lease, deadline) must still pass, and an older projection must never replace
+ * a newer cached one.
+ */
+function assertStagedPublication(
+    sessions: Map<string, SessionState>,
+    sessionID: string,
+    state: SessionState,
+    fence: StagedPublicationFence,
+): void {
+    if (fence.signal?.aborted) {
+        throw new OobWriteRevokedError()
+    }
+    fence.assertOwnership?.()
+    const cached = sessions.get(sessionID)
+    if (cached && cached !== state && sessionStateOutranks(cached, state)) {
+        throw new OobWriteRevokedError()
+    }
+}
+
+/**
+ * Persist a staged projection only after the publication fence still allows
+ * it. The check and the save run inside the same critical section, so a
+ * loader that resolves after its run ended (or whose projection is outranked
+ * by the live cache) performs no disk write at all.
+ */
+export async function persistStagedSessionState(
+    sessions: Map<string, SessionState>,
+    sessionID: string,
+    staged: StagedProjection,
+    fence: StagedPublicationFence,
+    persist: () => Promise<void>,
+): Promise<void> {
+    assertStagedPublication(sessions, sessionID, staged.state, fence)
+    if (staged.needsSave) {
+        await persist()
+    }
+}
+
+/**
+ * Publish a staged loader projection into the live session cache only after a
+ * current ownership and revision check. A loader that resolves after its run
+ * ended fails with the typed revocation instead of overwriting the next
+ * holder's state, and an older projection never replaces a newer cached one.
+ * Exported so the fence is unit-testable without booting the plugin.
+ */
+export function publishStagedSessionState(
+    sessions: Map<string, SessionState>,
+    sessionID: string,
+    state: SessionState,
+    fence: StagedPublicationFence,
+): void {
+    assertStagedPublication(sessions, sessionID, state, fence)
+    sessions.set(sessionID, state)
 }
 
 export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
@@ -443,6 +513,69 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     type AgentRecord = Awaited<ReturnType<typeof ctx.agent.get>>["data"]
     type ContextEntries = Awaited<ReturnType<typeof ctx.session.context>>
 
+    /**
+     * The publication token of a write-capable compression load. Its signal
+     * is revoked on timeout or run exit; `assertOwnership` re-checks the lock,
+     * the deadline, and (through the RPC handler) the lease at the moment the
+     * staged projection would become the live cache.
+     */
+    type CompressionLoadFence = StagedPublicationFence
+
+    /**
+     * Write-capable compression load. It initializes a throwaway state off
+     * the cache, persists only through the fenced storage adapter, and joins
+     * the live cache at the end under the ownership and revision check above.
+     * The fence runs before the save, so a revoked or outranked loader writes
+     * nothing.
+     */
+    async function stageResolved(
+        sessionID: string,
+        session: SessionRecord,
+        entries: ContextEntries,
+        agent: AgentRecord,
+        storage: StorageOptions | undefined,
+        fence: CompressionLoadFence,
+        deferSave?: (task: () => Promise<void>) => void,
+    ) {
+        const messages = mergeContextMessages(fullContext.get(sessionID), history(entries, session))
+        const staged = await stageSessionState(
+            client,
+            sessionID,
+            logger,
+            messages,
+            config.manualMode.enabled,
+            Boolean(session.parentID),
+            storage,
+        )
+        if (staged.kind === "read-failed") {
+            // An unreadable state file is not an empty one. Fail closed with
+            // the same typed no-write outcome the read-only plan reports.
+            throw new OobPublicationBlockedError("validation-failed")
+        }
+        const state = staged.state
+        // Replacing the live cache must not drop its in-memory-only fields,
+        // for example a manual trigger pending before this load started.
+        const cached = sessions.get(sessionID)
+        if (cached) {
+            carryVolatileSessionState(state, cached)
+        }
+        await persistStagedSessionState(sessions, sessionID, staged, fence, () =>
+            saveSessionState(state, logger, undefined, storage),
+        )
+        await checkSession(
+            client,
+            state,
+            logger,
+            messages,
+            config.manualMode.enabled,
+            storage,
+            deferSave,
+        )
+        state.compressPermission = compressPermissionFor(agent, session)
+        publishStagedSessionState(sessions, sessionID, state, fence)
+        return { state, entries, session, messages }
+    }
+
     async function loadResolved(
         sessionID: string,
         session: SessionRecord,
@@ -451,8 +584,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         reload: boolean,
         storageOverride: StorageOptions | undefined,
         deferSave?: (task: () => Promise<void>) => void,
+        fence?: CompressionLoadFence,
     ) {
         const storage = storageOverride ?? options.storage
+        if (fence) {
+            return stageResolved(sessionID, session, entries, agent, storage, fence, deferSave)
+        }
         let state = sessions.get(sessionID)
         if (!state) {
             state = createSessionState("compact")
@@ -553,7 +690,22 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 throw new OobPermissionDeniedError("subagent")
             }
         }
-        return loadResolved(sessionID, session, entries, agent, reload, storageOverride, deferSave)
+        // Every compression load stages off-cache: the storage override
+        // carries the run's cancellation signal and ownership fence, and the
+        // staged state replaces the cache only after both still hold.
+        return loadResolved(
+            sessionID,
+            session,
+            entries,
+            agent,
+            reload,
+            storageOverride,
+            deferSave,
+            {
+                signal: storageOverride?.signal,
+                assertOwnership: storageOverride?.assertOwnership,
+            },
+        )
     }
 
     function compressPermissionFor(
@@ -621,6 +773,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         // now carries a parentID) can never be persisted.
         state.sessionId = session.id
         state.isSubAgent = Boolean(session.parentID)
+        // Derive the same compaction watermark, turn count, and nudge anchors
+        // the write-capable load builds. Without it a completed compaction
+        // leaves this plan at lastCompaction 0, so overview publishes a
+        // revision the writer rejects and candidate scope still contains
+        // archived messages.
+        applyHistoryDerivedState(state, messages)
         // A missing file is a genuinely empty state. A failed read or parse
         // must never be published as empty over committed state: report the
         // existing typed no-write outcome and let cleanup skip its save.
@@ -628,7 +786,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         if (persisted.kind === "failed") {
             throw new OobPublicationBlockedError("validation-failed")
         }
-        if (persisted.kind === "loaded") applyPersistedState(state, persisted.state)
+        if (persisted.kind === "loaded") {
+            applyPersistedState(state, persisted.state)
+            // Persisted blocks change which messages count as compacted, so
+            // the turn count must come from the fresh record exactly as the
+            // staged write load derives it.
+            state.currentTurn = countTurns(state, messages)
+        }
         state.compressPermission = compressPermissionFor(agent, session)
         return { state, messages }
     }

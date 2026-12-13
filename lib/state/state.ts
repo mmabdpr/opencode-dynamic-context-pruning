@@ -4,6 +4,7 @@ import { applyPendingCompressionDurations } from "../compress/timing"
 import {
     loadManualModeSetting,
     loadSessionState,
+    loadSessionStateResult,
     saveSessionState,
     type PersistedSessionState,
     type StorageOptions,
@@ -146,6 +147,19 @@ export function resetSessionState(state: SessionState): void {
     state.systemPromptTokens = undefined
 }
 
+/**
+ * Derive the part of a session state that depends only on the target history:
+ * the compaction watermark, the current turn count, and the turn-nudge
+ * anchors. Read-only plans and write-capable loads must call this on the same
+ * message list so both reconstruct an identical target revision and message
+ * scope. It never reads or writes storage.
+ */
+export function applyHistoryDerivedState(state: SessionState, messages: WithParts[]): void {
+    state.lastCompaction = findLastCompactionTimestamp(messages)
+    state.currentTurn = countTurns(state, messages)
+    state.nudges.turnNudgeAnchors = collectTurnNudgeAnchors(messages)
+}
+
 export async function ensureSessionInitialized(
     client: any,
     state: SessionState,
@@ -171,9 +185,7 @@ export async function ensureSessionInitialized(
     state.isSubAgent = isSubAgent
     // logger.info("isSubAgent = " + isSubAgent)
 
-    state.lastCompaction = findLastCompactionTimestamp(messages)
-    state.currentTurn = countTurns(state, messages)
-    state.nudges.turnNudgeAnchors = collectTurnNudgeAnchors(messages)
+    applyHistoryDerivedState(state, messages)
 
     let persisted = await loadSessionState(sessionId, logger, options)
     let migrated = false
@@ -202,6 +214,132 @@ export async function ensureSessionInitialized(
     if (applied > 0 || migrated) {
         await saveSessionState(state, logger, undefined, options)
     }
+}
+
+export interface StagedProjection {
+    state: SessionState
+    /**
+     * Initialization applied a fork migration that the write-capable caller
+     * must persist once it still owns the target. (A fresh staged state never
+     * carries pending compression durations: those timings live only in the
+     * live cache, never in persisted state.)
+     */
+    needsSave: boolean
+}
+
+export type StagedSessionStateResult =
+    | ({ kind: "staged" } & StagedProjection)
+    | { kind: "read-failed" }
+
+/**
+ * Build a session state for a compression load without touching the live
+ * cache. The staged object is a throwaway projection: a loader that resumes
+ * after its run ended can only mutate this copy, never the shared state an
+ * in-band publisher may be reading. The caller publishes it after a current
+ * ownership and revision check.
+ *
+ * `isSubAgent` comes from the exact session record the caller already
+ * validated, so a write-capable load and a read-only plan agree without a
+ * second, fail-open session lookup.
+ *
+ * A failed read is reported as a typed no-write outcome instead of an empty
+ * projection: staging emptiness would let the eventual save replace committed
+ * prune state. The read-only plan fails closed on the same condition.
+ */
+export async function stageSessionState(
+    client: any,
+    sessionId: string,
+    logger: Logger,
+    messages: WithParts[],
+    manualModeEnabled: boolean,
+    isSubAgent: boolean,
+    options?: StorageOptions,
+): Promise<StagedSessionStateResult> {
+    const state = createSessionState("compact")
+    state.manualMode = manualModeEnabled ? "active" : false
+    state.sessionId = sessionId
+    state.isSubAgent = isSubAgent
+    applyHistoryDerivedState(state, messages)
+
+    const persisted = await loadSessionStateResult(sessionId, logger, options)
+    if (persisted.kind === "failed") {
+        return { kind: "read-failed" }
+    }
+    let baseline = persisted.kind === "loaded" ? persisted.state : null
+    let migrated = false
+
+    if ((baseline === null || isEmptyPersistedState(baseline)) && !state.isSubAgent) {
+        const forkState = await migrateForkStateForSession(
+            client,
+            sessionId,
+            messages,
+            logger,
+            options,
+        )
+        if (forkState) {
+            baseline = forkState
+            migrated = true
+        }
+    }
+
+    if (baseline !== null) {
+        applyPersistedState(state, baseline)
+        // Applying persisted prune state changes which messages count as
+        // compacted, so the turn count must be recomputed from the fresh
+        // record exactly as the read-only plan does.
+        state.currentTurn = countTurns(state, messages)
+    }
+
+    return { kind: "staged", state, needsSave: migrated }
+}
+
+/**
+ * Copy the in-memory-only fields of the live cached projection into a staged
+ * one before it replaces it. Persisted fields are re-read from storage by the
+ * staged load, but these exist only in memory: dropping them would lose a
+ * pending manual trigger, the internal manual-mode marker, tool parameters,
+ * subagent results, compression timings, and the message-ref allocation state
+ * later messages must not reuse.
+ */
+export function carryVolatileSessionState(staged: SessionState, cached: SessionState): void {
+    if (cached.manualMode === "compress-pending") {
+        staged.manualMode = "compress-pending"
+    }
+    staged.pendingManualTrigger = cached.pendingManualTrigger
+    staged.toolParameters = new Map([...cached.toolParameters, ...staged.toolParameters])
+    staged.subAgentResultCache = new Map([
+        ...cached.subAgentResultCache,
+        ...staged.subAgentResultCache,
+    ])
+    staged.toolIdList = [...cached.toolIdList, ...staged.toolIdList]
+    staged.messageIds = {
+        byRawId: new Map([...cached.messageIds.byRawId, ...staged.messageIds.byRawId]),
+        byRef: new Map([...cached.messageIds.byRef, ...staged.messageIds.byRef]),
+        nextRef: Math.max(cached.messageIds.nextRef, staged.messageIds.nextRef),
+    }
+    staged.compressionTiming = {
+        startsByCallId: new Map([
+            ...cached.compressionTiming.startsByCallId,
+            ...staged.compressionTiming.startsByCallId,
+        ]),
+        pendingByCallId: new Map([
+            ...cached.compressionTiming.pendingByCallId,
+            ...staged.compressionTiming.pendingByCallId,
+        ]),
+    }
+    staged.modelContextLimit ??= cached.modelContextLimit
+    staged.systemPromptTokens ??= cached.systemPromptTokens
+}
+
+/**
+ * Compare two projections of one session. A state whose compaction watermark
+ * or block sequence has advanced must never be replaced by an older snapshot.
+ */
+export function sessionStateOutranks(candidate: SessionState, staged: SessionState): boolean {
+    if (candidate.lastCompaction !== staged.lastCompaction) {
+        return candidate.lastCompaction > staged.lastCompaction
+    }
+    return candidate.prune.messages.nextBlockId > staged.prune.messages.nextBlockId
 }
 
 export function isEmptyPersistedState(persisted: PersistedSessionState): boolean {
