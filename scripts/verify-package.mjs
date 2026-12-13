@@ -1,6 +1,15 @@
 import { builtinModules, createRequire } from "node:module"
-import { existsSync, readFileSync, statSync } from "node:fs"
+import {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    statSync,
+    symlinkSync,
+} from "node:fs"
 import { execFileSync } from "node:child_process"
+import { tmpdir } from "node:os"
 import path from "node:path"
 import process from "node:process"
 import { fileURLToPath } from "node:url"
@@ -13,9 +22,13 @@ const builtinNames = new Set([
     ...builtinModules.map((name) => name.replace(/^node:/, "")),
 ])
 
+const CLI_BIN_NAME = "dcp-compress"
+const CLI_BIN_TARGET = "./dist/cli/main.js"
+
 const requiredRepoFiles = [
     "dist/index.js",
     "dist/index.d.ts",
+    "dist/cli/main.js",
     "dist/tui.d.ts",
     "tui.tsx",
     "server.js",
@@ -27,7 +40,9 @@ const requiredTarballFiles = [
     "package.json",
     "dist/index.js",
     "dist/index.d.ts",
+    "dist/cli/main.js",
     "dist/tui.d.ts",
+    "cli/main.ts",
     "tui.tsx",
     "server.js",
     "README.md",
@@ -69,6 +84,12 @@ function assertPackageJsonShape() {
         fail(`package.json main must remain ./dist/index.js, found ${pkg.main ?? "<missing>"}`)
     }
 
+    if (pkg.bin?.[CLI_BIN_NAME] !== CLI_BIN_TARGET) {
+        fail(
+            `package.json bin must map ${CLI_BIN_NAME} to ${CLI_BIN_TARGET}, found ${pkg.bin?.[CLI_BIN_NAME] ?? "<missing>"}`,
+        )
+    }
+
     if (pkg.exports?.["."]?.import !== "./dist/index.js") {
         fail("expected package.json exports['.'].import to be './dist/index.js'")
     }
@@ -82,10 +103,23 @@ function assertPackageJsonShape() {
     }
 
     const files = Array.isArray(pkg.files) ? pkg.files : []
-    for (const entry of ["dist/", "lib/", "tui.tsx", "README.md", "LICENSE"]) {
+    for (const entry of ["dist/", "cli/", "lib/", "tui.tsx", "README.md", "LICENSE"]) {
         if (!files.includes(entry)) {
             fail(`package.json files must include ${entry}`)
         }
+    }
+}
+
+function assertBuiltCliEntry() {
+    const binPath = path.join(root, CLI_BIN_TARGET)
+    const source = readFileSync(binPath, "utf8")
+
+    if (!source.startsWith("#!/usr/bin/env node\n")) {
+        fail(`${CLI_BIN_TARGET} must start with the Node shebang`)
+    }
+
+    if ((statSync(binPath).mode & 0o111) === 0) {
+        fail(`${CLI_BIN_TARGET} must be executable`)
     }
 }
 
@@ -170,6 +204,15 @@ function findPackageInfo(packageName, importerPath) {
 
 function packageLooksCommonJs(pkg) {
     if (!pkg) return false
+
+    // A package with an explicit ESM `import` export resolves to that entry
+    // for `import` statements, even when its legacy `main` points at a `.cjs`
+    // file (zod 4 is one). Named imports are safe in that case.
+    const rootExport = pkg.exports?.["."]
+    if (rootExport && typeof rootExport === "object" && typeof rootExport.import === "string") {
+        return false
+    }
+
     if (pkg.type === "commonjs") return true
 
     const main = typeof pkg.main === "string" ? pkg.main : ""
@@ -246,7 +289,82 @@ function validatePackedFiles() {
     console.log(`tarball entries: ${result.entryCount}`)
 }
 
+/**
+ * Pack the real tarball, extract it, and run the packaged bin with a clean
+ * home directory. Dependencies are linked from the repository install because
+ * published tarballs never contain node_modules; the executed file itself is
+ * the exact artifact npm would publish.
+ */
+function assertPackedCliRuns() {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), "dcp-package-"))
+    try {
+        const packOutput = execFileSync("npm", ["pack", "--json", "--pack-destination", tmpRoot], {
+            cwd: root,
+            encoding: "utf8",
+        })
+        const [packed] = Object.values(JSON.parse(packOutput))
+        if (!packed?.filename) {
+            fail("npm pack --json did not report a tarball filename")
+        }
+
+        const unpackDir = path.join(tmpRoot, "unpacked")
+        mkdirSync(unpackDir)
+        execFileSync("tar", ["-xzf", path.join(tmpRoot, packed.filename), "-C", unpackDir], {
+            cwd: tmpRoot,
+        })
+
+        const packageDir = path.join(unpackDir, "package")
+        const binPath = path.join(packageDir, CLI_BIN_TARGET)
+        if (!existsSync(binPath)) {
+            fail(`packed tarball is missing ${CLI_BIN_TARGET}`)
+        }
+
+        if ((statSync(binPath).mode & 0o111) === 0) {
+            fail(`packed ${CLI_BIN_TARGET} lost its executable mode`)
+        }
+
+        const packedPkg = JSON.parse(readFileSync(path.join(packageDir, "package.json"), "utf8"))
+        if (packedPkg.bin?.[CLI_BIN_NAME] !== CLI_BIN_TARGET) {
+            fail(`packed package.json lost the ${CLI_BIN_NAME} bin mapping`)
+        }
+
+        symlinkSync(path.join(root, "node_modules"), path.join(packageDir, "node_modules"), "dir")
+
+        const home = path.join(tmpRoot, "home")
+        mkdirSync(home)
+        const env = {
+            ...process.env,
+            HOME: home,
+            XDG_CONFIG_HOME: path.join(home, ".config"),
+            XDG_STATE_HOME: path.join(home, ".local", "state"),
+        }
+        for (const name of [
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_SERVER_URL",
+            "OPENCODE_SERVER_USERNAME",
+            "OPENCODE_SERVER_PASSWORD",
+        ]) {
+            delete env[name]
+        }
+
+        const help = execFileSync(binPath, ["--help"], {
+            cwd: packageDir,
+            env,
+            encoding: "utf8",
+        })
+        if (!help.includes("Usage: dcp <session-id>")) {
+            fail(`packed ${CLI_BIN_NAME} --help did not print the usage banner`)
+        }
+
+        console.log(`packed ${CLI_BIN_NAME} --help passed`)
+    } finally {
+        rmSync(tmpRoot, { recursive: true, force: true })
+    }
+}
+
 assertRepoFilesExist()
 assertPackageJsonShape()
+assertBuiltCliEntry()
 validateRuntimeImportGraph()
 validatePackedFiles()
+assertPackedCliRuns()

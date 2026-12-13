@@ -17,6 +17,100 @@ opencode plugin add @tarquinen/opencode-dcp@latest
 
 This installs the package and adds it to your global OpenCode config.
 
+## Standalone CLI
+
+The package also ships a `dcp-compress` executable. It is a thin client of the
+plugin's `dcp.compress` RPC: the CLI resolves the server, session, DCP config,
+and target, then asks the running OpenCode server to run the compression inside
+the DCP plugin process. It does not start its own worker, session state, or
+lock, so the plugin remains the single authority for a session. The usage banner
+inside `--help` uses the shorter `dcp` name.
+
+The OpenCode server that owns the target session must have the DCP plugin
+loaded. The CLI does not create an OpenCode session; it operates on an existing
+one.
+
+### Install
+
+```bash
+npm install -g @tarquinen/opencode-dcp
+dcp-compress --help
+```
+
+Or run the packaged bin without a global install:
+
+```bash
+npm exec --package @tarquinen/opencode-dcp -- dcp-compress --help
+```
+
+`--help` and `--version` do not read DCP config, discover a server, or touch
+session state, so they work from a clean environment.
+
+### Usage
+
+```bash
+dcp-compress <session-id> [options]
+```
+
+Options:
+
+- `--instruction <text>` — focus text passed to the compression agent. When
+  omitted, the plugin's standard out-of-band instruction is used.
+- `--json` — print machine-readable JSON on stdout and errors on stderr.
+- `--server <url>` — override server discovery.
+- `--directory <path>` — directory used to resolve the DCP config. Defaults to
+  the session's directory.
+- `--timeout-minutes <n>` — overall deadline for the plugin run (default 30,
+  capped at the Node timer limit).
+- `--dry-run` — resolve config and target, print the plan, and change nothing.
+  No RPC run and no state writes.
+- `--verbose` — stream plugin progress to stderr.
+- `-h`, `--help` — show usage.
+- `--version` — show the CLI version.
+
+Examples:
+
+```bash
+dcp-compress ses_abc123 --dry-run
+dcp-compress ses_abc123 --instruction "Compress the completed migration work"
+dcp-compress ses_abc123 --json --timeout-minutes 10
+dcp-compress ses_abc123 --verbose
+```
+
+### Server discovery and authentication
+
+Discovery precedence, highest first:
+
+1. `--server <url>`
+2. `OPENCODE_SERVER_URL`
+3. `$XDG_STATE_HOME/opencode/service.json` (default:
+   `~/.local/state/opencode/service.json`)
+
+Authentication uses HTTP Basic with `OPENCODE_SERVER_USERNAME` (default
+`opencode`) and `OPENCODE_SERVER_PASSWORD`. A locally discovered service may
+provide its own password in `service.json`. Credentials are never printed.
+An explicit URL or environment URL only uses a password from the environment,
+so a discovered local password is never sent to an arbitrary host.
+
+### Exit codes
+
+| Code | Meaning                                                              |
+| ---- | -------------------------------------------------------------------- |
+| `0`  | Success, including a legitimate no-target no-op and a dry run.       |
+| `2`  | Partial: the write budget was exhausted or a round made no progress. |
+| `3`  | Timeout: the plugin's deadline was reached.                          |
+| `4`  | Usage, config, permission, discovery, or RPC/run failure.            |
+| `5`  | Another out-of-band compression already holds this session's lock.   |
+
+### One run per session
+
+At most one out-of-band compression may be active for a session. The plugin
+holds the per-session, cross-process lock for the whole run, and the CLI never
+creates a second lock or queues a request. A second CLI invocation returns exit
+code `5` immediately. Only the plugin acquires and releases the lock; a crashed
+run can leave one behind, and the `alreadyRunning` error names the lock file to
+inspect and remove after confirming that no compression is running.
+
 ## Project Status
 
 Development on DCP has slowed because most new context-management work has moved to [Sleev](https://sleev.ai) and the `sleev` CLI.
