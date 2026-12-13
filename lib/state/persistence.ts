@@ -56,11 +56,45 @@ export interface StorageIo {
     readdir(path: string): Promise<string[]>
 }
 
+/**
+ * Workspace roots reported by a host. `ORIGIN` is a legacy hint and some hosts
+ * leave it null or undefined even when `directory` is usable, so it must never
+ * be joined directly.
+ */
+export interface WorkspaceRoots {
+    ORIGIN?: string | null
+    directory?: string | null
+}
+
+/**
+ * Pick the project root from a host workspace object. `ORIGIN` is informational
+ * only: fall back to `directory` and finally to undefined so path composition
+ * never receives null.
+ */
+export function resolveWorkspaceRoot(workspace: WorkspaceRoots | undefined): string | undefined {
+    const origin = workspace?.ORIGIN?.trim()
+    if (origin) {
+        return origin
+    }
+    const directory = workspace?.directory?.trim()
+    return directory || undefined
+}
+
 export interface StorageOptions {
     /** Overrides the resolved storage directory (tests). */
     baseDir?: string
+    /**
+     * Host workspace roots. When present, persisted state is rooted at the
+     * resolved workspace directory instead of the platform data home.
+     */
+    workspace?: WorkspaceRoots
     /** Overrides any subset of the filesystem seam. */
     io?: Partial<StorageIo>
+    /**
+     * Injected clock returning epoch milliseconds. Persistence timestamps use
+     * this seam so unit tests never read the real clock.
+     */
+    now?: () => number
     /**
      * Rethrow write failures instead of swallowing them. Callers that must
      * report a failed save (compression RPC) opt in; every legacy caller keeps
@@ -97,8 +131,16 @@ function resolveStorageDir(options?: StorageOptions): string {
     if (options?.baseDir) {
         return options.baseDir
     }
+    const workspaceRoot = resolveWorkspaceRoot(options?.workspace)
+    if (workspaceRoot) {
+        return workspaceRoot
+    }
     const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
     return join(dataHome, "opencode", "storage", "plugin", "dcp")
+}
+
+function nowIso(options?: StorageOptions): string {
+    return new Date(options?.now?.() ?? Date.now()).toISOString()
 }
 
 function resolveStorageIo(options?: StorageOptions): StorageIo {
@@ -173,7 +215,7 @@ export async function saveSessionState(
                 iterationNudgeAnchors: Array.from(sessionState.nudges.iterationNudgeAnchors),
             },
             stats: sessionState.stats,
-            lastUpdated: new Date().toISOString(),
+            lastUpdated: nowIso(options),
         }
         if (persistedManualMode !== undefined) {
             state.manualMode = persistedManualMode
@@ -308,7 +350,7 @@ export async function loadSessionState(
     return result.kind === "loaded" ? result.state : null
 }
 
-function emptyPersistedState(manualMode: boolean): PersistedSessionState {
+function emptyPersistedState(manualMode: boolean, options?: StorageOptions): PersistedSessionState {
     return {
         manualMode,
         prune: {
@@ -331,7 +373,7 @@ function emptyPersistedState(manualMode: boolean): PersistedSessionState {
             pruneTokenCounter: 0,
             totalPruneTokens: 0,
         },
-        lastUpdated: new Date().toISOString(),
+        lastUpdated: nowIso(options),
     }
 }
 
@@ -351,9 +393,9 @@ export async function saveManualModeSetting(
     options?: StorageOptions,
 ): Promise<void> {
     const existing = await loadSessionState(sessionId, logger, options)
-    const state = existing ?? emptyPersistedState(manualMode)
+    const state = existing ?? emptyPersistedState(manualMode, options)
     state.manualMode = manualMode
-    state.lastUpdated = new Date().toISOString()
+    state.lastUpdated = nowIso(options)
     await writePersistedSessionState(sessionId, state, logger, options)
 }
 
