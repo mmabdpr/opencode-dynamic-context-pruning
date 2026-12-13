@@ -21,6 +21,7 @@ import {
     type StorageIo,
     type StorageOptions,
 } from "../lib/state/persistence"
+import { OobPublicationBlockedError } from "../lib/compress/oob"
 import {
     applyPersistedState,
     createSessionState,
@@ -65,6 +66,8 @@ interface MemoryIoHooks {
     beforeRenameSync?: (from: string, to: string) => void
     beforeUnlink?: (path: string) => void
     beforeGuardAcquire?: (path: string) => Promise<void> | void
+    /** Runs after the guard is installed but before acquisition returns. */
+    afterGuardAcquire?: (path: string) => Promise<void> | void
 }
 
 interface MemoryIo {
@@ -213,6 +216,7 @@ function memoryIo(): MemoryIo {
                 }
                 guards.set(path, owner)
                 guardUnlocks.set(`${path}:${owner.ino}`, unlock)
+                await hooks.afterGuardAcquire?.(path)
                 return owner
             },
             releasePublicationGuard: async (owner) => {
@@ -460,6 +464,48 @@ test("a migration save revalidates its baseline under the publication guard", as
         },
     )
     assert.equal(memory.writes.length, writesBefore)
+})
+
+test("a commit landing after guard acquisition is refused before any temp write", async () => {
+    const memory = memoryIo()
+    const options = await seedSession(memory, "ses_guard_order", 1)
+    const file = sessionFile("/mem/dcp", "ses_guard_order")
+    const loaded = await loadSessionStateResult("ses_guard_order", logger, options)
+    assert.equal(loaded.kind, "loaded")
+    const token = persistedStateToken(loaded.kind === "loaded" ? loaded.state : null)
+
+    // Commit an external record after this writer owns the publication guard
+    // but before it reads the baseline back. The read must happen inside the
+    // guarded section: a read taken before the guard would miss this commit and
+    // publish the stale migration over it.
+    const external = JSON.stringify(
+        validPersisted({ stats: { pruneTokenCounter: 0, totalPruneTokens: 999 } }),
+    )
+    let guardAcquisitions = 0
+    memory.hooks.afterGuardAcquire = () => {
+        guardAcquisitions += 1
+        memory.files.set(file, external)
+    }
+    const writesBefore = memory.writes.length
+    const renamesBefore = memory.renames.length
+
+    await assert.rejects(
+        saveSessionState(stagedState("ses_guard_order", 2), logger, undefined, {
+            ...options,
+            throwOnError: true,
+            expectedPersistedBaseline: { token },
+        }),
+        (error: unknown) => {
+            assert.ok(error instanceof PersistedBaselineChangedError)
+            assert.equal(error.reason, "changed")
+            return true
+        },
+    )
+
+    assert.equal(guardAcquisitions, 1)
+    assert.equal(memory.writes.length, writesBefore, "a stale migration must not stage a temp")
+    assert.equal(memory.renames.length, renamesBefore)
+    assert.equal(memory.files.get(file), external)
 })
 
 test("a missing baseline token and a partial adapter still revalidate the migration", async () => {
@@ -1451,6 +1497,33 @@ test("saveSessionState keeps or omits the transient compress-pending manual mode
     await saveSessionState(kept, logger, undefined, options)
     const preserved = JSON.parse(memory.files.get(sessionFile("/mem/dcp", "ses_pending_omit"))!)
     assert.equal(preserved.manualMode, true)
+})
+
+test("a marker save refuses to publish over an unreadable record", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const file = sessionFile("/mem/dcp", "ses_pending_unreadable")
+    // An inconclusive read must never be treated as an empty baseline: the
+    // transient compress-pending save would otherwise overwrite an unknown
+    // record and drop its stored manual mode, refs, and metrics.
+    memory.unreadable.add(file)
+    const pending = createSessionState()
+    pending.sessionId = "ses_pending_unreadable"
+    pending.manualMode = "compress-pending"
+
+    await assert.rejects(
+        saveSessionState(pending, logger, undefined, { ...options, throwOnError: true }),
+        (error: unknown) => {
+            assert.ok(error instanceof OobPublicationBlockedError)
+            assert.equal(error.reason, "validation-failed")
+            return true
+        },
+    )
+
+    assert.equal(memory.writes.length, 0)
+    assert.equal(memory.renames.length, 0)
+    assert.equal(memory.files.has(file), false)
+    assert.equal(memory.guards.size, 0, "the guard must be released after the refusal")
 })
 
 function message(

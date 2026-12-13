@@ -12,6 +12,7 @@ import { join } from "path"
 import { setTimeout as delay } from "timers/promises"
 import type { CompressionBlock, PrunedMessageEntry, SessionState, SessionStats } from "./types"
 import type { Logger } from "../logger"
+import { OobPublicationBlockedError } from "../compress/oob"
 import { serializePruneMessagesState } from "./utils"
 
 /** Prune state as stored on disk */
@@ -332,6 +333,16 @@ function assertExpectedBaseline(
         throw new PersistedBaselineChangedError("changed")
     }
     return state
+}
+
+/**
+ * A read-modify-write needs the existing record to preserve the parts it does
+ * not own (stored manual mode, refs, metrics). An inconclusive read must refuse
+ * the publication instead of substituting an empty baseline and overwriting an
+ * unknown record.
+ */
+function refuseUnreadablePublication(): never {
+    throw new OobPublicationBlockedError("validation-failed")
 }
 
 /**
@@ -805,9 +816,11 @@ async function mutatePersistedStateUnderGuard(
         const result = await loadSessionStateResult(sessionId, logger, options)
         const existing = expectedBaseline
             ? assertExpectedBaseline(result, expectedBaseline)
-            : result.kind === "loaded"
-              ? result.state
-              : null
+            : result.kind === "failed"
+              ? refuseUnreadablePublication()
+              : result.kind === "loaded"
+                ? result.state
+                : null
         await publishLocked(target, atomic, sessionId, mutate(existing), logger, options)
     } finally {
         await releaseGuard(atomic, guard, logger, sessionId)
