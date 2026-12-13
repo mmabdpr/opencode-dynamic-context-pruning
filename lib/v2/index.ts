@@ -1173,7 +1173,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             })
         }
     })
-    registerV2CommandHost(ctx.location.directory, {
+    const commandHost: CommandHost = {
         runOutOfBand: async ({ sessionID, instruction }) => {
             // Fail-fast admission before entering the per-target serial queue:
             // a second request must never wait behind a run it can never start
@@ -1275,7 +1275,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 await lockHandle.release()
             }
         },
-    })
+    }
     if (config.commands.enabled)
         await ctx.command.transform((editor) => {
             for (const name of ["dcp", "dcp-compress"])
@@ -1640,6 +1640,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         },
         compress: (input, context) => compressRpc(input as CompressInput, context.error),
     })
+    // Publish the command host only once every fallible registration has
+    // succeeded. A late rejection (command transform or RPC) must not leave a
+    // host registered for this directory, and the cleanup below clears exactly
+    // this entry.
+    registerV2CommandHost(ctx.location.directory, commandHost)
     emitCompressEvent = (name, data) => registration.events.emit(name, data as never)
     logger.info("DCP V2 initialized")
     return () => {

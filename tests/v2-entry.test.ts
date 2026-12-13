@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Plugin } from "@opencode/plugin"
 import opencodeDcp, { createV2Plugin } from "../index"
+import type { OobSessionLock } from "../lib/compress/oob-lock"
+import { getV2CommandHost } from "../lib/v2/command-host"
 import type { ConfigOptions } from "../lib/config"
 import type { LoggerDependencies } from "../lib/logger"
 import type { PromptStoreOptions } from "../lib/prompts/store"
@@ -54,16 +56,29 @@ function promptSeam(): PromptStoreOptions {
     }
 }
 
-function pluginHarness() {
+function lockSeam(): OobSessionLock {
+    return {
+        directory: "/mem/locks",
+        tryAcquire: async () => {
+            throw new Error("lock seam: registration tests must not acquire the lock")
+        },
+    }
+}
+
+function pluginHarness(options: { directory?: string; fail?: "command" | "rpc" } = {}) {
+    const directory = options.directory ?? DIRECTORY
     const hooks: string[] = []
     const tools: string[] = []
     const commands: string[] = []
     const handlers: Record<string, unknown> = {}
 
     const ctx = {
-        location: { directory: DIRECTORY },
+        location: { directory },
         rpc: {
             register: async (_definition: unknown, registered: Record<string, unknown>) => {
+                if (options.fail === "rpc") {
+                    throw new Error("rpc registration rejected")
+                }
                 Object.assign(handlers, registered)
                 return {
                     events: { emit: async () => {} },
@@ -95,6 +110,9 @@ function pluginHarness() {
             transform: async (
                 callback: (editor: { add(entry: { name: string }): void }) => void,
             ) => {
+                if (options.fail === "command") {
+                    throw new Error("command transform rejected")
+                }
                 callback({ add: (entry) => commands.push(entry.name) })
                 return { dispose: async () => {} }
             },
@@ -109,6 +127,7 @@ function setupOptions(): SetupOptions {
         config: configSeam(),
         logger: loggerSeam(),
         prompts: promptSeam(),
+        lock: lockSeam(),
     }
 }
 
@@ -128,9 +147,43 @@ test("entry setup registers the V2 hooks, tools and commands", async () => {
     assert.deepEqual(h.tools, ["compress", "dcp_oob_overview", "dcp_oob_read", "dcp_oob_compress"])
     assert.deepEqual(h.commands, ["dcp", "dcp-compress"])
     assert.deepEqual(Object.keys(h.handlers).sort(), ["compress", "manual", "snapshot", "status"])
+    assert.ok(getV2CommandHost(DIRECTORY)?.runOutOfBand, "setup must publish the command host")
 
     assert.equal(typeof cleanup, "function")
     await cleanup?.()
+    assert.equal(
+        getV2CommandHost(DIRECTORY),
+        undefined,
+        "cleanup must clear the published command host",
+    )
+})
+
+test("a late registration rejection leaves no command host behind", async () => {
+    for (const fail of ["command", "rpc"] as const) {
+        const directory = `/mem/project-${fail}`
+        const h = pluginHarness({ directory, fail })
+        const plugin = createV2Plugin({ options: setupOptions() })
+
+        await assert.rejects(
+            () => plugin.setup(h.ctx as unknown as Plugin.Context),
+            new RegExp(`${fail}.*rejected`),
+        )
+        assert.equal(
+            getV2CommandHost(directory),
+            undefined,
+            `a rejected ${fail} registration must not leave a command host`,
+        )
+
+        // The failed attempt must not poison the directory either: a later
+        // successful setup publishes the host and its cleanup clears it.
+        const retry = pluginHarness({ directory })
+        const cleanup = await createV2Plugin({ options: setupOptions() }).setup(
+            retry.ctx as unknown as Plugin.Context,
+        )
+        assert.ok(getV2CommandHost(directory)?.runOutOfBand)
+        await cleanup?.()
+        assert.equal(getV2CommandHost(directory), undefined)
+    }
 })
 
 test("dispose runs the returned cleanup exactly once", async () => {
