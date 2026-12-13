@@ -43,7 +43,13 @@ import {
     resolveOutOfBandDecision,
     type OutOfBandMode,
 } from "./compress/oob"
-import { checkSession, ensureSessionInitialized, saveSessionState, syncToolCache } from "./state"
+import {
+    checkSession,
+    ensureSessionInitialized,
+    saveSessionState,
+    syncToolCache,
+    type StorageOptions,
+} from "./state"
 import { cacheSystemPromptTokens } from "./ui/utils"
 
 const INTERNAL_AGENT_SIGNATURES = [
@@ -246,6 +252,7 @@ export function createCommandExecuteHandler(
     workingDirectory: string,
     hostPermissions: HostPermissionSnapshot,
     host?: CommandHost,
+    storage?: StorageOptions,
 ) {
     return async (
         input: { command: string; sessionID: string; arguments: string },
@@ -268,6 +275,7 @@ export function createCommandExecuteHandler(
                 logger,
                 messages,
                 config.manualMode.enabled,
+                storage,
             )
 
             syncCompressPermissionState(state, config, hostPermissions, messages)
@@ -293,6 +301,7 @@ export function createCommandExecuteHandler(
                 logger,
                 sessionId: input.sessionID,
                 messages,
+                storage,
             }
 
             if (subcommand === "context") {

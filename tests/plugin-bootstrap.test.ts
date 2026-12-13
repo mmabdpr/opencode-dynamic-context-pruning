@@ -4,6 +4,7 @@ import opencodeDcp, { createServer } from "../index"
 import type { PluginConfig } from "../lib/config"
 import { Logger } from "../lib/logger"
 import { PromptStore } from "../lib/prompts/store"
+import type { StorageIo, StorageOptions } from "../lib/state"
 
 /**
  * Bootstrap wiring regression suite. Every host edge (config, logger, prompt
@@ -127,6 +128,32 @@ function fakeContext() {
     } as any
 }
 
+function memoryStorageIo() {
+    const files = new Map<string, string>()
+    const checked: string[] = []
+    const io: StorageIo = {
+        existsSync: (path) => {
+            checked.push(path)
+            return files.has(path)
+        },
+        mkdir: async () => {},
+        readFile: async (path) => {
+            const content = files.get(path)
+            if (content === undefined) {
+                const error = new Error(`ENOENT: ${path}`) as NodeJS.ErrnoException
+                error.code = "ENOENT"
+                throw error
+            }
+            return content
+        },
+        writeFile: async (path, content) => {
+            files.set(path, content)
+        },
+        readdir: async () => [...files.keys()],
+    }
+    return { io, files, checked }
+}
+
 function buildServer(
     config: PluginConfig,
     options: {
@@ -136,6 +163,7 @@ function buildServer(
         reportBootstrapError?: (error: unknown) => void
         events?: string[]
         LoggerClass?: typeof Logger
+        storageOptions?: StorageOptions
     } = {},
 ) {
     const logger = options.LoggerClass
@@ -165,6 +193,7 @@ function buildServer(
         ...(options.reportBootstrapError
             ? { reportBootstrapError: options.reportBootstrapError }
             : {}),
+        ...(options.storageOptions ? { storageOptions: options.storageOptions } : {}),
     })
     return { server, logger, prompts, startCalls, authCalls }
 }
@@ -241,7 +270,14 @@ test("the legacy V1 server command path fails closed for out-of-band compression
     const config = buildConfig({
         compress: { ...buildConfig().compress, mode: "range", permission: "allow" },
     })
-    const h = buildServer(config)
+    const memory = memoryStorageIo()
+    const h = buildServer(config, {
+        storageOptions: {
+            baseDir: "/mem/state",
+            defaultIo: memory.io,
+            now: () => 1,
+        },
+    })
     const ctx = fakeContext()
     ctx.client = {
         session: {
@@ -264,6 +300,12 @@ test("the legacy V1 server command path fails closed for out-of-band compression
         ),
         /Out-of-band compression is not available/,
     )
+
+    // The injected adapter is the only storage surface touched: session
+    // initialization checked the in-memory base directory, never the real
+    // OpenCode data directory, and the rejected command wrote nothing.
+    assert.deepEqual(memory.checked, ["/mem/state/session-v1-oob.json"])
+    assert.equal(memory.files.size, 0)
 })
 
 test("bootstrap wires the range-mode compress tool with range arguments", async () => {
