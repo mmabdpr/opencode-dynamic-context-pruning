@@ -33,14 +33,18 @@
  *
  * Exit codes: 0 proof passed, 1 harness failure, 2 prerequisites missing (SKIP).
  * Prerequisites (Docker daemon/image or the host binary) are checked before the
- * build, so a SKIP never wastes a build. A failed run always keeps and prints
- * the temporary root; a successful run removes it unless --keep is given.
+ * build, so a SKIP never wastes a build. A bare DCP_SMOKE_OPENCODE_BIN is
+ * resolved on PATH; a name that resolves nowhere is also a SKIP. The host path
+ * clears DCP_SMOKE_SELFTEST and pins DCP_SMOKE_HOLD_MS for the runner so an
+ * exported self-test flag cannot skip the live proof. A failed run always keeps
+ * and prints the temporary root; a successful run removes it unless --keep is
+ * given (then its path is printed).
  */
 
 import { execFileSync, spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { delimiter, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
@@ -53,6 +57,8 @@ const built = args.includes("--built")
 const keep = args.includes("--keep")
 const imageIndex = args.indexOf("--image")
 const image = imageIndex === -1 ? "dcp-lab:2.0.4" : args[imageIndex + 1]
+// Pin the runner's lock hold explicitly so an inherited value cannot change it.
+const holdMs = process.env.DCP_SMOKE_HOLD_MS || "15000"
 
 if (help) {
     console.log(
@@ -113,17 +119,33 @@ function dockerAvailable() {
     }
 }
 
-const root = mkdtempSync(join(tmpdir(), "dcp-cli-smoke-"))
-const artifacts = join(root, "artifacts")
-const isolated = join(root, "isolated")
-mkdirSync(artifacts, { recursive: true })
-mkdirSync(isolated, { recursive: true })
+/**
+ * Resolve DCP_SMOKE_OPENCODE_BIN. Absolute/relative paths must exist; bare
+ * names are looked up on PATH so a missing binary is a SKIP (exit 2) instead of
+ * a build followed by a confusing spawn failure (exit 1).
+ */
+function resolveHostBinary(value) {
+    if (value.includes("/")) return existsSync(value) ? value : undefined
+    for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+        if (!directory) continue
+        const candidate = join(directory, value)
+        if (existsSync(candidate)) return candidate
+    }
+    return undefined
+}
 
 const hostMode = useHost || Boolean(process.env.DCP_SMOKE_OPENCODE_BIN)
-const hostBinary = process.env.DCP_SMOKE_OPENCODE_BIN
+let hostBinary = process.env.DCP_SMOKE_OPENCODE_BIN
+let root
 let failed = false
 
 try {
+    root = mkdtempSync(join(tmpdir(), "dcp-cli-smoke-"))
+    const artifacts = join(root, "artifacts")
+    const isolated = join(root, "isolated")
+    mkdirSync(artifacts, { recursive: true })
+    mkdirSync(isolated, { recursive: true })
+
     // Check every prerequisite before doing any expensive work. A missing
     // Docker daemon, image, or host binary means SKIP (exit 2), not a build.
     if (hostMode) {
@@ -131,8 +153,14 @@ try {
             skip(
                 "--host requires DCP_SMOKE_OPENCODE_BIN=/absolute/path/to/opencode2; refusing to guess a binary",
             )
-        if (hostBinary.includes("/") && !existsSync(hostBinary))
-            skip(`DCP_SMOKE_OPENCODE_BIN=${hostBinary} does not exist`)
+        const resolved = resolveHostBinary(hostBinary)
+        if (!resolved)
+            skip(
+                `DCP_SMOKE_OPENCODE_BIN=${hostBinary} was not found` +
+                    (hostBinary.includes("/") ? "" : " on PATH") +
+                    "; pass the path to an OpenCode 2 executable",
+            )
+        hostBinary = resolved
     } else {
         if (!dockerAvailable())
             skip(
@@ -161,6 +189,10 @@ try {
             stdio: "inherit",
             env: {
                 ...process.env,
+                // Never inherit a developer's self-test flag: an exported
+                // DCP_SMOKE_SELFTEST=1 would run only the self-test and exit 0.
+                DCP_SMOKE_SELFTEST: "",
+                DCP_SMOKE_HOLD_MS: holdMs,
                 DCP_SMOKE_OPENCODE_BIN: hostBinary,
                 DCP_SMOKE_CLI: join(repo, "dist/cli/main.js"),
                 DCP_SMOKE_PLUGIN: repo,
@@ -198,6 +230,7 @@ try {
                 "DCP_SMOKE_CLI=/lab/plugins/node_modules/@tarquinen/opencode-dcp/dist/cli/main.js",
                 "DCP_SMOKE_PLUGIN=/lab/plugins/node_modules/@tarquinen/opencode-dcp",
                 "DCP_SMOKE_ROOT=/lab/run",
+                `DCP_SMOKE_HOLD_MS=${holdMs}`,
                 `DCP_SMOKE_KEEP=${keep ? "1" : process.env.DCP_SMOKE_KEEP || ""}`,
                 "node /test/cli-smoke.mjs",
             ].join(" "),
@@ -221,8 +254,15 @@ try {
     }
 } finally {
     // A failure must leave the artifacts on disk: the runner keeps its own
-    // root, and deleting this parent would destroy it. Print the exact path.
-    if (keep || process.env.DCP_SMOKE_KEEP === "1") console.error(`kept temporary root: ${root}`)
-    else if (failed) console.error(`cli-smoke failed; kept temporary root: ${root}`)
-    else rmSync(root, { recursive: true, force: true })
+    // root, and deleting this parent would destroy it. Print the exact path
+    // for every retained root, including a successful run with --keep.
+    if (!root) {
+        // mkdtemp itself failed: nothing was created, so nothing can leak.
+    } else if (keep || process.env.DCP_SMOKE_KEEP === "1") {
+        console.error(`kept temporary root: ${root}`)
+    } else if (failed) {
+        console.error(`cli-smoke failed; kept temporary root: ${root}`)
+    } else {
+        rmSync(root, { recursive: true, force: true })
+    }
 }

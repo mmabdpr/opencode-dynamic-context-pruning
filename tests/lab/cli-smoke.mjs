@@ -623,7 +623,7 @@ try {
     }
     await new Promise((done) => mock.close(done))
     if (success && !keep) await rm(root, { recursive: true, force: true })
-    else if (!success) console.error(`cli smoke kept for inspection: ${root}`)
+    else console.error(`cli smoke kept for inspection: ${root}`)
 }
 
 async function writeJson(path, value) {
