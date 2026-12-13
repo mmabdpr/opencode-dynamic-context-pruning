@@ -80,7 +80,7 @@ import {
     type CompressEmit,
 } from "./compress-rpc"
 import { getPluginIdentity } from "../plugin-identity"
-import { registerV2CommandHost } from "./command-host"
+import { registerV2CommandHost, type V2CommandHost } from "./command-host"
 
 // Extension point for future model-invisible V2 reports. Never use synthetic()
 // here: its text would enter the model's context, unlike V1 ignored messages.
@@ -1228,7 +1228,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             })
         }
     })
-    const commandHost: CommandHost = {
+    const commandHost: V2CommandHost = {
         runOutOfBand: async ({ sessionID, instruction }) => {
             // Fail-fast admission before entering the per-target serial queue:
             // a second request must never wait behind a run it can never start
@@ -1472,7 +1472,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                               state,
                                               messages,
                                           }
-                                          return { accepted: true } as any
+                                          // Truthy means the request was
+                                          // accepted; the outer frame starts
+                                          // the actual run after releasing the
+                                          // session section.
+                                          return { accepted: true }
                                       }
                                     : undefined
                                 await createCommandExecuteHandler(
@@ -1491,7 +1495,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                             mode,
                                         }) => {
                                             await notifyOutOfBandOverLimit({
-                                                session: ctx.session as any,
+                                                session: oobSessionApi,
                                                 sessionID,
                                                 logger,
                                                 live,
@@ -1697,9 +1701,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     })
     // Publish the command host only once every fallible registration has
     // succeeded. A late rejection (command transform or RPC) must not leave a
-    // host registered for this directory, and the cleanup below clears exactly
-    // this entry.
-    registerV2CommandHost(ctx.location.directory, commandHost)
+    // host registered for this directory. The returned disposer is
+    // identity-conditional, so this instance's cleanup cannot remove a newer
+    // setup's host for the same directory.
+    const disposeCommandHost = registerV2CommandHost(ctx.location.directory, commandHost)
     emitCompressEvent = (name, data) => registration.events.emit(name, data as never)
     logger.info("DCP V2 initialized")
     return () => {
@@ -1710,6 +1715,6 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         compressionGate.clear()
         oobRuntime.runs.clear()
         oobSessions.clear()
-        registerV2CommandHost(ctx.location.directory, undefined)
+        disposeCommandHost()
     }
 }

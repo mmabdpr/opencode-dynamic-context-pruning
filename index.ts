@@ -7,7 +7,7 @@ import {
     type HostPermissionSnapshot,
 } from "./lib/host-permissions"
 import { Logger } from "./lib/logger"
-import { createSessionState } from "./lib/state"
+import { createSessionState, type StorageOptions } from "./lib/state"
 import { PromptStore } from "./lib/prompts/store"
 import {
     createChatMessageTransformHandler,
@@ -22,8 +22,10 @@ import { setup, type SetupOptions } from "./lib/v2"
 
 /**
  * Structural V1 host context retained for the legacy server factory. The V2
- * entry no longer types against the legacy plugin package; T-0031 removes this
- * path together with the rest of the V1 registration surface.
+ * entry no longer types against the legacy plugin package. The factory stays
+ * only as a compatibility shim while the V1 surface is removed; it is not the
+ * shipped plugin entry and has no V2 command host, so `/dcp-compress --oob`
+ * fails closed with `Out-of-band compression is not available`.
  */
 export interface LegacyServerContext {
     directory: string
@@ -47,9 +49,16 @@ export interface BootstrapDependencies {
      * drops every write while disabled, and debug is off by default.
      */
     reportBootstrapError?: (error: unknown) => void
+    /**
+     * Storage adapter for the legacy command path. The legacy server factory
+     * runs inside the legacy host, so tests inject an in-memory adapter here
+     * instead of letting session initialization read the real data directory.
+     * The V2 entry injects storage through its own setup options instead.
+     */
+    storageOptions?: StorageOptions
 }
 
-const bootstrapDefaults: Required<BootstrapDependencies> = {
+const bootstrapDefaults: Required<Omit<BootstrapDependencies, "storageOptions">> = {
     getConfig,
     Logger,
     PromptStore,
@@ -96,6 +105,7 @@ export function createServer(overrides: BootstrapDependencies = {}) {
         configureClientAuth: applyClientAuth,
         reportBootstrapError: reportFailure,
     } = { ...bootstrapDefaults, ...overrides }
+    const storageOptions = overrides.storageOptions
 
     return async (ctx: LegacyServerContext) => {
         const config = loadConfig(ctx)
@@ -160,6 +170,8 @@ export function createServer(overrides: BootstrapDependencies = {}) {
                     config,
                     ctx.directory,
                     hostPermissions,
+                    undefined,
+                    storageOptions,
                 ),
                 event: createEventHandler(state, logger),
                 tool: {

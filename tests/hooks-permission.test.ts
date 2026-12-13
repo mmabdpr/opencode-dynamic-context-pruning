@@ -20,6 +20,7 @@ import {
     refreshManualMode,
     saveManualModeSetting,
     saveSessionState,
+    type StorageIo,
     type WithParts,
 } from "../lib/state"
 
@@ -270,6 +271,55 @@ test("command execute exits after effective permission resolves to deny", async 
 
     assert.equal(sessionMessagesCalls, 1)
     assert.deepEqual(output.parts, [])
+})
+
+test("command execute initializes the session through an injected storage adapter", async () => {
+    const checked: string[] = []
+    const files = new Map<string, string>()
+    const io: StorageIo = {
+        existsSync: (path) => {
+            checked.push(path)
+            return files.has(path)
+        },
+        mkdir: async () => {},
+        readFile: async (path) => {
+            const content = files.get(path)
+            if (content === undefined) {
+                const error = new Error(`ENOENT: ${path}`) as NodeJS.ErrnoException
+                error.code = "ENOENT"
+                throw error
+            }
+            return content
+        },
+        writeFile: async (path, content) => {
+            files.set(path, content)
+        },
+        readdir: async () => [...files.keys()],
+    }
+    const state = createSessionState()
+    const handler = createCommandExecuteHandler(
+        {
+            session: {
+                messages: async () => ({ data: [] }),
+                get: async () => ({ data: { id: "session-storage" } }),
+            },
+        } as any,
+        state,
+        new Logger(false),
+        buildConfig("deny"),
+        "/mem/project",
+        { global: undefined, agents: {} },
+        undefined,
+        { baseDir: "/mem/hooks", defaultIo: io, now: () => 1 },
+    )
+
+    await handler(
+        { command: "dcp", sessionID: "session-storage", arguments: "context" },
+        { parts: [] },
+    )
+
+    assert.deepEqual(checked, ["/mem/hooks/session-storage.json"])
+    assert.equal(state.sessionId, "session-storage")
 })
 
 test("text complete strips hallucinated metadata tags", async () => {

@@ -42,9 +42,14 @@ import {
     parseOutOfBandFlag,
     resolveOutOfBandDecision,
     type OutOfBandMode,
-    type OutOfBandResult,
 } from "./compress/oob"
-import { checkSession, ensureSessionInitialized, saveSessionState, syncToolCache } from "./state"
+import {
+    checkSession,
+    ensureSessionInitialized,
+    saveSessionState,
+    syncToolCache,
+    type StorageOptions,
+} from "./state"
 import { cacheSystemPromptTokens } from "./ui/utils"
 
 const INTERNAL_AGENT_SIGNATURES = [
@@ -184,7 +189,7 @@ export interface CommandHost {
         sessionID: string
         instruction: string
         messages: WithParts[]
-    }) => Promise<OutOfBandResult | undefined>
+    }) => Promise<unknown>
     /** V2 has no writable session.prompt; send command output as a synthetic message. */
     sendMessage?: (input: {
         sessionID: string
@@ -239,6 +244,20 @@ export function requireManualTriggerPrompt(prompt: string | null): string {
     return prompt
 }
 
+/**
+ * Default storage adapter for the legacy command path. The legacy host has no
+ * V2 setup context to carry storage, so the command path falls back here when
+ * no adapter is threaded through; production leaves it unset and persistence
+ * resolves its Node adapter. Tests install an in-memory adapter so a dropped
+ * adapter forwarding still fails on the fallback counter instead of probing
+ * the real data directory.
+ */
+let commandStorageDefault: StorageOptions | undefined
+
+export function setCommandStorageDefault(options: StorageOptions | undefined): void {
+    commandStorageDefault = options
+}
+
 export function createCommandExecuteHandler(
     client: any,
     state: SessionState,
@@ -247,6 +266,7 @@ export function createCommandExecuteHandler(
     workingDirectory: string,
     hostPermissions: HostPermissionSnapshot,
     host?: CommandHost,
+    storage?: StorageOptions,
 ) {
     return async (
         input: { command: string; sessionID: string; arguments: string },
@@ -257,6 +277,7 @@ export function createCommandExecuteHandler(
         }
 
         if (input.command === "dcp" || input.command === "dcp-compress") {
+            const effectiveStorage = storage ?? commandStorageDefault
             const messagesResponse = await client.session.messages({
                 path: { id: input.sessionID },
             })
@@ -269,6 +290,7 @@ export function createCommandExecuteHandler(
                 logger,
                 messages,
                 config.manualMode.enabled,
+                effectiveStorage,
             )
 
             syncCompressPermissionState(state, config, hostPermissions, messages)
@@ -294,6 +316,7 @@ export function createCommandExecuteHandler(
                 logger,
                 sessionId: input.sessionID,
                 messages,
+                storage: effectiveStorage,
             }
 
             if (subcommand === "context") {
