@@ -36,6 +36,12 @@ export function registerV2CommandHost(directory: string, host: V2CommandHost): (
     }
 }
 
+/**
+ * Test support: look up the host published for a directory so unit tests can
+ * drive the process-local out-of-band entry point directly. Production callers
+ * register a host but never read it back; the runtime drives commands through
+ * the native command domain instead.
+ */
 export function getV2CommandHost(directory: string): V2CommandHost | undefined {
     return hosts.get(resolve(directory))
 }

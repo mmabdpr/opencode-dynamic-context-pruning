@@ -42,6 +42,7 @@ import {
     type WithParts,
 } from "../lib/state"
 import { Logger, type LoggerDependencies } from "../lib/logger"
+import { setCommandStorageDefault } from "../lib/hooks"
 import {
     COMPRESS_PUBLIC_ERRORS,
     MAX_TIMEOUT_MINUTES,
@@ -5234,6 +5235,102 @@ test("a config-level deny is reflected in a dry-run plan", async () => {
         assert.equal(output.plan.permission, "deny")
     } finally {
         await cleanup?.()
+    }
+})
+
+test("a native command initializes its session through the injected storage adapter", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_command_storage"
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: () => [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    // Record the session read before the underlying in-memory adapter throws
+    // for the missing file, so the exact forwarded path is visible.
+    const forwardedReads: string[] = []
+    const forwardedStorage: StorageOptions = {
+        ...h.storage,
+        io: {
+            ...h.storage.io!,
+            readFile: async (path) => {
+                forwardedReads.push(path)
+                return h.storage.io!.readFile(path)
+            },
+        },
+    }
+    const fallbackReads: string[] = []
+    const fallbackWrites: string[] = []
+    const fallbackFiles = new Map<string, string>()
+    const fallback: StorageOptions = {
+        baseDir: "/mem/fallback",
+        now: () => 1,
+        defaultIo: {
+            existsSync: (path) => fallbackFiles.has(path),
+            mkdir: async () => {},
+            readFile: async (path) => {
+                fallbackReads.push(path)
+                const content = fallbackFiles.get(path)
+                if (content === undefined) {
+                    const error = new Error(`ENOENT: ${path}`) as NodeJS.ErrnoException
+                    error.code = "ENOENT"
+                    throw error
+                }
+                return content
+            },
+            writeFile: async (path, content) => {
+                fallbackWrites.push(path)
+                fallbackFiles.set(path, content)
+            },
+            readdir: async () => [...fallbackFiles.keys()],
+        },
+    }
+    setCommandStorageDefault(fallback)
+    let cleanup: Awaited<ReturnType<typeof setup>> | undefined
+    try {
+        cleanup = await setup(h.ctx as any, {
+            storage: forwardedStorage,
+            lock: h.lock,
+            config: h.config.options,
+            prompts: h.promptStore,
+            logger: h.logger,
+        })
+        const command = h.commands.get("dcp")
+        assert.ok(command, "the command must be registered")
+        await command.execute({
+            sessionID,
+            prompt: { text: "context" },
+            delivery: "prompt",
+        })
+
+        // Session initialization reads the exact session file through the
+        // forwarded adapter and writes nothing for a missing session. The
+        // installed fallback must never see the read.
+        assert.deepEqual(forwardedReads, [`/mem/dcp/${sessionID}.json`])
+        assert.equal(h.memory.writes.length, 0)
+        assert.deepEqual(fallbackReads, [])
+        assert.deepEqual(fallbackWrites, [])
+        assert.equal(fallbackFiles.size, 0)
+        assert.ok(
+            !h.synthetics.some((notice) => notice.includes("DCP command failed")),
+            "the command must not fail",
+        )
+    } finally {
+        await cleanup?.()
+        setCommandStorageDefault(undefined)
     }
 })
 

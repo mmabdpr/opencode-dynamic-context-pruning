@@ -245,12 +245,12 @@ export function requireManualTriggerPrompt(prompt: string | null): string {
 }
 
 /**
- * Default storage adapter for the legacy command path. The legacy host has no
- * V2 setup context to carry storage, so the command path falls back here when
- * no adapter is threaded through; production leaves it unset and persistence
- * resolves its Node adapter. Tests install an in-memory adapter so a dropped
- * adapter forwarding still fails on the fallback counter instead of probing
- * the real data directory.
+ * Test-only default storage adapter for the legacy command path. The legacy
+ * host has no V2 setup context to carry storage, so the command path falls
+ * back here when no adapter is threaded through. Production never calls the
+ * setter: the seam stays unset and persistence resolves its Node adapter.
+ * Tests install an in-memory adapter so a dropped adapter forwarding fails on
+ * the fallback counter instead of probing the real data directory.
  */
 let commandStorageDefault: StorageOptions | undefined
 
