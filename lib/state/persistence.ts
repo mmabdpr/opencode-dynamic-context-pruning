@@ -7,7 +7,7 @@
 import * as fs from "fs/promises"
 import { existsSync as nodeExistsSync } from "fs"
 import { randomUUID } from "crypto"
-import { homedir } from "os"
+import { homedir as osHomedir } from "os"
 import { join } from "path"
 import type { CompressionBlock, PrunedMessageEntry, SessionState, SessionStats } from "./types"
 import type { Logger } from "../logger"
@@ -64,8 +64,17 @@ export interface StorageIo {
 export interface StorageOptions {
     /** Overrides the resolved storage directory (tests). */
     baseDir?: string
+    /** Environment seam for the platform data home (tests inject XDG_DATA_HOME). */
+    env?: NodeJS.ProcessEnv
+    /** Home-directory seam used when XDG_DATA_HOME is absent (tests inject a fake). */
+    homedir?: () => string
     /** Overrides any subset of the filesystem seam. */
     io?: Partial<StorageIo>
+    /**
+     * Injected clock returning epoch milliseconds. Persistence timestamps use
+     * this seam so unit tests never read the real clock.
+     */
+    now?: () => number
     /**
      * Rethrow write failures instead of swallowing them. Callers that must
      * report a failed save (compression RPC) opt in; every legacy caller keeps
@@ -92,25 +101,81 @@ export interface StorageOptions {
     publicationId?: string
 }
 
-const nodeStorageIo: StorageIo = {
-    existsSync: (path) => nodeExistsSync(path),
-    mkdir: async (path, options) => {
-        await fs.mkdir(path, options)
-    },
-    readFile: (path, encoding) => fs.readFile(path, encoding),
-    writeFile: (path, content, encoding, options) =>
-        fs.writeFile(path, content, { encoding, signal: options?.signal }),
-    readdir: (path) => fs.readdir(path),
-    rename: (oldPath, newPath) => fs.rename(oldPath, newPath),
-    unlink: (path) => fs.unlink(path),
+/**
+ * Filesystem primitives behind the real storage adapter. Unit tests replace
+ * them so every adapter method is exercised without touching the disk.
+ */
+export interface NodeStorageIoDependencies {
+    existsSync?: (path: string) => boolean
+    mkdir?: (path: string, options: { recursive: boolean }) => Promise<unknown>
+    readFile?: (path: string, encoding: "utf-8") => Promise<string>
+    writeFile?: (
+        path: string,
+        content: string,
+        options: { encoding: "utf-8"; signal?: AbortSignal },
+    ) => Promise<void>
+    readdir?: (path: string) => Promise<string[]>
+    rename?: (oldPath: string, newPath: string) => Promise<void>
+    unlink?: (path: string) => Promise<void>
 }
 
+/** Build the real filesystem adapter from injectable Node primitives. */
+export function createNodeStorageIo(overrides: NodeStorageIoDependencies = {}): StorageIo {
+    const existsSync = overrides.existsSync ?? nodeExistsSync
+    const mkdir = overrides.mkdir ?? fs.mkdir
+    const readFile = overrides.readFile ?? fs.readFile
+    const writeFile = overrides.writeFile ?? fs.writeFile
+    const readdir = overrides.readdir ?? fs.readdir
+    const rename = overrides.rename ?? fs.rename
+    const unlink = overrides.unlink ?? fs.unlink
+    return {
+        existsSync: (path) => existsSync(path),
+        mkdir: async (path, options) => {
+            await mkdir(path, options)
+        },
+        readFile: (path, encoding) => readFile(path, encoding),
+        writeFile: (path, content, encoding, options) =>
+            writeFile(path, content, { encoding, signal: options?.signal }),
+        readdir: (path) => readdir(path),
+        rename: (oldPath, newPath) => rename(oldPath, newPath),
+        unlink: (path) => unlink(path),
+    }
+}
+
+const nodeStorageIo = createNodeStorageIo()
+
 function resolveStorageDir(options?: StorageOptions): string {
+    return resolveStorageDirectory(options, process.env, osHomedir)
+}
+
+/**
+ * Compose the storage directory from explicit environment defaults. Production
+ * passes the platform environment; unit tests call this directly with fakes so
+ * neither process.env nor the real home directory is read.
+ */
+export function resolveStorageDirectory(
+    options: StorageOptions | undefined,
+    env: NodeJS.ProcessEnv,
+    home: () => string,
+): string {
     if (options?.baseDir) {
         return options.baseDir
     }
-    const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
+    const dataHome =
+        (options?.env ?? env).XDG_DATA_HOME || join((options?.homedir ?? home)(), ".local", "share")
     return join(dataHome, "opencode", "storage", "plugin", "dcp")
+}
+
+/** Select the injected clock or a caller-supplied fallback deterministically. */
+export function selectStorageClock(
+    now: (() => number) | undefined,
+    fallback: () => number,
+): () => number {
+    return now ?? fallback
+}
+
+function nowIso(options?: StorageOptions): string {
+    return new Date(selectStorageClock(options?.now, Date.now)()).toISOString()
 }
 
 function resolveStorageIo(options?: StorageOptions): StorageIo {
@@ -220,7 +285,7 @@ export async function saveSessionState(
                 iterationNudgeAnchors: Array.from(sessionState.nudges.iterationNudgeAnchors),
             },
             stats: sessionState.stats,
-            lastUpdated: new Date().toISOString(),
+            lastUpdated: nowIso(options),
         }
         if (persistedManualMode !== undefined) {
             state.manualMode = persistedManualMode
@@ -355,7 +420,7 @@ export async function loadSessionState(
     return result.kind === "loaded" ? result.state : null
 }
 
-function emptyPersistedState(manualMode: boolean): PersistedSessionState {
+function emptyPersistedState(manualMode: boolean, options?: StorageOptions): PersistedSessionState {
     return {
         manualMode,
         prune: {
@@ -378,7 +443,7 @@ function emptyPersistedState(manualMode: boolean): PersistedSessionState {
             pruneTokenCounter: 0,
             totalPruneTokens: 0,
         },
-        lastUpdated: new Date().toISOString(),
+        lastUpdated: nowIso(options),
     }
 }
 
@@ -398,9 +463,9 @@ export async function saveManualModeSetting(
     options?: StorageOptions,
 ): Promise<void> {
     const existing = await loadSessionState(sessionId, logger, options)
-    const state = existing ?? emptyPersistedState(manualMode)
+    const state = existing ?? emptyPersistedState(manualMode, options)
     state.manualMode = manualMode
-    state.lastUpdated = new Date().toISOString()
+    state.lastUpdated = nowIso(options)
     await writePersistedSessionState(sessionId, state, logger, options)
 }
 

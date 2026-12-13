@@ -19,6 +19,8 @@ export interface ToolContext {
     activeMessageIds?: Set<string>
     /** Persistence seam; defaults to the real filesystem. */
     storage?: StorageOptions
+    /** Injected clock (epoch milliseconds); defaults to Date.now. */
+    now?: () => number
     /**
      * Fetches the messages for a write and validates the exact session record
      * they came from. OOB writes use this to fail closed when the target left
@@ -137,4 +139,6 @@ export interface CompressionStateInput {
     compressMessageId: string
     compressCallId?: string
     summaryTokens: number
+    /** Injected clock (epoch milliseconds); defaults to Date.now. */
+    now?: () => number
 }
