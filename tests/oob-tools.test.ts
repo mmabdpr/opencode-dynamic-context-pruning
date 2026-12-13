@@ -1049,6 +1049,79 @@ test("a worker tool rejected by the wall-clock expiry at the monotonic deadline 
     }
 })
 
+test("a non-expiry worker rejection at the exact deadline fails instead of reporting a timeout", async () => {
+    const harness = createHarness({ maxWrites: 3 })
+    const state = harness.target.state
+    const childID = "child-failure-at-deadline"
+    const notices: string[] = []
+    const interrupts: string[] = []
+    const deadline = 100
+    let clock = 0
+    const session = {
+        async create() {
+            return { id: childID }
+        },
+        async prompt() {
+            // Reach the monotonic deadline exactly without tripping the
+            // worker's own wall-clock expiry guard: a plain SDK rejection at
+            // equality must stay a failure, not become a timeout partial.
+            clock = deadline
+        },
+        wait() {
+            return Promise.reject(new Error("worker wait failed at the deadline"))
+        },
+        async context() {
+            return []
+        },
+        async get() {
+            return {
+                id: childID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                outcome: "succeeded",
+            }
+        },
+        async synthetic(input: any) {
+            notices.push(input.text)
+        },
+        async interrupt({ sessionID }: { sessionID: string }) {
+            interrupts.push(sessionID)
+        },
+    }
+
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host: harness.host,
+        state,
+        messages: harness.target.messages,
+        sessionID: harness.target.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        deadlineAt: deadline,
+        now: () => clock,
+        cleanupTimeoutMs: 10,
+        lock: harness.host.lock,
+        removeChild: async (sessionID: string) => {
+            interrupts.push(sessionID)
+        },
+    })
+
+    assert.equal(
+        result.stopped,
+        "failed",
+        "a plain rejection at the deadline must not be classified as a timeout",
+    )
+    assert.equal(result.rounds, 1)
+    assert.equal(result.chunks, 0)
+    assert.equal(result.publication.kind, "skipped", "a failed round must not publish")
+    assert.equal(harness.legacyCalls.length, 0)
+    assert.deepEqual(interrupts, [childID])
+    assert.equal(notices.length, 1)
+    assert.match(notices[0], /Stop: a worker round failed/)
+    assert.match(notices[0], /Error: worker wait failed at the deadline/)
+    assert.doesNotMatch(notices[0], /wall-clock limit/)
+})
+
 test("the lock-lost stop is idempotent across overlapping heartbeats", async () => {
     const harness = createHarness()
     const state = harness.target.state

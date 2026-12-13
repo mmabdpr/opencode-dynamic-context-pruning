@@ -2578,9 +2578,11 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 // timeout path; the generic failure path would turn the fence
                 // into a failed round and drop the timeout partial. A worker
                 // tool can also reject through its independent wall-clock
-                // expiry check before the deadline timer callback runs, so the
-                // single stop-reason decision must read the monotonic deadline
-                // state rather than whichever rejection happened to win.
+                // expiry check before the deadline timer callback runs; that
+                // guard records the run as `expired`. Only a run the deadline
+                // machinery actually recorded may settle as a timeout: a plain
+                // SDK rejection observed after the deadline is still a failure
+                // and must not masquerade as a successful timeout partial.
                 //
                 // A takeover already observed by the heartbeat is the more
                 // specific outcome: a prompt or wait rejection can settle after
@@ -2605,7 +2607,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 } else if (
                     roundError instanceof OobDeadlineExceededError ||
                     run.status === "timeout" ||
-                    now() >= deadline
+                    run.status === "expired"
                 ) {
                     // The deadline decides the stop reason, but a generic
                     // rejection that reached this branch is still a real
@@ -2617,7 +2619,7 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                             {
                                 sessionID,
                                 round: roundNumber,
-                                error: roundError?.message ?? String(roundError),
+                                error: String(roundError),
                             },
                         )
                     }
