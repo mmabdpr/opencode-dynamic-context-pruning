@@ -64,6 +64,23 @@ const forbiddenTarballPatterns = [
 
 const packageInfoCache = new Map()
 
+/**
+ * Named-import interop exceptions. Each entry must name one package and explain
+ * why the bare specifier is safe to keep: shipped packages default to plain ESM
+ * named imports, so this list stays explicit instead of skipping by pattern.
+ */
+export const NAMED_IMPORT_ALLOWLIST = new Map([
+    [
+        "jsonc-parser",
+        "ships a UMD main and an ESM build without type: module; its extensionless ESM imports only resolve through a bundler",
+    ],
+])
+
+const shippedEntries = ["dist/index.js", "dist/cli/main.js"]
+
+const chunkImportPattern = /(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g
+const contentHashedChunkPattern = /(?:^|\/)chunk-[^/"']+\.js$/
+
 function fail(message) {
     console.error(`package verification failed: ${message}`)
     process.exit(1)
@@ -202,21 +219,55 @@ function findPackageInfo(packageName, importerPath) {
     }
 }
 
-function packageLooksCommonJs(pkg) {
+export function packageLooksCommonJs(pkg) {
     if (!pkg) return false
 
-    // A package with an explicit ESM `import` export resolves to that entry
-    // for `import` statements, even when its legacy `main` points at a `.cjs`
-    // file (zod 4 is one). Named imports are safe in that case.
+    // An `import` export condition decides how an import statement resolves.
+    // It is only safe for named imports when the target is genuinely ESM: a
+    // `.mjs` file, or a `.js` file inside a `"type": "module"` package. A CJS
+    // target reached through an import condition stays commonjs.
     const rootExport = pkg.exports?.["."]
     if (rootExport && typeof rootExport === "object" && typeof rootExport.import === "string") {
-        return false
+        const targetExtension = path.extname(rootExport.import).toLowerCase()
+        if (targetExtension === ".cjs") return true
+        return pkg.type !== "module" && targetExtension !== ".mjs"
     }
 
     if (pkg.type === "commonjs") return true
 
     const main = typeof pkg.main === "string" ? pkg.main : ""
     return /(?:^|\/)(cjs|umd)(?:\/|$)/.test(main) || main.endsWith(".cjs")
+}
+
+/**
+ * Collect relative imports (static or dynamic) of content-hashed bundle chunks.
+ */
+export function getContentHashedChunkSpecifiers(source) {
+    return Array.from(source.matchAll(chunkImportPattern), (match) => match[1]).filter(
+        (specifier) => contentHashedChunkPattern.test(specifier),
+    )
+}
+
+/**
+ * Return every chunk imported by a shipped entry that is missing from the
+ * packed package. Entry paths and specifiers are resolved inside `packageDir`,
+ * so an import escaping the package is reported as missing too.
+ */
+export function findMissingChunkImports(entries, packageDir, exists = existsSync) {
+    const missing = []
+    for (const { relativePath, source } of entries) {
+        for (const specifier of getContentHashedChunkSpecifiers(source)) {
+            const target = specifier.startsWith(".")
+                ? path.resolve(packageDir, path.dirname(relativePath), specifier)
+                : path.resolve(packageDir, specifier)
+            const insidePackage =
+                target === packageDir || target.startsWith(`${packageDir}${path.sep}`)
+            if (!insidePackage || !exists(target)) {
+                missing.push({ entry: relativePath, specifier })
+            }
+        }
+    }
+    return missing
 }
 
 function validateRuntimeImportGraph() {
@@ -235,16 +286,14 @@ function validateRuntimeImportGraph() {
                 continue
             }
 
-            // jsonc-parser ships only a UMD `main` and an ESM build without
-            // `type: module`, so the ESM subpath cannot be loaded by plain Node
-            // (extensionless relative imports). Import the bare specifier and
-            // let the bundler/named-export interop handle it instead.
-            if (entry.specifier === "jsonc-parser") {
-                continue
-            }
-
             const packageName = getPackageName(entry.specifier)
             if (builtinNames.has(packageName)) continue
+
+            // Only packages with an explicit, documented interop reason may keep
+            // a bare import while failing the ESM named-import rule.
+            if (NAMED_IMPORT_ALLOWLIST.has(packageName)) {
+                continue
+            }
 
             const kind = getImportKind(entry.clause)
             if (kind === "type" || kind === "namespace") continue
@@ -328,6 +377,24 @@ function assertPackedCliRuns() {
             fail(`packed package.json lost the ${CLI_BIN_NAME} bin mapping`)
         }
 
+        const entrySources = []
+        for (const entry of shippedEntries) {
+            const entryPath = path.join(packageDir, entry)
+            if (!existsSync(entryPath)) {
+                fail(`packed tarball is missing ${entry}`)
+            }
+            entrySources.push({ relativePath: entry, source: readFileSync(entryPath, "utf8") })
+        }
+
+        const missingChunks = findMissingChunkImports(entrySources, packageDir)
+        if (missingChunks.length > 0) {
+            fail(
+                `packed tarball is missing chunks imported by shipped entries: ${missingChunks
+                    .map(({ entry, specifier }) => `${entry} -> ${specifier}`)
+                    .join(", ")}`,
+            )
+        }
+
         symlinkSync(path.join(root, "node_modules"), path.join(packageDir, "node_modules"), "dir")
 
         const home = path.join(tmpRoot, "home")
@@ -362,9 +429,21 @@ function assertPackedCliRuns() {
     }
 }
 
-assertRepoFilesExist()
-assertPackageJsonShape()
-assertBuiltCliEntry()
-validateRuntimeImportGraph()
-validatePackedFiles()
-assertPackedCliRuns()
+/**
+ * Detect whether this module was executed directly rather than imported.
+ */
+export function isEntryPoint(argv1, moduleUrl = import.meta.url) {
+    if (!argv1) {
+        return false
+    }
+    return path.resolve(argv1) === path.resolve(fileURLToPath(moduleUrl))
+}
+
+if (isEntryPoint(process.argv[1])) {
+    assertRepoFilesExist()
+    assertPackageJsonShape()
+    assertBuiltCliEntry()
+    validateRuntimeImportGraph()
+    validatePackedFiles()
+    assertPackedCliRuns()
+}

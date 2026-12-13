@@ -107,9 +107,12 @@ so a discovered local password is never sent to an arbitrary host.
 At most one out-of-band compression may be active for a session. The plugin
 holds the per-session, cross-process lock for the whole run, and the CLI never
 creates a second lock or queues a request. A second CLI invocation returns exit
-code `5` immediately. Only the plugin acquires and releases the lock; a crashed
-run can leave one behind, and the `alreadyRunning` error names the lock file to
-inspect and remove after confirming that no compression is running.
+code `5` immediately with a generic already-running message; the CLI does not
+receive or print the lock path. Only the plugin acquires and releases the lock;
+a crashed run can leave one behind. Recovery is manual: confirm that no
+compression is running for that session, then delete
+`<data dir>/opencode/storage/plugin/dcp/locks/<session>.lock` (for example
+`~/.local/share/opencode/...` on Linux) and retry.
 
 ## Project Status
 
@@ -320,7 +323,7 @@ Request fields:
 - `timeoutMinutes` (optional) — one monotonic deadline for the whole request: target loads, lock acquisition, worker rounds, cleanup, and release. Non-positive or non-finite values fall back to 30 minutes; larger values are clamped to the Node timer limit (35,791 minutes).
 - `dryRun` (optional) — when `true`, resolve the target and return a plan without acquiring the compression lock, starting a worker, or persisting anything.
 
-The effective `compress` permission is resolved from `compress.permission` and the last matching agent/session `compress` rule for the target. A live run requires `allow`; `ask` and `deny` return the `permissionDenied` error, and the RPC never prompts on the caller's behalf. Subagent targets are refused unless `experimental.allowSubAgents` is enabled, and a target outside the plugin's directory is refused before any lock or worker starts. Only one out-of-band run may be active per session: a caller that loses the shared lock gets the `alreadyRunning` error immediately and is never queued. The lock is owner-only: if a lock file already exists, acquisition fails closed and the plugin never takes it over, even when its recorded run looks stale. A crashed run can therefore leave a lock behind. To clear one, confirm that no compression is running for that session and delete the lock file named in the `alreadyRunning` error (`<data dir>/opencode/storage/plugin/dcp/locks/<session>.lock`), then retry.
+The effective `compress` permission is resolved from `compress.permission` and the last matching agent/session `compress` rule for the target. A live run requires `allow`; `ask` and `deny` return the `permissionDenied` error, and the RPC never prompts on the caller's behalf. Subagent targets are refused unless `experimental.allowSubAgents` is enabled, and a target outside the plugin's directory is refused before any lock or worker starts. Only one out-of-band run may be active per session: a caller that loses the shared lock gets the `alreadyRunning` error immediately and is never queued. The lock is owner-only: if a lock file already exists, acquisition fails closed and the plugin never takes it over, even when its recorded run looks stale. A crashed run can therefore leave a lock behind. The `alreadyRunning` error is generic and does not include the lock path, so recovery is manual: confirm that no compression is running for that session, then delete `<data dir>/opencode/storage/plugin/dcp/locks/<session>.lock` (for example `~/.local/share/opencode/...` on Linux) and retry.
 
 A dry run returns `{ sessionID, dryRun: true, plan }`, where `plan` is `{ sessionID, instruction, timeoutMinutes, permission, before }`. A live run returns `{ sessionID, dryRun: false, stopped, chunks, rounds, before, after, blocks, blocksBefore, runId, childSessionID }`; `stopped` is one of `completed`, `timeout`, `budget`, `no-progress`, or `failed`. A failed run is reported as the `runFailed` error rather than a success result. When the deadline expires, the call returns a partial result with `stopped: "timeout"` and the last verified context numbers, and performs no handler-side save.
 
