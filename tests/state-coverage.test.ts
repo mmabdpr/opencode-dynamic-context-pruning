@@ -49,6 +49,8 @@ interface MemoryIo {
         readFile?: Error
         writeFile?: Error
         readdir?: Error
+        rename?: Error
+        unlink?: Error
     }
     unreadable: Set<string>
 }
@@ -94,6 +96,23 @@ function memoryIo(): MemoryIo {
                 .filter((file) => file.startsWith(prefix))
                 .map((file) => file.slice(prefix.length))
                 .filter((file) => !file.includes("/"))
+        },
+        rename: async (oldPath, newPath) => {
+            if (failures.rename) {
+                throw failures.rename
+            }
+            const content = files.get(oldPath)
+            if (content === undefined) {
+                throw new Error(`ENOENT: ${oldPath}`)
+            }
+            files.set(newPath, content)
+            files.delete(oldPath)
+        },
+        unlink: async (path) => {
+            if (failures.unlink) {
+                throw failures.unlink
+            }
+            files.delete(path)
         },
     }
     return { io, files, dirs, failures, unreadable }
@@ -1783,4 +1802,149 @@ test("remapForkState skips null blocks and defaults missing run ids", () => {
     assert.ok(result)
     assert.equal(result.mappedBlocks, 1)
     assert.equal(result.state.prune.messages.nextRunId, 1)
+})
+
+function stagedState(id: string, tokens: number) {
+    const state = createSessionState()
+    state.sessionId = id
+    state.stats = { pruneTokenCounter: tokens, totalPruneTokens: tokens }
+    return state
+}
+
+function tempFiles(memory: MemoryIo): string[] {
+    return [...memory.files.keys()].filter((path) => path.includes(".tmp-"))
+}
+
+test("staged publication swaps the file atomically and leaves no temp file", async () => {
+    const memory = memoryIo()
+    const options = { ...memOptions(memory), publicationId: "run-1" }
+
+    await saveSessionState(stagedState("ses_staged", 7), logger, undefined, options)
+
+    const file = sessionFile("/mem/dcp", "ses_staged")
+    assert.equal(memory.files.has(file), true)
+    assert.equal(
+        (JSON.parse(memory.files.get(file)!) as PersistedSessionState).stats.totalPruneTokens,
+        7,
+    )
+    assert.deepEqual(tempFiles(memory), [])
+    assert.equal(memory.files.has(`${file}.tmp-run-1`), false)
+})
+
+test("a failed staged write keeps the previous file and removes the temp", async () => {
+    const memory = memoryIo()
+    const options = { ...memOptions(memory), throwOnError: true, publicationId: "run-2" }
+    await saveSessionState(stagedState("ses_torn", 1), logger, undefined, options)
+    const file = sessionFile("/mem/dcp", "ses_torn")
+    const before = memory.files.get(file)
+
+    memory.failures.writeFile = new Error("disk full")
+    await assert.rejects(
+        () => saveSessionState(stagedState("ses_torn", 2), logger, undefined, options),
+        /disk full/,
+    )
+
+    assert.equal(memory.files.get(file), before)
+    assert.deepEqual(tempFiles(memory), [])
+})
+
+test("a rename failure keeps the previous file and removes the staged one", async () => {
+    const memory = memoryIo()
+    const options = { ...memOptions(memory), throwOnError: true, publicationId: "run-3" }
+    await saveSessionState(stagedState("ses_rename", 1), logger, undefined, options)
+    const file = sessionFile("/mem/dcp", "ses_rename")
+    const before = memory.files.get(file)
+
+    memory.failures.rename = new Error("EXDEV")
+    await assert.rejects(
+        () => saveSessionState(stagedState("ses_rename", 2), logger, undefined, options),
+        /EXDEV/,
+    )
+
+    assert.equal(memory.files.get(file), before)
+    assert.deepEqual(tempFiles(memory), [])
+})
+
+test("losing ownership at the publication commit never replaces the file", async () => {
+    const memory = memoryIo()
+    const base = memOptions(memory)
+    await saveSessionState(stagedState("ses_owner", 1), logger, undefined, base)
+    const file = sessionFile("/mem/dcp", "ses_owner")
+    const before = memory.files.get(file)
+
+    let checks = 0
+    const options = {
+        ...base,
+        throwOnError: true,
+        publicationId: "run-4",
+        assertOwnership: () => {
+            checks += 1
+            if (checks >= 2) {
+                throw new Error("ownership lost")
+            }
+        },
+    }
+    await assert.rejects(
+        () => saveSessionState(stagedState("ses_owner", 2), logger, undefined, options),
+        /ownership lost/,
+    )
+
+    assert.equal(checks, 2)
+    assert.equal(memory.files.get(file), before)
+    assert.deepEqual(tempFiles(memory), [])
+})
+
+test("an aborted publication never renames the staged file", async () => {
+    const memory = memoryIo()
+    const base = memOptions(memory)
+    await saveSessionState(stagedState("ses_abort", 1), logger, undefined, base)
+    const file = sessionFile("/mem/dcp", "ses_abort")
+    const before = memory.files.get(file)
+    const controller = new AbortController()
+    const options = {
+        ...base,
+        throwOnError: true,
+        publicationId: "run-5",
+        signal: controller.signal,
+    }
+
+    controller.abort()
+    await assert.rejects(
+        () => saveSessionState(stagedState("ses_abort", 2), logger, undefined, options),
+        /cancelled/,
+    )
+
+    assert.equal(memory.files.get(file), before)
+    assert.deepEqual(tempFiles(memory), [])
+})
+
+test("an adapter without atomic publication falls back to an in-place write", async () => {
+    const memory = memoryIo()
+    const options = {
+        ...memOptions(memory),
+        io: { ...memory.io, rename: undefined, unlink: undefined },
+    }
+
+    await saveSessionState(stagedState("ses_direct", 3), logger, undefined, options)
+
+    const file = sessionFile("/mem/dcp", "ses_direct")
+    assert.equal(memory.files.has(file), true)
+    assert.deepEqual(tempFiles(memory), [])
+})
+
+test("a rename and cleanup failure still surfaces the rename error and keeps the file", async () => {
+    const memory = memoryIo()
+    const options = { ...memOptions(memory), throwOnError: true, publicationId: "run-4" }
+    await saveSessionState(stagedState("ses_cleanup", 1), logger, undefined, options)
+    const file = sessionFile("/mem/dcp", "ses_cleanup")
+    const before = memory.files.get(file)
+
+    memory.failures.rename = new Error("EXDEV")
+    memory.failures.unlink = new Error("EPERM")
+    await assert.rejects(
+        () => saveSessionState(stagedState("ses_cleanup", 2), logger, undefined, options),
+        /EXDEV/,
+    )
+
+    assert.equal(memory.files.get(file), before)
 })

@@ -6,6 +6,7 @@
 
 import * as fs from "fs/promises"
 import { existsSync as nodeExistsSync } from "fs"
+import { randomUUID } from "crypto"
 import { homedir } from "os"
 import { join } from "path"
 import type { CompressionBlock, PrunedMessageEntry, SessionState, SessionStats } from "./types"
@@ -54,6 +55,10 @@ export interface StorageIo {
         options?: { signal?: AbortSignal },
     ): Promise<void>
     readdir(path: string): Promise<string[]>
+    /** Atomic publication surface. Present on the real adapter. */
+    rename?(oldPath: string, newPath: string): Promise<void>
+    /** Removes a staged file whose publication failed. */
+    unlink?(path: string): Promise<void>
 }
 
 export interface StorageOptions {
@@ -80,6 +85,11 @@ export interface StorageOptions {
      * a no-write signal; `throwOnError` decides whether the caller observes it.
      */
     assertOwnership?: () => void
+    /**
+     * Suffix for the staged file. Callers that publish on behalf of a run pass
+     * its id so a leftover temp file is attributable; defaults to a UUID.
+     */
+    publicationId?: string
 }
 
 const nodeStorageIo: StorageIo = {
@@ -91,6 +101,8 @@ const nodeStorageIo: StorageIo = {
     writeFile: (path, content, encoding, options) =>
         fs.writeFile(path, content, { encoding, signal: options?.signal }),
     readdir: (path) => fs.readdir(path),
+    rename: (oldPath, newPath) => fs.rename(oldPath, newPath),
+    unlink: (path) => fs.unlink(path),
 }
 
 function resolveStorageDir(options?: StorageOptions): string {
@@ -128,10 +140,45 @@ async function writePersistedSessionState(
 
     const filePath = getSessionFilePath(dir, sessionId)
     const content = JSON.stringify(state, null, 2)
-    // Re-check at the commit point: losing ownership between the check above
-    // and this call must never publish state for a lock another run holds.
-    options?.assertOwnership?.()
-    await io.writeFile(filePath, content, "utf-8", { signal: options?.signal })
+
+    // Only stage when the active adapter can actually publish atomically. A
+    // partial test adapter that omits rename/unlink must keep the legacy
+    // in-place write instead of calling the real filesystem on fake paths.
+    const atomic = options?.io ? Boolean(options.io.rename && options.io.unlink) : true
+    if (atomic && io.rename && io.unlink) {
+        // Stage the bytes next to the authoritative file, then swap it into
+        // place. A crashed or superseded writer can therefore only leave a
+        // temp file behind, never a truncated or half-written session file.
+        const tempPath = `${filePath}.tmp-${options?.publicationId ?? randomUUID()}`
+        try {
+            await io.writeFile(tempPath, content, "utf-8", { signal: options?.signal })
+            if (options?.signal?.aborted) {
+                throw Object.assign(new Error("state publication cancelled"), {
+                    name: "AbortError",
+                })
+            }
+            // Re-check at the commit point: losing ownership between the check
+            // above and the rename must never publish state for another run.
+            options?.assertOwnership?.()
+            await io.rename(tempPath, filePath)
+        } catch (error) {
+            try {
+                await io.unlink(tempPath)
+            } catch (cleanupError) {
+                // Best effort: a leftover temp file never becomes authoritative.
+                logger.debug("Failed to remove a staged session file", {
+                    sessionId,
+                    error: String(cleanupError),
+                })
+            }
+            throw error
+        }
+    } else {
+        // Re-check at the commit point: losing ownership between the check
+        // above and this call must never publish state for a lock another run holds.
+        options?.assertOwnership?.()
+        await io.writeFile(filePath, content, "utf-8", { signal: options?.signal })
+    }
 
     logger.info("Saved session state to disk", {
         sessionId,
