@@ -34,7 +34,13 @@ node --import tsx tests/lab/cli-fixture.mjs
 The fixture holds its lock until the contender has been driven and asserted, so
 the "one lock during, none after" checks cannot race a fixed timeout. Set
 `DCP_FIXTURE_HOLD_MS=<ms>` only to add a minimum hold for manual inspection
-(default `0`); it never shortens the wait for the contender.
+(default `0`); it never shortens the wait for the contender. The contender is
+bounded by a diagnostic timeout (`DCP_FIXTURE_CONTENDER_TIMEOUT_MS`, default
+`20000`) so a queuing regression fails with a message naming the expected exit
+`5` instead of hanging. The timer is referenced and cleared on every exit path.
+
+Set `DCP_FIXTURE_KEEP=1` to keep the fixture root; its path is printed whenever
+it is retained, including on success.
 
 Expected tail:
 
@@ -87,6 +93,11 @@ DCP_SMOKE_OPENCODE_BIN=/absolute/path/to/opencode2 \
   node scripts/lab/cli-smoke.mjs --host
 ```
 
+A bare name is resolved on `PATH`; a name that resolves nowhere is a skip
+(exit `2`) reported before any build. The host path always clears
+`DCP_SMOKE_SELFTEST` and pins `DCP_SMOKE_HOLD_MS` for the runner, so an
+exported self-test flag cannot silently skip the live proof.
+
 ## Self-test (no prerequisites)
 
 The runner has a script-only self-test that exercises the mock provider's
@@ -104,7 +115,7 @@ Expected output (single JSON object, exit `0`):
 {
     "selfTest": true,
     "tools": ["dcp_oob_overview", "dcp_oob_read", "dcp_oob_compress"],
-    "text": "Compressed the disposable smoke context.\nDCP-OOB: DONE"
+    "text": "Compressed the disposable context.\nDCP-OOB: DONE"
 }
 ```
 
@@ -127,6 +138,11 @@ $ echo $?
 
 # Host mode with a nonexistent absolute binary:
 $ DCP_SMOKE_OPENCODE_BIN=/nope/opencode2 node scripts/lab/cli-smoke.mjs --host
+$ echo $?
+2
+
+# Host mode with a bare name that resolves nowhere on PATH:
+$ DCP_SMOKE_OPENCODE_BIN=opencode2-does-not-exist node scripts/lab/cli-smoke.mjs --host
 $ echo $?
 2
 ```
@@ -157,23 +173,25 @@ node scripts/lab/cli-smoke.mjs
 ```
 
 The isolated root is removed on success. Set `DCP_SMOKE_KEEP=1` (or `--keep`) to
-keep it for inspection. On failure the root is always kept and its exact path is
-printed, whether the run used Docker or the host path.
+keep it for inspection; its exact path is printed whenever it is retained,
+whether the run used Docker or the host path, and whether it succeeded, skipped,
+or failed. On failure the root is always kept and printed.
 
 ## Environment
 
-| Variable                 | Meaning                                                                |
-| ------------------------ | ---------------------------------------------------------------------- |
-| `DCP_SMOKE_OPENCODE_BIN` | OpenCode 2 binary (host path)                                          |
-| `DCP_SMOKE_CLI`          | built thin CLI entry (`dist/cli/main.js`)                              |
-| `DCP_SMOKE_PLUGIN`       | installed plugin package directory                                     |
-| `DCP_SMOKE_ROOT`         | isolated root (default `/lab/cli-smoke`)                               |
-| `DCP_SMOKE_TOKEN`        | local server Basic-auth password                                       |
-| `DCP_SMOKE_HOLD_MS`      | live first OOB response delay / lock hold (default 15 s)               |
-| `DCP_SMOKE_SELFTEST`     | `1` runs only the response-script self-test and exits                  |
-| `DCP_SMOKE_KEEP`         | `1` keeps the isolated root                                            |
-| `DCP_FIXTURE_HOLD_MS`    | fixture minimum lock hold in ms (default `0`; never shortens the wait) |
-| `DCP_FIXTURE_KEEP`       | `1` keeps the fixture directory                                        |
+| Variable                           | Meaning                                                                |
+| ---------------------------------- | ---------------------------------------------------------------------- |
+| `DCP_SMOKE_OPENCODE_BIN`           | OpenCode 2 binary (host path)                                          |
+| `DCP_SMOKE_CLI`                    | built thin CLI entry (`dist/cli/main.js`)                              |
+| `DCP_SMOKE_PLUGIN`                 | installed plugin package directory                                     |
+| `DCP_SMOKE_ROOT`                   | isolated root (default `/lab/cli-smoke`)                               |
+| `DCP_SMOKE_TOKEN`                  | local server Basic-auth password                                       |
+| `DCP_SMOKE_HOLD_MS`                | live first OOB response delay / lock hold (default 15 s)               |
+| `DCP_SMOKE_SELFTEST`               | `1` runs only the response-script self-test and exits                  |
+| `DCP_SMOKE_KEEP`                   | `1` keeps the isolated root                                            |
+| `DCP_FIXTURE_HOLD_MS`              | fixture minimum lock hold in ms (default `0`; never shortens the wait) |
+| `DCP_FIXTURE_CONTENDER_TIMEOUT_MS` | fixture diagnostic bound on the contender (default 20 s)               |
+| `DCP_FIXTURE_KEEP`                 | `1` keeps the fixture directory                                        |
 
 Both runners scrub every inherited `OPENCODE_*` variable and give the spawned
 CLI an explicit isolated `OPENCODE_CONFIG_DIR`, so a developer's real OpenCode

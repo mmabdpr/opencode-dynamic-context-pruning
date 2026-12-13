@@ -26,6 +26,10 @@
  *   DCP_FIXTURE_HOLD_MS   optional minimum lock hold in ms (default 0). The
  *                         winner always waits for the contender to finish, so
  *                         this only adds a lower bound for manual inspection.
+ *   DCP_FIXTURE_CONTENDER_TIMEOUT_MS
+ *                         diagnostic bound on the contender (default 20000).
+ *                         A healthy run never reaches it; a queuing regression
+ *                         fails with a message instead of hanging.
  *   DCP_FIXTURE_KEEP=1    keep the temporary directory for inspection
  */
 
@@ -45,14 +49,9 @@ const cli = join(repo, "dist/cli/main.js")
 const sessionID = "ses_fixture"
 const holdMs = Number(process.env.DCP_FIXTURE_HOLD_MS ?? 0)
 const keep = process.env.DCP_FIXTURE_KEEP === "1"
-
-const root = await mkdtemp(join(tmpdir(), "dcp-cli-fixture-"))
-const project = join(root, "project")
-const data = join(root, "data")
-const configDir = join(root, "config/opencode")
-const locks = join(data, "opencode/storage/plugin/dcp/locks")
-const lockName = `${encodeURIComponent(sessionID)}.lock`
-const lockPath = join(locks, lockName)
+// Diagnostic only: the winner waits on the contender, so a queuing regression
+// must fail loudly instead of hanging. This never shortens a healthy run.
+const contenderTimeoutMs = Number(process.env.DCP_FIXTURE_CONTENDER_TIMEOUT_MS ?? 20000)
 
 // The worker holds the lock until the test has driven the contender, so the
 // "one lock during, none after" assertions cannot race a fixed timeout.
@@ -87,18 +86,6 @@ const entries = [
     },
 ]
 
-const session = {
-    id: sessionID,
-    projectID: "prj_fixture",
-    agent: "build",
-    model: { providerID: "fixture", id: "model" },
-    cost: 0,
-    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-    time: { created: 1, updated: 4 },
-    title: "CLI fixture session",
-    location: { directory: project },
-}
-
 const targetState = () => {
     const state = createSessionState("compact")
     state.sessionId = sessionID
@@ -106,38 +93,6 @@ const targetState = () => {
     return state
 }
 const target = async () => ({ state: targetState(), messages: [] })
-
-const lock = createOobSessionLock({ directory: locks })
-const handler = createCompressRpcHandler({
-    config: {
-        compress: { permission: "allow" },
-        experimental: { allowSubAgents: false },
-    },
-    verifyTarget: async () => ({}),
-    loadPlan: target,
-    load: target,
-    lock,
-    run: async () => {
-        const started = Date.now()
-        await contenderDriven
-        const remaining = holdMs - (Date.now() - started)
-        if (remaining > 0) await new Promise((done) => setTimeout(done, remaining))
-        return {
-            chunks: 1,
-            rounds: 1,
-            before: 1000,
-            after: 200,
-            stopped: "completed",
-            blocks: 1,
-            blocksBefore: 0,
-            runId: "fixture-run",
-            childSessionID: "ses_fixture_child",
-        }
-    },
-    emit: async () => {},
-    onChildSessionCreated() {},
-    onChildSessionRemoved() {},
-})
 
 function send(response, status, body, headers = {}) {
     const text = JSON.stringify(body)
@@ -154,57 +109,6 @@ async function body(request) {
     for await (const chunk of request) chunks.push(chunk)
     return Buffer.concat(chunks).toString("utf8")
 }
-
-const server = createServer(async (request, response) => {
-    try {
-        const url = new URL(request.url, "http://127.0.0.1")
-        if (url.pathname === "/global/health") return send(response, 200, { healthy: true })
-        // Real V2 success bodies are enveloped; keep the mock on the SDK
-        // contract so the fixture cannot pass by mirroring a CLI bug.
-        if (url.pathname === `/api/session/${sessionID}`)
-            return send(response, 200, { data: session })
-        if (url.pathname === `/api/session/${sessionID}/context`)
-            return send(response, 200, { data: entries })
-        if (url.pathname === "/api/agent")
-            return send(response, 200, {
-                location: {
-                    directory: project,
-                    project: { id: "prj_fixture", directory: project },
-                },
-                data: [
-                    {
-                        id: "build",
-                        mode: "primary",
-                        hidden: false,
-                        request: { headers: {}, body: {} },
-                        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
-                    },
-                ],
-            })
-        if (url.pathname === "/api/rpc/dcp/compress") {
-            const payload = JSON.parse((await body(request)) || "{}")
-            const fail = (type, message, data) => ({
-                _tag: "RpcError",
-                type,
-                message,
-                ...data,
-            })
-            const output = await handler(payload.input ?? {}, fail)
-            if (output && output._tag === "RpcError")
-                return send(response, output.type === "alreadyRunning" ? 409 : 500, output)
-            return send(response, 200, { output })
-        }
-        if (url.pathname === "/api/event") {
-            response.writeHead(200, { "content-type": "text/event-stream" })
-            request.on("close", () => response.end())
-            return
-        }
-        send(response, 404, { error: "not found" })
-    } catch (error) {
-        if (!response.headersSent) send(response, 500, { error: String(error) })
-        else response.end()
-    }
-})
 
 function isolatedEnv(overrides) {
     const env = {}
@@ -248,6 +152,27 @@ async function waitFor(path, predicate, timeoutMs = 20000) {
     throw new Error(`Timed out waiting for ${path}`)
 }
 
+/**
+ * Race an awaited promise against a diagnostic timer. The timer stays
+ * referenced (R-0008) and is cleared on every exit path, including the throw.
+ */
+async function withDeadline(promise, ms, message) {
+    let timer
+    const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms)
+    })
+    try {
+        return await Promise.race([promise, deadline])
+    } finally {
+        clearTimeout(timer)
+    }
+}
+
+let root
+let project
+let data
+let configDir
+let locks
 function listing() {
     return readdir(locks).catch((error) => {
         if (error.code === "ENOENT") return []
@@ -255,10 +180,113 @@ function listing() {
     })
 }
 
+let server
 let first
 let second
 let success = false
 try {
+    root = await mkdtemp(join(tmpdir(), "dcp-cli-fixture-"))
+    project = join(root, "project")
+    data = join(root, "data")
+    configDir = join(root, "config/opencode")
+    locks = join(data, "opencode/storage/plugin/dcp/locks")
+    const lockName = `${encodeURIComponent(sessionID)}.lock`
+    const lockPath = join(locks, lockName)
+    const session = {
+        id: sessionID,
+        projectID: "prj_fixture",
+        agent: "build",
+        model: { providerID: "fixture", id: "model" },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: 1, updated: 4 },
+        title: "CLI fixture session",
+        location: { directory: project },
+    }
+
+    const lock = createOobSessionLock({ directory: locks })
+    const handler = createCompressRpcHandler({
+        config: {
+            compress: { permission: "allow" },
+            experimental: { allowSubAgents: false },
+        },
+        verifyTarget: async () => ({}),
+        loadPlan: target,
+        load: target,
+        lock,
+        run: async () => {
+            const started = Date.now()
+            await contenderDriven
+            const remaining = holdMs - (Date.now() - started)
+            if (remaining > 0) await new Promise((done) => setTimeout(done, remaining))
+            return {
+                chunks: 1,
+                rounds: 1,
+                before: 1000,
+                after: 200,
+                stopped: "completed",
+                blocks: 1,
+                blocksBefore: 0,
+                runId: "fixture-run",
+                childSessionID: "ses_fixture_child",
+            }
+        },
+        emit: async () => {},
+        onChildSessionCreated() {},
+        onChildSessionRemoved() {},
+    })
+
+    server = createServer(async (request, response) => {
+        try {
+            const url = new URL(request.url, "http://127.0.0.1")
+            if (url.pathname === "/global/health") return send(response, 200, { healthy: true })
+            // Real V2 success bodies are enveloped; keep the mock on the SDK
+            // contract so the fixture cannot pass by mirroring a CLI bug.
+            if (url.pathname === `/api/session/${sessionID}`)
+                return send(response, 200, { data: session })
+            if (url.pathname === `/api/session/${sessionID}/context`)
+                return send(response, 200, { data: entries })
+            if (url.pathname === "/api/agent")
+                return send(response, 200, {
+                    location: {
+                        directory: project,
+                        project: { id: "prj_fixture", directory: project },
+                    },
+                    data: [
+                        {
+                            id: "build",
+                            mode: "primary",
+                            hidden: false,
+                            request: { headers: {}, body: {} },
+                            permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                        },
+                    ],
+                })
+            if (url.pathname === "/api/rpc/dcp/compress") {
+                const payload = JSON.parse((await body(request)) || "{}")
+                const fail = (type, message, data) => ({
+                    _tag: "RpcError",
+                    type,
+                    message,
+                    ...data,
+                })
+                const output = await handler(payload.input ?? {}, fail)
+                if (output && output._tag === "RpcError")
+                    return send(response, output.type === "alreadyRunning" ? 409 : 500, output)
+                return send(response, 200, { output })
+            }
+            if (url.pathname === "/api/event") {
+                response.writeHead(200, { "content-type": "text/event-stream" })
+                request.on("close", () => response.end())
+                return
+            }
+            send(response, 404, { error: "not found" })
+        } catch (error) {
+            if (!response.headersSent) send(response, 500, { error: String(error) })
+            else response.end()
+        }
+    })
+
     assert.ok(
         await stat(cli).then(
             () => true,
@@ -285,7 +313,12 @@ try {
     const winnerInode = (await stat(lockPath)).ino
 
     second = runCli([sessionID, "--server", url])
-    const contender = await second.done
+    const contender = await withDeadline(
+        second.done,
+        contenderTimeoutMs,
+        `contender CLI did not exit within ${contenderTimeoutMs}ms while the winner held ${lockPath}; ` +
+            "expected exit 5 with the already-running message — a queuing regression must fail here, not hang",
+    )
     assert.equal(contender.code, 5, `contender exit code was ${contender.code}`)
     assert.match(
         contender.stderr,
@@ -339,7 +372,12 @@ try {
             }
         }
     }
-    await new Promise((done) => server.close(done))
-    if (success && !keep) await rm(root, { recursive: true, force: true })
-    else if (!success) console.error(`fixture kept for inspection: ${root}`)
+    if (server) await new Promise((done) => server.close(done))
+    if (!root) {
+        // mkdtemp itself failed: there is nothing on disk to retain.
+    } else if (success && !keep) {
+        await rm(root, { recursive: true, force: true })
+    } else {
+        console.error(`fixture kept for inspection: ${root}`)
+    }
 }
