@@ -2277,6 +2277,12 @@ test("runOutOfBandAgent revokes only once when a second heartbeat reports takeov
     harness.session.interrupt = async () => {
         interrupts++
     }
+    let revokes = 0
+    const originalRevoke = harness.host.runtime.revoke
+    harness.host.runtime.revoke = (childSessionID, status) => {
+        revokes++
+        originalRevoke(childSessionID, status)
+    }
     // Hold every heartbeat in flight until two have been issued. Resolving both
     // as not-held in the same synchronous turn queues two stop continuations,
     // so the second one must take the already-lost guard rather than revoke,
@@ -2344,6 +2350,7 @@ test("runOutOfBandAgent revokes only once when a second heartbeat reports takeov
     assert.equal(result.rounds, 1)
     assert.equal(interrupts, 1)
     assert.equal(releases, 1)
+    assert.equal(revokes, 2, "the lost-lock guard revokes once and disposal revokes once")
     assert.equal(storage.writes.length, 0, "a lost lock must never persist state")
 })
 
