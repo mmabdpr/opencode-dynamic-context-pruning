@@ -1,7 +1,7 @@
 import { SessionState, ToolParameterEntry, WithParts } from "../state"
 import { resolveSystemPromptTokens } from "../system-prompt"
 
-function extractParameterKey(tool: string, parameters: any): string {
+export function extractParameterKey(tool: string, parameters: any): string {
     if (!parameters) return ""
 
     if (tool === "read" && parameters.filePath) {
