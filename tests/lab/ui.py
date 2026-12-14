@@ -1,4 +1,7 @@
-"""Run with: uv run --with pexpect --with pyte tests/lab/ui.py LAB_DIR [v1|v2] [IMAGE]."""
+"""Run with: uv run --with pexpect --with pyte tests/lab/ui.py LAB_DIR [v2|v1] [IMAGE].
+
+`v2` is the supported target. `v1` is legacy-only: it drives the archived
+legacy-host fixture and must not describe the shipped plugin."""
 import json
 import os
 from pathlib import Path
