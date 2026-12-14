@@ -3,7 +3,7 @@ import test from "node:test"
 import { readFileSync } from "node:fs"
 import { getPluginIdentity, type PluginIdentityDependencies } from "../lib/plugin-identity"
 
-const PACKAGE = "@tarquinen/opencode-dcp"
+const PACKAGE = "@mmabdpr/opencode-dcp"
 
 function jsonFile(data: unknown): string {
     return `${JSON.stringify(data)}\n`

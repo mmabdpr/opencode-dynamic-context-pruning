@@ -1,7 +1,8 @@
-# Dynamic Context Pruning Plugin
+# opencode-dcp
 
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/dansmolsky)
-[![npm version](https://img.shields.io/npm/v/@tarquinen/opencode-dcp.svg)](https://www.npmjs.com/package/@tarquinen/opencode-dcp)
+Dynamic context pruning plugin for OpenCode.
+
+[![npm version](https://img.shields.io/npm/v/@mmabdpr/opencode-dcp.svg)](https://www.npmjs.com/package/@mmabdpr/opencode-dcp)
 
 Automatically reduces token usage in OpenCode by managing conversation context.
 
@@ -14,7 +15,7 @@ DCP requires Node.js 22 or newer.
 Install from the OpenCode V2 CLI:
 
 ```bash
-opencode plugin add @tarquinen/opencode-dcp@latest
+opencode plugin add @mmabdpr/opencode-dcp@latest
 ```
 
 This installs the package and adds it to your global OpenCode config.
@@ -35,14 +36,14 @@ one.
 ### Install
 
 ```bash
-npm install -g @tarquinen/opencode-dcp
+npm install -g @mmabdpr/opencode-dcp
 dcp-compress --help
 ```
 
 Or run the packaged bin without a global install:
 
 ```bash
-npm exec --package @tarquinen/opencode-dcp -- dcp-compress --help
+npm exec --package @mmabdpr/opencode-dcp -- dcp-compress --help
 ```
 
 `--help` and `--version` do not read DCP config, discover a server, or touch
@@ -116,19 +117,6 @@ compression is running for that session, then delete
 `<data dir>/opencode/storage/plugin/dcp/locks/<session>.lock` (for example
 `~/.local/share/opencode/...` on Linux) and retry.
 
-## Project Status
-
-Development on DCP has slowed because most new context-management work has moved to [Sleev](https://sleev.ai) and the `sleev` CLI.
-
-Sleev builds on DCP's core ideas with more advanced context management and significantly better performance. It's a local proxy that already supports Claude Code, Codex, OpenCode, Pi, and Hermes, and can be extended to support any harness.
-
-DCP remains available for OpenCode plugin users, but new features are landing in Sleev first. If you are starting fresh, we recommend trying Sleev:
-
-```bash
-npm i -g sleev
-sleev
-```
-
 ## How It Works
 
 DCP reduces context size through a compress tool and automatic cleanup. Your session history is never modified — DCP replaces pruned content with placeholders before sending requests to your LLM.
@@ -173,7 +161,7 @@ Each level overrides the previous, so project settings take priority over global
 
 ```jsonc
 {
-    "$schema": "https://raw.githubusercontent.com/Opencode-DCP/opencode-dynamic-context-pruning/master/dcp.schema.json",
+    "$schema": "https://raw.githubusercontent.com/mmabdpr/opencode-dynamic-context-pruning/main/dcp.schema.json",
     // Enable or disable the plugin
     "enabled": true,
     // Automatically update npm-installed DCP when a newer npm latest is available.

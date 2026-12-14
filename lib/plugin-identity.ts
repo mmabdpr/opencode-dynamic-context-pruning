@@ -26,7 +26,7 @@ export interface PluginIdentityCache {
     value?: PluginIdentity
 }
 
-const DEFAULT_PACKAGE_NAME = "@tarquinen/opencode-dcp"
+const DEFAULT_PACKAGE_NAME = "@mmabdpr/opencode-dcp"
 const UNKNOWN = "unknown"
 const defaultCache: PluginIdentityCache = {}
 

@@ -75,10 +75,10 @@ artifacts even on success, or `--image TAG` for another lab image.
 Container command executed by the orchestrator (for auditability):
 
 ```sh
-npm install --prefix /lab/plugins --omit=dev --ignore-scripts --no-audit --no-fund /artifacts/tarquinen-opencode-dcp-<version>.tgz &&
+npm install --prefix /lab/plugins --omit=dev --ignore-scripts --no-audit --no-fund /artifacts/mmabdpr-opencode-dcp-<version>.tgz &&
 DCP_SMOKE_OPENCODE_BIN=/opt/v2/node_modules/.bin/opencode2 \
-DCP_SMOKE_CLI=/lab/plugins/node_modules/@tarquinen/opencode-dcp/dist/cli/main.js \
-DCP_SMOKE_PLUGIN=/lab/plugins/node_modules/@tarquinen/opencode-dcp \
+DCP_SMOKE_CLI=/lab/plugins/node_modules/@mmabdpr/opencode-dcp/dist/cli/main.js \
+DCP_SMOKE_PLUGIN=/lab/plugins/node_modules/@mmabdpr/opencode-dcp \
 DCP_SMOKE_ROOT=/lab/run \
 node /test/cli-smoke.mjs
 ```

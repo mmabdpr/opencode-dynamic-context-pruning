@@ -873,7 +873,7 @@ function createDefaultConfig(deps: ConfigDependencies): void {
     }
 
     const configContent = `{
-  "$schema": "https://raw.githubusercontent.com/Opencode-DCP/opencode-dynamic-context-pruning/master/dcp.schema.json"
+  "$schema": "https://raw.githubusercontent.com/mmabdpr/opencode-dynamic-context-pruning/main/dcp.schema.json"
 }
 `
     deps.writeFile(join(globalConfigDir, "dcp.jsonc"), configContent)
