@@ -12,8 +12,9 @@ import {
 } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { StringDecoder } from "node:string_decoder"
 import { setTimeout as delay } from "node:timers/promises"
-import { watch } from "../readable.mjs"
+import { drainTail, watch } from "../readable.mjs"
 
 async function waitJson(file, ready = () => true) {
     const deadline = Date.now() + 5000
@@ -437,4 +438,76 @@ test("overlapping HTTP requests retain their own responses when completion order
     }
     const index = await waitJson(join(output, "index.json"), (index) => index.summary.pending === 0)
     assert.deepEqual(index.warnings, [])
+})
+
+function fakeCapture(initial) {
+    const file = { content: initial }
+    const handle = {
+        async read(buffer, _offset, length, position) {
+            const bytes = Buffer.from(file.content).subarray(position, position + length)
+            bytes.copy(buffer)
+            return { bytesRead: bytes.length }
+        },
+    }
+    return { file, handle }
+}
+
+test("drain yields across the zero-byte window so an append landing at EOF is delivered", async () => {
+    const { file, handle } = fakeCapture("pre-append line\n")
+    const state = { offset: 0, decoder: new StringDecoder("utf8") }
+    const delivered = []
+    let appended = false
+    await drainTail(
+        "capture.ws.jsonl",
+        handle,
+        state,
+        async (text) => delivered.push(...text.split("\n").filter(Boolean)),
+        {
+            statFile: async () => ({ size: Buffer.byteLength(file.content) }),
+            // The append lands after a zero-byte read but before the drain
+            // decides the file is finished: exactly the coalesced-event window.
+            yieldToWrites: async () => {
+                if (appended) return
+                appended = true
+                file.content += "post-append line\n"
+            },
+        },
+    )
+    assert.deepEqual(delivered, ["pre-append line", "post-append line"])
+    assert.equal(state.offset, Buffer.byteLength(file.content))
+})
+
+test("drain ends cleanly when a capture is unlinked mid-drain without inventing output", async () => {
+    const gone = () => {
+        const error = new Error("capture removed")
+        error.code = "ENOENT"
+        throw error
+    }
+    const state = { offset: 0, decoder: new StringDecoder("utf8") }
+    const delivered = []
+    const { file, handle } = fakeCapture("pre-append line\n")
+    await drainTail(
+        "capture.ws.jsonl",
+        handle,
+        state,
+        async (text) => delivered.push(...text.split("\n").filter(Boolean)),
+        { statFile: gone, yieldToWrites: async () => (file.content = "") },
+    )
+    assert.deepEqual(delivered, ["pre-append line"])
+    assert.equal(state.offset, Buffer.byteLength("pre-append line\n"))
+
+    // A capture that vanishes before any bytes appear resolves without
+    // fabricating a line, so callers still time out on genuinely absent output.
+    const empty = fakeCapture("")
+    const emptyState = { offset: 0, decoder: new StringDecoder("utf8") }
+    const nothing = []
+    await drainTail(
+        "missing.ws.jsonl",
+        empty.handle,
+        emptyState,
+        async (text) => nothing.push(text),
+        { statFile: gone, yieldToWrites: async () => {} },
+    )
+    assert.deepEqual(nothing, [])
+    assert.equal(emptyState.offset, 0)
 })

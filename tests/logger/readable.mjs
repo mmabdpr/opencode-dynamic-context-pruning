@@ -216,6 +216,59 @@ function httpStream(contentType) {
     }
 }
 
+const nextMacrotask = () => new Promise((resolve) => setImmediate(resolve))
+
+/**
+ * Drain appended bytes from one open capture until a macrotask confirms EOF.
+ *
+ * A watch event can fire while the writer is still filling the file, and the
+ * next write can land exactly between the zero-byte read that looks like EOF
+ * and any stat that would notice it. fs.watch may also have coalesced that
+ * write's event with the one already handled, so there is no later drain to
+ * rely on. After every apparent EOF, yield one macrotask and read again, then
+ * confirm the size; bytes appended in that window are drained instead of
+ * being stranded behind a missing event.
+ *
+ * Exported so unit tests can inject the handle, stat, and yield point.
+ */
+export async function drainTail(
+    file,
+    handle,
+    state,
+    consume,
+    { statFile = stat, yieldToWrites = nextMacrotask } = {},
+) {
+    const buffer = Buffer.alloc(65536)
+    while (true) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, state.offset)
+        if (bytesRead) {
+            state.offset += bytesRead
+            await consume(state.decoder.write(buffer.subarray(0, bytesRead)))
+            continue
+        }
+        await yieldToWrites()
+        const { bytesRead: confirmed } = await handle.read(buffer, 0, buffer.length, state.offset)
+        if (confirmed) {
+            state.offset += confirmed
+            await consume(state.decoder.write(buffer.subarray(0, confirmed)))
+            continue
+        }
+        let info
+        try {
+            info = await statFile(file)
+        } catch (error) {
+            // A capture unlinked during teardown simply ends its drain. A
+            // genuinely absent capture still publishes nothing, so callers
+            // waiting for output keep waiting instead of seeing a warning.
+            if (error.code === "ENOENT") return
+            throw error
+        }
+        if (info.size <= state.offset) return
+        // The size grew while the confirming read saw nothing, so the append
+        // is still landing. Loop and drain it rather than trusting the read.
+    }
+}
+
 /** Watch raw captures, reading appended bytes once and publishing completed responses. */
 export async function watch(directory, destination = join(directory, "readable")) {
     directory = resolve(directory)
@@ -295,22 +348,8 @@ export async function watch(directory, destination = join(directory, "readable")
         }
         if (!tails.has(file)) tails.set(file, { offset: 0, decoder: new StringDecoder("utf8") })
         const state = tails.get(file)
-        const buffer = Buffer.alloc(65536)
         try {
-            while (true) {
-                while (true) {
-                    const { bytesRead } = await handle.read(buffer, 0, buffer.length, state.offset)
-                    if (!bytesRead) break
-                    state.offset += bytesRead
-                    await consume(state.decoder.write(buffer.subarray(0, bytesRead)))
-                }
-                // A watch event can fire while the writer is still filling the
-                // file, and no later event is guaranteed after a coalesced
-                // rename/write. Re-stat so bytes that landed during the first
-                // read are drained instead of stranded behind a missing event.
-                const info = await stat(file)
-                if (info.size <= state.offset) break
-            }
+            await drainTail(file, handle, state, consume)
         } finally {
             await handle.close()
         }
