@@ -4,8 +4,8 @@ import type { Tool } from "@opencode/schema/tool"
 /**
  * Neutral tool descriptor shared by the compression runtime and its hosts.
  *
- * The descriptor never depends on the legacy V1 `tool()` helper. Hosts adapt
- * it at their edge: the V2 registry consumes the schema and executor directly.
+ * The descriptor never depends on the legacy `tool()` helper. Hosts adapt it at
+ * their edge: the V2 registry consumes the schema and executor directly.
  */
 export interface ToolDescriptor<
     Input extends Tool.ValueSchema = Tool.ValueSchema,
@@ -20,7 +20,7 @@ export interface ToolDescriptor<
     ) => Promise<Tool.Result<Output>>
 }
 
-/** Permission prompt accepted by the legacy V1 host. */
+/** Permission prompt accepted by the host. */
 export interface AskInput {
     permission: string
     patterns: string[]
@@ -29,10 +29,10 @@ export interface AskInput {
 }
 
 /**
- * The V2 tool context fields plus the one capability V2 no longer exposes on
- * the context itself: an injected permission prompt. V1 adapters forward their
- * runtime `callID` as `id`; hosts that already authorized the call (for
- * example an out-of-band worker write) pass an inert `ask`.
+ * The V2 tool context fields plus the one capability the host does not expose
+ * on the context itself: an injected permission prompt. Host adapters forward
+ * their runtime `callID` as `id`; a host that already authorized the call (for
+ * example an out-of-band worker write) passes an inert `ask`.
  */
 export interface ToolExecutionContext {
     readonly id?: string
