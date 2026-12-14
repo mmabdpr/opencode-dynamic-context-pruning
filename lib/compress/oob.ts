@@ -1980,14 +1980,16 @@ export function createAgentOutOfBandTool(
             const args = (input ?? {}) as { instruction?: unknown }
             const instruction =
                 typeof args.instruction === "string" ? args.instruction : undefined
-            const { state, messages } = await host.serialize(toolCtx.sessionID, () =>
+            // A read-only plan decides eligibility without acquiring the lock
+            // or writing state; refusal must leave no trace.
+            const plan = await host.serialize(toolCtx.sessionID, () =>
                 host.loadTarget(toolCtx.sessionID, { readOnly: true }),
             )
             const decision = resolveAgentOutOfBandTool({
                 enabled: host.config.compress.outOfBandTool,
-                permission: state.compressPermission,
+                permission: plan.state.compressPermission,
                 mode: host.config.compress.outOfBand,
-                subAgent: state.isSubAgent,
+                subAgent: plan.state.isSubAgent,
                 allowSubAgents: host.config.experimental?.allowSubAgents === true,
             })
             if (decision.kind === "refuse") {
@@ -2007,11 +2009,18 @@ export function createAgentOutOfBandTool(
             }
 
             try {
+                // Mirror the command admission: load the write-capable record
+                // inside the same serial section only after the lock is held.
+                // The runner preserves this record's manual-mode setting in
+                // its final save, so a read-only projection must not be used.
+                const prepared = await host.serialize(toolCtx.sessionID, () =>
+                    host.loadTarget(toolCtx.sessionID, { alreadySerialized: true }),
+                )
                 const result = await host.run({
                     session: host.session,
                     host,
-                    state,
-                    messages,
+                    state: prepared.state,
+                    messages: prepared.messages,
                     sessionID: toolCtx.sessionID,
                     directory: host.directory,
                     instruction,

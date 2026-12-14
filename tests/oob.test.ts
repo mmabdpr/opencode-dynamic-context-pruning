@@ -6726,12 +6726,14 @@ function agentToolHarness(
     assignMessageRefs(state, messages)
     let serialCalls = 0
     let loadCalls = 0
+    const loadOptionsSeen: Array<Record<string, unknown> | undefined> = []
     const host: AgentOutOfBandToolHost = {
         config: config({ outOfBandTool: true, ...options.overrides }),
         logger: logger(),
         runtime: createOutOfBandRuntime(),
-        loadTarget: async () => {
+        loadTarget: async (_sessionID, loadOptions) => {
             loadCalls += 1
+            loadOptionsSeen.push(loadOptions)
             return { state, messages }
         },
         legacyFor: () => ({ execute: async () => "" }),
@@ -6752,6 +6754,7 @@ function agentToolHarness(
         messages,
         sessionID,
         stats: { serialCalls: () => serialCalls, loadCalls: () => loadCalls },
+        loadOptionsSeen,
     }
 }
 
@@ -6850,8 +6853,14 @@ test("compress_oob passes an explicit instruction verbatim and hides secrets fro
     assert.equal(captured?.serialize, h.host.serialize)
     assert.equal(captured?.lock, h.host.lock)
     assert.equal(captured?.lockHandle?.sessionID, h.sessionID)
-    assert.equal(h.stats.serialCalls(), 1)
-    assert.equal(h.stats.loadCalls(), 1)
+    assert.equal(h.stats.serialCalls(), 2)
+    assert.equal(h.stats.loadCalls(), 2)
+    assert.equal(h.loadOptionsSeen[0]?.readOnly, true)
+    assert.equal(
+        h.loadOptionsSeen[1]?.alreadySerialized,
+        true,
+        "the write-capable load must run inside the caller's serial section",
+    )
     assert.match(result.output, /runId: run-tool/)
     assert.match(result.output, /chunks: 2/)
     assert.match(result.output, /blocksBefore: 0/)
@@ -6897,6 +6906,7 @@ test("compress_oob refuses ask, off, denied, and subagent calls without running"
         assert.match(output, /\/dcp-compress --oob/)
         assert.equal(ran, 0, `${mode} must not run`)
         assert.equal(lock.stats.acquires, 0)
+        assert.equal(h.stats.loadCalls(), 1, `${mode} must stop at the read-only plan`)
     }
 
     let ran = 0
