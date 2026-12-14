@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { readFileSync } from "node:fs"
 import { createSessionState } from "../lib/state"
 import { ServerDiscoveryError } from "../cli/discovery"
 import * as cli from "../cli/command"
@@ -1129,6 +1130,11 @@ test("a missing content type and a throwing cancel are both tolerated", async ()
 test("createDefaultTransport returns a transport without touching the network", () => {
     const transport = createDefaultTransport(server(), "/tmp/project")
     assert.equal(typeof transport.compress, "function")
+})
+
+test("CLI_VERSION stays in sync with package.json", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+    assert.equal(cli.CLI_VERSION, pkg.version)
 })
 
 test("the main entrypoint prints usage when imported as the command", async () => {
