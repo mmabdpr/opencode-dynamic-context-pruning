@@ -32,6 +32,7 @@ import {
 function buildConfig(): PluginConfig {
     return {
         enabled: true,
+        autoUpdate: false,
         debug: false,
         pruneNotification: "off",
         pruneNotificationType: "chat",
@@ -64,6 +65,11 @@ function buildConfig(): PluginConfig {
             protectedTools: ["task"],
             protectTags: false,
             protectUserMessages: false,
+            summaryBuffer: false,
+            outOfBand: "off",
+            outOfBandChunkTokens: 1,
+            outOfBandMaxChunks: 1,
+            outOfBandTool: false,
         },
         strategies: {
             deduplication: {
@@ -136,6 +142,9 @@ function buildMessages(sessionID: string): WithParts[] {
                         status: "completed" as const,
                         input: { description: "demo" },
                         output: "task output body",
+                        title: "demo",
+                        metadata: {},
+                        time: { start: 1, end: 2 },
                     },
                 },
             ],

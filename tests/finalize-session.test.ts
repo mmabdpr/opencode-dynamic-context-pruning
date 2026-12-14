@@ -43,7 +43,7 @@ function buildConfig(manualMode = false): PluginConfig {
             deduplication: { enabled: true, protectedTools: [] },
             purgeErrors: { enabled: true, turns: 4, protectedTools: [] },
         },
-    } as PluginConfig
+    } as unknown as PluginConfig
 }
 
 function buildToolContext(state: ReturnType<typeof createSessionState>, manualMode = false) {

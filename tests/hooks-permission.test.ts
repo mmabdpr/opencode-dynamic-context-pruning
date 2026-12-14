@@ -19,6 +19,7 @@ import {
 function buildConfig(permission: "allow" | "ask" | "deny" = "allow"): PluginConfig {
     return {
         enabled: true,
+        autoUpdate: false,
         debug: false,
         pruneNotification: "off",
         pruneNotificationType: "chat",
@@ -51,6 +52,11 @@ function buildConfig(permission: "allow" | "ask" | "deny" = "allow"): PluginConf
             protectedTools: ["task"],
             protectTags: false,
             protectUserMessages: false,
+            summaryBuffer: false,
+            outOfBand: "off",
+            outOfBandChunkTokens: 1,
+            outOfBandMaxChunks: 1,
+            outOfBandTool: false,
         },
         strategies: {
             deduplication: {

@@ -13,6 +13,7 @@ import { createSessionState, type WithParts } from "../lib/state"
 function buildConfig(mode: "message" | "range" = "message"): PluginConfig {
     return {
         enabled: true,
+        autoUpdate: false,
         debug: false,
         pruneNotification: "off",
         pruneNotificationType: "chat",
@@ -37,6 +38,7 @@ function buildConfig(mode: "message" | "range" = "message"): PluginConfig {
             mode,
             permission: "allow",
             showCompression: false,
+            summaryBuffer: false,
             maxContextLimit: 150000,
             minContextLimit: 50000,
             nudgeFrequency: 5,
@@ -45,6 +47,10 @@ function buildConfig(mode: "message" | "range" = "message"): PluginConfig {
             protectedTools: ["task"],
             protectTags: false,
             protectUserMessages: false,
+            outOfBand: "off",
+            outOfBandChunkTokens: 1,
+            outOfBandMaxChunks: 1,
+            outOfBandTool: false,
         },
         strategies: {
             deduplication: {
@@ -88,6 +94,9 @@ function toolPart(
             status: "completed" as const,
             input: { description: "demo" },
             output,
+            title: "demo",
+            metadata: {},
+            time: { start: 1, end: 2 },
         },
     }
 }
@@ -397,6 +406,8 @@ test("message-mode nudges append to existing text parts and list only earlier vi
         messages,
         {
             system: "",
+            manualExtension: "",
+            subagentExtension: "",
             compressRange: "",
             compressMessage: "",
             contextLimitNudge: "<dcp-system-reminder>Base context nudge</dcp-system-reminder>",
@@ -440,6 +451,8 @@ test("message-mode nudges exclude protected user messages from priority guidance
         messages,
         {
             system: "",
+            manualExtension: "",
+            subagentExtension: "",
             compressRange: "",
             compressMessage: "",
             contextLimitNudge: "<dcp-system-reminder>Base context nudge</dcp-system-reminder>",
@@ -482,6 +495,8 @@ test("range-mode nudges append to existing text parts before tool outputs", () =
 
     applyAnchoredNudges(state, config, messages, {
         system: "",
+        manualExtension: "",
+        subagentExtension: "",
         compressRange: "",
         compressMessage: "",
         contextLimitNudge: "<dcp-system-reminder>Base context nudge</dcp-system-reminder>",
@@ -527,6 +542,8 @@ test("range-mode nudges inject only once for assistant messages with multiple te
 
     applyAnchoredNudges(state, config, messages, {
         system: "",
+        manualExtension: "",
+        subagentExtension: "",
         compressRange: "",
         compressMessage: "",
         contextLimitNudge: "<dcp-system-reminder>Base context nudge</dcp-system-reminder>",
@@ -561,6 +578,8 @@ test("range-mode nudges skip empty assistant messages to avoid prefill (issue #4
 
     applyAnchoredNudges(state, config, messages, {
         system: "",
+        manualExtension: "",
+        subagentExtension: "",
         compressRange: "",
         compressMessage: "",
         contextLimitNudge: "<dcp-system-reminder>Base context nudge</dcp-system-reminder>",
@@ -607,6 +626,8 @@ test("range-mode nudges skip assistant with only pending tool parts (issue #463)
 
     applyAnchoredNudges(state, config, messages, {
         system: "",
+        manualExtension: "",
+        subagentExtension: "",
         compressRange: "",
         compressMessage: "",
         contextLimitNudge: "<dcp-system-reminder>Base context nudge</dcp-system-reminder>",
@@ -641,6 +662,8 @@ test("range-mode nudges skip assistant messages with only empty text parts (issu
 
     applyAnchoredNudges(state, config, messages, {
         system: "",
+        manualExtension: "",
+        subagentExtension: "",
         compressRange: "",
         compressMessage: "",
         contextLimitNudge: "",
@@ -675,6 +698,7 @@ test("message-mode rendered compressed summaries mark block IDs as BLOCKED", () 
         deactivatedByUser: false,
         compressedTokens: 0,
         summaryTokens: 0,
+        durationMs: 0,
         mode: "range",
         topic: "Earlier notes",
         batchTopic: "Earlier notes",
@@ -725,6 +749,7 @@ test("range-mode rendered compressed summaries keep block IDs", () => {
         deactivatedByUser: false,
         compressedTokens: 0,
         summaryTokens: 0,
+        durationMs: 0,
         mode: "range",
         topic: "Earlier notes",
         batchTopic: "Earlier notes",

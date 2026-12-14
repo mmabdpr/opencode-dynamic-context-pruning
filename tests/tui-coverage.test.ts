@@ -44,7 +44,7 @@ function fakeTheme(): Theme {
         success: "#999999",
         warning: "#aaaaaa",
         error: "#bbbbbb",
-    }
+    } as unknown as Theme
 }
 
 function fakeApi(height = 40) {

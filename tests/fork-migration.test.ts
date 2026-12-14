@@ -121,7 +121,7 @@ test("remaps parent state onto the fork prefix and drops post-fork blocks", () =
     assert.equal(result.mappedBlocks, 2)
     assert.equal(result.totalBlocks, 3)
 
-    const messages = result.state.prune.messages
+    const messages = result.state.prune.messages!
     assert.deepEqual(Object.keys(messages.byMessageId).sort(), ["f1", "f2", "f3", "f4"])
     assert.deepEqual(messages.activeBlockIds, [1, 2])
     assert.deepEqual(messages.activeByAnchorMessageId, { f2: 1, f4: 2 })
@@ -149,7 +149,7 @@ test("uses the longest matching prefix when the boundary message is unavailable"
 
     assert.ok(result)
     assert.equal(result.prefixLength, 4)
-    assert.deepEqual(result.state.prune.messages.activeBlockIds, [1, 2])
+    assert.deepEqual(result.state.prune.messages!.activeBlockIds, [1, 2])
 })
 
 test("honours an after boundary", () => {
@@ -170,22 +170,22 @@ test("honours an after boundary", () => {
     assert.ok(result)
     assert.equal(result.prefixLength, 5)
     assert.equal(result.mappedMessageKeys, 5)
-    assert.deepEqual(result.state.prune.messages.activeBlockIds, [1, 2])
+    assert.deepEqual(result.state.prune.messages!.activeBlockIds, [1, 2])
 })
 
 test("ignores post-fork parent keys when checking coverage", () => {
     const state = parentState()
-    state.prune.messages.byMessageId = {
-        p1: state.prune.messages.byMessageId.p1,
-        p2: state.prune.messages.byMessageId.p2,
-        p5: state.prune.messages.byMessageId.p5,
+    state.prune.messages!.byMessageId = {
+        p1: state.prune.messages!.byMessageId.p1,
+        p2: state.prune.messages!.byMessageId.p2,
+        p5: state.prune.messages!.byMessageId.p5,
     }
-    state.prune.messages.blocksById = {
-        "1": state.prune.messages.blocksById["1"],
-        "3": state.prune.messages.blocksById["3"],
+    state.prune.messages!.blocksById = {
+        "1": state.prune.messages!.blocksById["1"],
+        "3": state.prune.messages!.blocksById["3"],
     }
-    state.prune.messages.activeBlockIds = [1, 3]
-    state.prune.messages.activeByAnchorMessageId = { p2: 1, p6: 3 }
+    state.prune.messages!.activeBlockIds = [1, 3]
+    state.prune.messages!.activeByAnchorMessageId = { p2: 1, p6: 3 }
 
     const result = remapForkState(state, parentMessages(), forkMessages(), {
         type: "before",
@@ -196,14 +196,14 @@ test("ignores post-fork parent keys when checking coverage", () => {
     assert.equal(result.mappedMessageKeys, 2)
     assert.equal(result.totalMessageKeys, 2)
     assert.equal(result.mappedBlocks, 1)
-    assert.deepEqual(Object.keys(result.state.prune.messages.byMessageId).sort(), ["f1", "f2"])
-    assert.deepEqual(result.state.prune.messages.activeBlockIds, [1])
+    assert.deepEqual(Object.keys(result.state.prune.messages!.byMessageId).sort(), ["f1", "f2"])
+    assert.deepEqual(result.state.prune.messages!.activeBlockIds, [1])
 })
 
 test("refuses migration when too few parent message keys map", () => {
     const state = parentState()
-    state.prune.messages.byMessageId = {
-        p5: state.prune.messages.byMessageId.p5,
+    state.prune.messages!.byMessageId = {
+        p5: state.prune.messages!.byMessageId.p5,
     }
 
     const result = remapForkState(state, parentMessages(), forkMessages(), {
@@ -216,10 +216,10 @@ test("refuses migration when too few parent message keys map", () => {
 
 test("stops at the first role or timestamp mismatch", () => {
     const state = parentState()
-    state.prune.messages.byMessageId = {
-        p1: state.prune.messages.byMessageId.p1,
-        p2: state.prune.messages.byMessageId.p2,
-        p3: state.prune.messages.byMessageId.p3,
+    state.prune.messages!.byMessageId = {
+        p1: state.prune.messages!.byMessageId.p1,
+        p2: state.prune.messages!.byMessageId.p2,
+        p3: state.prune.messages!.byMessageId.p3,
     }
     const fork = forkMessages()
     fork[2] = message("f3", "assistant", 3)
@@ -231,6 +231,6 @@ test("stops at the first role or timestamp mismatch", () => {
 
     assert.ok(result)
     assert.equal(result.prefixLength, 2)
-    assert.deepEqual(result.state.prune.messages.activeBlockIds, [1])
-    assert.equal(result.state.prune.messages.blocksById["2"], undefined)
+    assert.deepEqual(result.state.prune.messages!.activeBlockIds, [1])
+    assert.equal(result.state.prune.messages!.blocksById["2"], undefined)
 })

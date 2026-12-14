@@ -46,6 +46,7 @@ import type { PluginConfig } from "../lib/config"
 function buildConfig(overrides: Partial<PluginConfig["compress"]> = {}): PluginConfig {
     return {
         enabled: true,
+        autoUpdate: false,
         debug: false,
         pruneNotification: "off",
         pruneNotificationType: "chat",
@@ -66,6 +67,11 @@ function buildConfig(overrides: Partial<PluginConfig["compress"]> = {}): PluginC
             protectedTools: [],
             protectTags: false,
             protectUserMessages: false,
+            summaryBuffer: false,
+            outOfBand: "off",
+            outOfBandChunkTokens: 1,
+            outOfBandMaxChunks: 1,
+            outOfBandTool: false,
             ...overrides,
         },
         strategies: {

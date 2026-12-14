@@ -517,7 +517,7 @@ test("openPage reports a rejected manual toggle", async () => {
     const { host, shown, reports } = fakeHost({ manualError: new Error("manual failed") })
 
     await openPage("panel", host)
-    shown[0].props.onManual(false)
+    ;(shown[0].props as any).onManual(false)
     await flush()
 
     assert.equal(reports.length, 1)

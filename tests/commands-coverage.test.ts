@@ -123,6 +123,7 @@ function buildConfig(
 ): PluginConfig {
     return {
         enabled: true,
+        autoUpdate: false,
         debug: false,
         pruneNotification: "off",
         pruneNotificationType: "chat",
@@ -155,6 +156,11 @@ function buildConfig(
             protectedTools: ["task"],
             protectTags: false,
             protectUserMessages: false,
+            summaryBuffer: false,
+            outOfBand: "off",
+            outOfBandChunkTokens: 1,
+            outOfBandMaxChunks: 1,
+            outOfBandTool: false,
         },
         strategies: {
             deduplication: {
@@ -252,7 +258,6 @@ function errorState(input: any, error: any): Record<string, any> {
 function makeBlock(overrides: Partial<CompressionBlock> & { blockId: number }): CompressionBlock {
     const blockId = overrides.blockId
     return {
-        blockId,
         runId: blockId,
         active: true,
         deactivatedByUser: false,
@@ -276,6 +281,7 @@ function makeBlock(overrides: Partial<CompressionBlock> & { blockId: number }): 
         createdAt: blockId,
         summary: `summary-${blockId}`,
         ...overrides,
+        blockId,
     }
 }
 

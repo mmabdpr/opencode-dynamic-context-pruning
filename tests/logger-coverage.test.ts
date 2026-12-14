@@ -29,7 +29,7 @@ function createHarness(
             mkdirs.push(path)
         },
         writeFile: async (path, data, writeOptions) => {
-            writes.push({ path, data, options: writeOptions })
+            writes.push({ path, data, options: writeOptions as any })
         },
         now: () => new Date("2026-01-02T03:04:05.678Z"),
         captureStack:
@@ -53,7 +53,7 @@ test("logger defaults to production adapters when none are provided", async () =
         existsSync: () => true,
         mkdir: async () => undefined,
         writeFile: async (path, data, options) => {
-            writes.push({ path, data, options })
+            writes.push({ path, data, options: options as any })
         },
         captureStack: () => [
             frame("/repo/lib/logger.ts"),

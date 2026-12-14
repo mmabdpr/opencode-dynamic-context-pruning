@@ -734,9 +734,9 @@ test("loadTarget builds messages, state, and permissions", async () => {
     assert.equal(loaded.session.id, "ses_1")
     assert.equal(loaded.messages.length, 2)
     assert.equal(loaded.messages[0].info.role, "user")
-    assert.equal(loaded.messages[0].parts[0].text, "hello")
+    assert.equal((loaded.messages[0].parts[0] as any).text, "hello")
     assert.equal(loaded.messages[1].info.role, "assistant")
-    assert.equal(loaded.messages[1].parts[1].text, "world")
+    assert.equal((loaded.messages[1].parts[1] as any).text, "world")
     assert.equal(loaded.state.sessionId, "ses_1")
     assert.equal(loaded.state.compressPermission, "ask")
     assert.equal(initialized[2], "ses_1")
@@ -773,7 +773,7 @@ test("loadTarget honors an explicit agent and the assistant fallback", async () 
 test("loadTarget reuses a pre-fetched session", async () => {
     let gets = 0
     const base = sdk({})
-    const client: SdkClient = {
+    const client = {
         v2: {
             session: {
                 get: async () => {
@@ -784,7 +784,7 @@ test("loadTarget reuses a pre-fetched session", async () => {
             },
             agent: base.v2.agent,
         },
-    }
+    } as unknown as SdkClient
     const loaded = await loadTarget({
         sessionID: "ses_1",
         client,

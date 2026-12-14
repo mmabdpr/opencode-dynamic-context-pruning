@@ -19,7 +19,7 @@ const config = {
         deduplication: { enabled: true, protectedTools: [] },
         purgeErrors: { enabled: true, turns: 1, protectedTools: [] },
     },
-} as PluginConfig
+} as unknown as PluginConfig
 
 test("Code Mode protections survive caching, strategy selection, and compression", async () => {
     const state = createSessionState()

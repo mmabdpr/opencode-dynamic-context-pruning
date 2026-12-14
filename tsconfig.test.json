@@ -1,0 +1,12 @@
+{
+    "$schema": "https://json.schemastore.org/tsconfig",
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "noEmit": true,
+        "allowImportingTsExtensions": true,
+        "types": ["node"],
+        "allowJs": true
+    },
+    "include": ["tests/**/*.ts"],
+    "exclude": ["node_modules", "dist", "logs", "tests/logger/dist"]
+}

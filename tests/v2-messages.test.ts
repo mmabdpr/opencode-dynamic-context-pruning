@@ -194,7 +194,7 @@ test("V2 compression keeps results paired when tool call IDs are reused", () => 
     ] as Message[]
     const view = project(native, entries(native), session)
     const outputs = view.messages.flatMap((message) =>
-        message.parts.flatMap((part) => (part.type === "tool" ? [part.state.output] : [])),
+        message.parts.flatMap((part) => (part.type === "tool" ? [(part.state as any).output] : [])),
     )
     assert.deepEqual(outputs, ["one", "two"])
 
@@ -262,9 +262,9 @@ test("V2 history projects assistant tool parts with cloned inputs and outputs", 
     assert.equal(message?.info.id, "msg_assistant_tools")
     assert.equal(message?.info.role, "assistant")
     assert.equal(message?.info.modelID, "test")
-    assert.equal(message?.info.model.variant, "high")
+    assert.equal((message?.info as any).model.variant, "high")
     assert.deepEqual(message?.info.tokens, assistant.tokens)
-    const parts = message!.parts as Array<Record<string, unknown>>
+    const parts = message!.parts as unknown as Array<Record<string, unknown>>
     assert.equal(parts[0]?.type, "step-start")
     assert.equal(parts[1]?.type, "text")
     assert.equal(parts[1]?.text, "Let me check")

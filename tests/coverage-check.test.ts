@@ -17,7 +17,7 @@ import {
 
 const CWD = "/repo"
 
-function metric(covered, total) {
+function metric(covered: number, total: number) {
     return { total, covered, skipped: 0, pct: total === 0 ? 100 : (covered / total) * 100 }
 }
 
@@ -34,11 +34,11 @@ function fileCoverage(overrides = {}) {
     )
 }
 
-function coverageSummary(files) {
+function coverageSummary(files: Record<string, any>) {
     return {
         total: fileCoverage(),
         ...Object.fromEntries(
-            Object.entries(files).map(([file, overrides]) => [
+            Object.entries(files).map(([file, overrides]: [string, any]) => [
                 `${CWD}/${file}`,
                 fileCoverage(overrides),
             ]),
@@ -47,11 +47,11 @@ function coverageSummary(files) {
 }
 
 function capture() {
-    const lines = []
+    const lines: string[] = []
     return {
         lines,
-        log: (line) => lines.push(line),
-        error: (line) => lines.push(line),
+        log: (line: string) => lines.push(line),
+        error: (line: string) => lines.push(line),
     }
 }
 
@@ -118,7 +118,7 @@ test("selectFiles deduplicates, sorts, and records unmatched patterns", () => {
         CWD,
     )
     assert.deepEqual(
-        selected.selected.map((entry) => entry.file),
+        selected.selected.map((entry: any) => entry.file),
         ["lib/auth.ts", "lib/state/state.ts", "lib/state/utils.ts"],
     )
     assert.deepEqual(selected.unmatched, ["lib/missing/**"])
@@ -148,11 +148,11 @@ test("checkCoverage reports every metric below 100 percent", () => {
     const result = checkCoverage(summary, ["lib/state/**"], CWD)
     assert.equal(result.ok, false)
     assert.deepEqual(
-        result.violations.map((violation) => violation.metric),
+        result.violations.map((violation: any) => violation.metric),
         METRICS,
     )
     assert.equal(
-        result.violations.every((violation) => violation.file === "lib/state/state.ts"),
+        result.violations.every((violation: any) => violation.file === "lib/state/state.ts"),
         true,
     )
 })
@@ -229,11 +229,11 @@ test("runCoverageCheck exits 0 and logs a passing report", () => {
     const summary = coverageSummary({ "lib/state/state.ts": {} })
     const exitCode = runCoverageCheck(["lib/state/**"], {
         cwd: CWD,
-        readFile: (path, encoding) => {
+        readFile: ((path: any, encoding: any) => {
             assert.equal(path, `${CWD}/${SUMMARY_PATH}`)
             assert.equal(encoding, "utf8")
             return JSON.stringify(summary)
-        },
+        }) as any,
         log: sink.log,
         error: sink.error,
     })
@@ -247,7 +247,7 @@ test("runCoverageCheck defaults to every file in the summary", () => {
     const summary = coverageSummary({ "lib/auth.ts": {}, "index.ts": {} })
     const exitCode = runCoverageCheck([], {
         cwd: CWD,
-        readFile: () => JSON.stringify(summary),
+        readFile: (() => JSON.stringify(summary)) as any,
         log: sink.log,
         error: sink.error,
     })
@@ -260,7 +260,7 @@ test("runCoverageCheck exits 1 and prints failing rows", () => {
     const summary = coverageSummary({ "lib/state/state.ts": { functions: [1, 2] } })
     const exitCode = runCoverageCheck(["lib/state/**"], {
         cwd: CWD,
-        readFile: () => JSON.stringify(summary),
+        readFile: (() => JSON.stringify(summary)) as any,
         log: sink.log,
         error: sink.error,
     })
@@ -288,7 +288,7 @@ test("runCoverageCheck rejects JSON that is not a summary object", () => {
     const sink = capture()
     const exitCode = runCoverageCheck([], {
         cwd: CWD,
-        readFile: () => "[]",
+        readFile: (() => "[]") as any,
         log: sink.log,
         error: sink.error,
     })
@@ -300,7 +300,7 @@ test("runCoverageCheck rejects invalid JSON", () => {
     const sink = capture()
     const exitCode = runCoverageCheck([], {
         cwd: CWD,
-        readFile: () => "not json",
+        readFile: (() => "not json") as any,
         log: sink.log,
         error: sink.error,
     })
