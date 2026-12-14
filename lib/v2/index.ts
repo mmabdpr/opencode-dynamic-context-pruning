@@ -1658,8 +1658,14 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             storage: oobWriteStorage,
             removeChild: removeOobChild,
             // RPC runs are outside `serial`; the runner's final read and save
-            // join the session's existing critical section so an in-band save
-            // cannot land between them.
+            // and every worker write join the session's existing critical
+            // section so an in-band save cannot land between them. A
+            // main-agent compress tool dispatched while the OOB lock is held
+            // is therefore ordered with the worker apply instead of
+            // interleaving: if it lands first, the worker's revision fence
+            // rejects the stale write; if the worker lands first, the tool
+            // loads the published block. The OOB lock only gates OOB entry
+            // points, so the tool is never refused by it.
             serialize: serial,
         }),
     })
