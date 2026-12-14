@@ -16,8 +16,8 @@ import { StringDecoder } from "node:string_decoder"
 import { setTimeout as delay } from "node:timers/promises"
 import { drainTail, watch } from "../readable.mjs"
 
-async function waitJson(file, ready = () => true) {
-    const deadline = Date.now() + 5000
+async function waitJson(file, ready = () => true, timeout = 5000) {
+    const deadline = Date.now() + timeout
     while (Date.now() < deadline) {
         try {
             const value = JSON.parse(await readFile(file, "utf8"))
@@ -510,4 +510,152 @@ test("drain ends cleanly when a capture is unlinked mid-drain without inventing 
     )
     assert.deepEqual(nothing, [])
     assert.equal(emptyState.offset, 0)
+})
+
+// A capture whose writer appends from inside a read call, so delivery can only
+// come from the drain's own re-read rather than from a test-controlled hook.
+function racingCapture(initial, append) {
+    let zeroByteReads = 0
+    const file = { content: initial }
+    const handle = {
+        async read(buffer, _offset, length, position) {
+            const bytes = Buffer.from(file.content).subarray(position, position + length)
+            bytes.copy(buffer)
+            // The writer posts the bytes into the very read that reports EOF.
+            if (!bytes.length && zeroByteReads++ === 0) file.content += append
+            return { bytesRead: bytes.length }
+        },
+    }
+    return { file, handle }
+}
+
+test("drain re-reads an append that lands inside the zero-byte read at EOF", async () => {
+    const { file, handle } = racingCapture("", "post-append line\n")
+    const state = { offset: 0, decoder: new StringDecoder("utf8") }
+    const delivered = []
+    // No yieldToWrites hook: the append happens underneath handle.read, so the
+    // only way these bytes arrive is the drain's own confirming re-read.
+    await drainTail(
+        join(tmpdir(), "readable-missing", "capture.ws.jsonl"),
+        handle,
+        state,
+        async (text) => delivered.push(...text.split("\n").filter(Boolean)),
+    )
+    assert.deepEqual(delivered, ["post-append line"])
+    assert.equal(state.offset, Buffer.byteLength(file.content))
+})
+
+test("drain loops when the first stat reports growth the confirming read missed", async () => {
+    const { file, handle } = fakeCapture("pre-append line\n")
+    const state = { offset: 0, decoder: new StringDecoder("utf8") }
+    const delivered = []
+    let stats = 0
+    await drainTail(
+        "capture.ws.jsonl",
+        handle,
+        state,
+        async (text) => delivered.push(...text.split("\n").filter(Boolean)),
+        {
+            // The append lands inside the first stat, after the confirming read
+            // already saw EOF; the reported size has grown, so the drain must
+            // loop instead of trusting the read.
+            statFile: async () => {
+                if (stats++ === 0) file.content += "post-append line\n"
+                return { size: Buffer.byteLength(file.content) }
+            },
+        },
+    )
+    assert.deepEqual(delivered, ["pre-append line", "post-append line"])
+    assert.equal(state.offset, Buffer.byteLength(file.content))
+    assert.equal(stats, 2)
+})
+
+test("the confirming read delivers an append that stat still reports as pre-append", async () => {
+    const { file, handle } = fakeCapture("pre-append line\n")
+    const before = Buffer.byteLength(file.content)
+    const state = { offset: 0, decoder: new StringDecoder("utf8") }
+    const delivered = []
+    let appended = false
+    let stats = 0
+    await drainTail(
+        "capture.ws.jsonl",
+        handle,
+        state,
+        async (text) => delivered.push(...text.split("\n").filter(Boolean)),
+        {
+            statFile: async () => ({
+                // The first stat lags the append, so a stat-only drain would
+                // stop here and strand the line the confirming read saw.
+                size: stats++ === 0 ? before : Buffer.byteLength(file.content),
+            }),
+            yieldToWrites: async () => {
+                if (appended) return
+                appended = true
+                file.content += "post-append line\n"
+            },
+        },
+    )
+    assert.deepEqual(delivered, ["pre-append line", "post-append line"])
+    assert.equal(state.offset, Buffer.byteLength(file.content))
+    assert.equal(stats, 1)
+})
+
+test("drain rethrows a non-ENOENT stat failure instead of ending silently", async () => {
+    const state = { offset: 0, decoder: new StringDecoder("utf8") }
+    const denied = () => {
+        const error = new Error("permission denied")
+        error.code = "EACCES"
+        throw error
+    }
+    await assert.rejects(
+        drainTail("capture.ws.jsonl", fakeCapture("").handle, state, async () => {}, {
+            statFile: denied,
+        }),
+        { code: "EACCES" },
+    )
+    assert.equal(state.offset, 0)
+})
+
+test("an unlinked capture ends its drain without a warning and an absent one stays silent", async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "readable-"))
+    const raw = join(root, "raw")
+    const output = join(root, "readable")
+    const folder = join(raw, "ses_test")
+    const gone = () => {
+        const error = new Error("capture removed")
+        error.code = "ENOENT"
+        throw error
+    }
+    const live = await watch(raw, output, { statFile: gone })
+    t.after(async () => {
+        await live.close()
+        await rm(root, { recursive: true, force: true })
+    })
+    await mkdir(folder, { recursive: true })
+    await writeFile(
+        join(folder, "socket.ws.jsonl"),
+        JSON.stringify({
+            type: "ws.frame",
+            direction: "request",
+            sequence: 1,
+            body: { type: "response.create", input: [] },
+        }) + "\n",
+    )
+    const entry = join(output, "ses_test/0001_request_websocket")
+    assert.deepEqual(await waitJson(join(entry, "request.json")), {
+        type: "response.create",
+        input: [],
+    })
+    // The drain ended on ENOENT: no fabricated completion and no warning.
+    await assert.rejects(waitJson(join(entry, "response.json"), () => true, 50))
+    const index = await waitJson(
+        join(output, "index.json"),
+        (index) => index.summary.requests === 1,
+    )
+    assert.deepEqual(index.warnings, [])
+    assert.equal(index.summary.pending, 1)
+    // A capture that never existed publishes nothing, so callers still time out.
+    await assert.rejects(
+        waitJson(join(output, "ses_absent/0001_request_websocket/response.json"), () => true, 50),
+    )
 })

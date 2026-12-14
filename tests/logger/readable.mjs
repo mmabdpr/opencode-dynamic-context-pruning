@@ -269,8 +269,17 @@ export async function drainTail(
     }
 }
 
-/** Watch raw captures, reading appended bytes once and publishing completed responses. */
-export async function watch(directory, destination = join(directory, "readable")) {
+/**
+ * Watch raw captures, reading appended bytes once and publishing completed responses.
+ *
+ * `statFile` is injectable so unit tests can decide when a capture disappears
+ * between an open handle's confirming read and the size check.
+ */
+export async function watch(
+    directory,
+    destination = join(directory, "readable"),
+    { statFile = stat } = {},
+) {
     directory = resolve(directory)
     destination = resolve(destination)
     if (directory === destination)
@@ -349,7 +358,7 @@ export async function watch(directory, destination = join(directory, "readable")
         if (!tails.has(file)) tails.set(file, { offset: 0, decoder: new StringDecoder("utf8") })
         const state = tails.get(file)
         try {
-            await drainTail(file, handle, state, consume)
+            await drainTail(file, handle, state, consume, { statFile })
         } finally {
             await handle.close()
         }
