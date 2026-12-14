@@ -150,7 +150,7 @@ applies to the selected model.
 Model and transport choices persist. An exact version override applies only to that
 launch; otherwise the latest stable release is selected. `--fresh` selects a new
 profile for subsequent launches.
-`--dcp VERSION` uses `@tarquinen/opencode-dcp@VERSION` through OpenCode's npm plugin
+`--dcp VERSION` uses `@mmabdpr/opencode-dcp@VERSION` through OpenCode's npm plugin
 loader instead of building local DCP. It accepts npm versions, tags, and ranges.
 The test logger is still built locally. The DCP choice applies only to that launch;
 omit it or use `--dcp local` to return to the checkout.

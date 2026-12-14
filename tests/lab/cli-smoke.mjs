@@ -18,8 +18,8 @@
  *
  * Exact command (inside the lab image, after installing the packed plugin):
  *   DCP_SMOKE_OPENCODE_BIN=/opt/v2/node_modules/.bin/opencode2 \
- *   DCP_SMOKE_CLI=/lab/plugins/node_modules/@tarquinen/opencode-dcp/dist/cli/main.js \
- *   DCP_SMOKE_PLUGIN=/lab/plugins/node_modules/@tarquinen/opencode-dcp \
+ *   DCP_SMOKE_CLI=/lab/plugins/node_modules/@mmabdpr/opencode-dcp/dist/cli/main.js \
+ *   DCP_SMOKE_PLUGIN=/lab/plugins/node_modules/@mmabdpr/opencode-dcp \
  *   node /test/cli-smoke.mjs
  *
  * The host orchestrator `scripts/lab/cli-smoke.mjs` prepares and runs this

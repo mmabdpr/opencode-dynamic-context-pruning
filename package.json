@@ -1,6 +1,6 @@
 {
     "$schema": "https://json.schemastore.org/package.json",
-    "name": "@tarquinen/opencode-dcp",
+    "name": "@mmabdpr/opencode-dcp",
     "version": "3.2.2",
     "type": "module",
     "workspaces": [
@@ -60,7 +60,7 @@
         "url": "https://github.com/mmabdpr/opencode-dynamic-context-pruning/issues"
     },
     "homepage": "https://github.com/mmabdpr/opencode-dynamic-context-pruning#readme",
-    "author": "tarquinen",
+    "author": "Mohammad Mahdi Abdollahpour <git@mohammadmahdi.com>",
     "license": "AGPL-3.0-or-later",
     "peerDependencies": {
         "@opencode/plugin": ">=2.0.29"

@@ -15,7 +15,7 @@ import path from "node:path"
 import process from "node:process"
 import { fileURLToPath } from "node:url"
 
-const PACKAGE_NAME = "@tarquinen/opencode-dcp"
+const PACKAGE_NAME = "@mmabdpr/opencode-dcp"
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
 function fail(message) {

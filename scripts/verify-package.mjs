@@ -25,6 +25,7 @@ const builtinNames = new Set([
 
 const CLI_BIN_NAME = "dcp-compress"
 const CLI_BIN_TARGET = "./dist/cli/main.js"
+const PACKAGE_NAME = "@mmabdpr/opencode-dcp"
 
 const requiredRepoFiles = [
     "dist/index.js",
@@ -110,6 +111,10 @@ function assertRepoFilesExist() {
 
 function assertPackageJsonShape() {
     const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
+
+    if (pkg.name !== PACKAGE_NAME) {
+        fail(`package.json name must be ${PACKAGE_NAME}, found ${pkg.name ?? "<missing>"}`)
+    }
 
     if (pkg.main !== "./dist/index.js") {
         fail(`package.json main must remain ./dist/index.js, found ${pkg.main ?? "<missing>"}`)
