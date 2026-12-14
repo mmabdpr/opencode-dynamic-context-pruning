@@ -1,84 +1,357 @@
 # opencode-dcp
 
-Dynamic context pruning plugin for OpenCode.
+`@mmabdpr/opencode-dcp` is a standalone, V2-only dynamic context pruning plugin for
+OpenCode. It reduces token usage by pruning stale, duplicate, and errored tool output from
+the context sent to the model, and by letting the model compress closed conversation
+stretches into high-fidelity technical summaries.
 
-[![npm version](https://img.shields.io/npm/v/@mmabdpr/opencode-dcp.svg)](https://www.npmjs.com/package/@mmabdpr/opencode-dcp)
+The plugin provides:
 
-Automatically reduces token usage in OpenCode by managing conversation context.
+- Automatic deduplication and error-purging strategies for tool output.
+- A model-callable `compress` tool with `range` and `message` compression modes, plus
+  context-limit nudges and protected-content controls.
+- `/dcp` and `/dcp-compress` commands, manual mode, and a TUI panel with context and
+  statistics dialogs.
+- Out-of-band compression that runs in fresh child worker sessions through
+  `/dcp-compress --oob`, the optional `compress_oob` tool, the `dcp.compress` plugin RPC,
+  or the standalone `dcp-compress` CLI.
 
-![DCP in action](assets/images/dcp-demo9.png)
+The package is distributed as source checkouts and GitHub release assets. It is not
+published to npm.
+
+## Requirements
+
+- OpenCode V2. The package declares a peer dependency on `@opencode/plugin >= 2.0.29`.
+  Permission mode `ask` also requires OpenCode 2.0.29 or newer.
+- Node.js 22 or newer.
 
 ## Installation
 
-DCP requires Node.js 22 or newer.
+The package is not available through the npm registry. Build it from a local checkout or
+install a prebuilt tarball from the latest GitHub release.
 
-Install from the OpenCode V2 CLI:
-
-```bash
-opencode plugin add @mmabdpr/opencode-dcp@latest
-```
-
-This installs the package and adds it to your global OpenCode config.
-
-## Standalone CLI
-
-The package also ships a `dcp-compress` executable. It is a thin client of the
-plugin's `dcp.compress` RPC: the CLI resolves the server, session, DCP config,
-and target, then asks the running OpenCode server to run the compression inside
-the DCP plugin process. It does not start its own worker, session state, or
-lock, so the plugin remains the single authority for a session. The usage banner
-inside `--help` uses the shorter `dcp` name.
-
-The OpenCode server that owns the target session must have the DCP plugin
-loaded. The CLI does not create an OpenCode session; it operates on an existing
-one.
-
-### Install
+### Build from a checkout
 
 ```bash
-npm install -g @mmabdpr/opencode-dcp
-dcp-compress --help
+git clone https://github.com/mmabdpr/opencode-dynamic-context-pruning.git
+cd opencode-dynamic-context-pruning
+npm ci --legacy-peer-deps
+npm run build
 ```
 
-Or run the packaged bin without a global install:
+`--legacy-peer-deps` is required to install against the OpenTUI peer versions used by the
+V2 host. The build produces `dist/index.js` (the V2 plugin entry), `dist/tui.js` (the TUI
+entry), and `dist/cli/main.js` (the `dcp-compress` executable), together with their
+declaration files.
+
+### Point OpenCode at the checkout
+
+Add the checkout's absolute path to the `plugins` list in your OpenCode V2 configuration
+(`opencode.jsonc`):
+
+```jsonc
+{
+    "$schema": "https://opencode.ai/config.json",
+    "plugins": [
+        {
+            "package": "/absolute/path/to/opencode-dynamic-context-pruning",
+        },
+    ],
+    "permissions": [
+        {
+            "action": "compress",
+            "resource": "*",
+            "effect": "allow",
+        },
+    ],
+}
+```
+
+The `permissions` entry allows the `compress` tool; adjust it to fit your policy.
+
+### Install into the global plugin directory
+
+OpenCode V2 auto-discovers plugins placed in the standard global plugin directory. After
+building, copy the package files there:
 
 ```bash
-npm exec --package @mmabdpr/opencode-dcp -- dcp-compress --help
+mkdir -p ~/.config/opencode/plugins/opencode-dcp
+cp package.json README.md LICENSE ~/.config/opencode/plugins/opencode-dcp/
+cp -R dist ~/.config/opencode/plugins/opencode-dcp/
+cd ~/.config/opencode/plugins/opencode-dcp
+npm install --omit=dev --legacy-peer-deps
 ```
 
-`--help` and `--version` do not read DCP config, discover a server, or touch
-session state, so they work from a clean environment.
+The directory should contain `package.json`, `dist/`, `README.md`, `LICENSE`, and the
+installed production dependencies in `node_modules/`. The build externalizes the package's
+runtime dependencies (`zod`, `@opentui/core`, `@opentui/solid`, `solid-js`,
+`@anthropic-ai/tokenizer`, `@opencode-ai/sdk`, and `jsonc-parser`), so
+`npm install --omit=dev --legacy-peer-deps` must be run in the directory that contains
+`package.json`. `--omit=dev` skips dev tooling, and `--legacy-peer-deps` avoids resolving
+the `@opencode/plugin` peer dependency because OpenCode supplies that peer itself; do not
+install `@opencode/plugin` manually.
+
+### Install from a GitHub release
+
+Each GitHub release provides a `mmabdpr-opencode-dcp-<version>.tgz` tarball asset built with
+`npm pack`. Download that asset and extract it into
+`~/.config/opencode/plugins/opencode-dcp/`, then install its runtime dependencies there:
+
+```bash
+mkdir -p ~/.config/opencode/plugins/opencode-dcp
+tar -xzf mmabdpr-opencode-dcp-<version>.tgz \
+    -C ~/.config/opencode/plugins/opencode-dcp --strip-components=1
+cd ~/.config/opencode/plugins/opencode-dcp
+npm install --omit=dev --legacy-peer-deps
+```
+
+The tarball stores `package.json`, `dist/`, `README.md`, and `LICENSE` under a top-level
+`package/` directory, so `--strip-components=1` places them directly inside the plugin
+directory. As with the checkout route, `npm install --omit=dev --legacy-peer-deps` installs
+the plugin's runtime dependencies while leaving the host-supplied `@opencode/plugin` peer
+to OpenCode.
+
+Restart OpenCode after installing or changing configuration. Try `/dcp` to open the panel.
+
+## Configuration
+
+DCP reads its own JSON-with-comments configuration files, searched and merged in this
+order:
+
+1. Global: `$XDG_CONFIG_HOME/opencode/dcp.jsonc` (or `dcp.json`), defaulting to
+   `~/.config/opencode/dcp.jsonc`
+2. Config directory: `$OPENCODE_CONFIG_DIR/dcp.jsonc` (or `dcp.json`) when
+   `OPENCODE_CONFIG_DIR` is set
+3. Project: `.opencode/dcp.jsonc` (or `dcp.json`) in the nearest `.opencode` directory
+   found from the session directory upward
+
+Later layers override earlier ones. Scalar values override, `protectedTools` and
+`protectedFilePatterns` arrays are combined with earlier layers, and
+`modelMaxLimits`/`modelMinLimits` maps replace the earlier map when provided. On first run, DCP creates
+`~/.config/opencode/dcp.jsonc` with a `$schema` reference. Unknown keys and type errors
+are reported with a warning toast. Restart OpenCode after editing config files.
+
+### Top-level options
+
+| Key                              | Default      | Values / description                                                                |
+| -------------------------------- | ------------ | ----------------------------------------------------------------------------------- |
+| `enabled`                        | `true`       | Enable the plugin. When `false`, DCP registers no tools, commands, or TUI entry.    |
+| `autoUpdate`                     | `true`       | Accepted for config compatibility; this standalone build has no remote update step. |
+| `debug`                          | `false`      | Write debug logs, context dumps, and request details under the DCP log directory.   |
+| `pruneNotification`              | `"detailed"` | `"off"`, `"minimal"`, or `"detailed"` notification level.                           |
+| `pruneNotificationType`          | `"chat"`     | `"chat"` (conversation message) or `"toast"` (system toast).                        |
+| `protectedFilePatterns`          | `[]`         | Glob patterns for file paths protected from pruning and preserved in summaries.     |
+| `commands.enabled`               | `true`       | Register `/dcp` and `/dcp-compress` and the TUI palette entry.                      |
+| `commands.protectedTools`        | defaults     | Tool names or wildcard patterns protected from `/dcp sweep`.                        |
+| `manualMode.enabled`             | `false`      | Start new sessions in manual mode; tools run only via explicit DCP commands.        |
+| `manualMode.automaticStrategies` | `true`       | Keep deduplication and error purging active while manual mode is on.                |
+| `turnProtection.enabled`         | `false`      | Protect recent turns from pruning.                                                  |
+| `turnProtection.turns`           | `4`          | Number of recent turns to protect (must be at least 1).                             |
+| `experimental.allowSubAgents`    | `false`      | Allow DCP processing and out-of-band compression in subagent sessions.              |
+| `experimental.customPrompts`     | `false`      | Enable user-editable prompt overrides under `dcp-prompts` directories.              |
+
+`commands.protectedTools` defaults to `task`, `skill`, `todowrite`, `todoread`,
+`compress`, `batch`, `plan_enter`, `plan_exit`, `write`, and `edit`. All `protectedTools`
+arrays support `*` and `?` wildcards, and the V2 runtime also adds the aliases `subagent`
+for `task`, `shell` for `bash`, and `patch` for `apply_patch` to each list.
+
+### `compress`
+
+| Key                       | Default       | Description                                                                                                                   |
+| ------------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `mode`                    | `"range"`     | `"range"` compresses contiguous spans into block summaries; `"message"` compresses individual raw messages.                   |
+| `permission`              | `"allow"`     | `"allow"`, `"ask"`, or `"deny"`. `deny` prevents the `compress` tool from being registered.                                   |
+| `showCompression`         | `false`       | Include compression summaries in notifications.                                                                               |
+| `summaryBuffer`           | `true`        | Active summary tokens extend the effective `maxContextLimit` used for context-limit nudges.                                   |
+| `maxContextLimit`         | `100000`      | Soft upper threshold; above it DCP sends strong compression nudges. Accepts a number or a percentage like `"80%"`.            |
+| `minContextLimit`         | `50000`       | Soft lower threshold for turn/iteration reminders. Accepts a number or a percentage.                                          |
+| `modelMaxLimits`          | unset         | Per-model overrides for `maxContextLimit`, keyed by exact `provider/model`. Accepts numbers or percentages.                   |
+| `modelMinLimits`          | unset         | Per-model overrides for `minContextLimit`, keyed by exact `provider/model`. Accepts numbers or percentages.                   |
+| `nudgeFrequency`          | `5`           | How often the context-limit nudge fires above `maxContextLimit` (`1` = every fetch).                                          |
+| `iterationNudgeThreshold` | `15`          | Messages to wait after a user message before adding compression reminders.                                                    |
+| `nudgeForce`              | `"soft"`      | `"strong"` or `"soft"`; controls how likely compression is after user messages.                                               |
+| `protectedTools`          | defaults      | Tool names or wildcard patterns whose completed outputs are appended to compression summaries.                                |
+| `protectTags`             | `false`       | Preserve text wrapped in `<protect>...</protect>` when compressed.                                                            |
+| `protectUserMessages`     | `false`       | Keep user messages verbatim during compression.                                                                               |
+| `outOfBand`               | `"ask"`       | Out-of-band mode: `"off"`, `"ask"`, `"allow"`, or `"always"`. See below.                                                      |
+| `outOfBandChunkTokens`    | `200000`      | Suggested token size of candidate ranges shown to a worker, capped by the model limit (positive integer).                     |
+| `outOfBandMaxChunks`      | `40`          | Global maximum successful compression writes across fresh worker rounds (positive integer; each round is capped at 4 writes). |
+| `outOfBandAgent`          | session agent | Optional agent name for each fresh out-of-band worker.                                                                        |
+| `outOfBandTool`           | `false`       | Expose the model-callable `compress_oob` tool.                                                                                |
+
+`compress.protectedTools` defaults to `task`, `skill`, `todowrite`, and `todoread`.
+
+Out-of-band modes:
+
+- `"ask"` (default): when the live context exceeds 90% of the model limit, DCP warns and
+  suggests `/dcp-compress --oob` instead of starting a run automatically.
+- `"allow"`: runs out-of-band automatically when the live context exceeds 90% of the model
+  limit.
+- `"always"`: uses out-of-band compression for every compress command.
+- `"off"`: keeps normal in-session compression even over the model limit.
+
+An explicit `--oob` (or `--out-of-band`) flag on `/dcp-compress` forces an out-of-band run in
+any mode. Out-of-band runs require `compress.permission` to resolve to `"allow"` and
+`compress.mode` to be `"range"`.
+
+Setting `compress.outOfBandTool` to `true` registers `compress_oob` for the model. The tool
+takes an optional free-form `instruction` passed to each worker; omitting it uses the
+plugin's standard instruction. It runs only when the effective compress permission is
+`allow` and `outOfBand` is `allow` or `always`. With `ask` it returns approval instructions
+for `/dcp-compress --oob`; with `off` or with permission other than `allow` it refuses
+without running.
+
+### `strategies`
+
+- `strategies.deduplication.enabled` (default `true`): remove older tool calls that repeat
+  the same tool and arguments, keeping only the most recent output.
+- `strategies.deduplication.protectedTools` (default `[]`): tool names or wildcards excluded
+  from deduplication.
+- `strategies.purgeErrors.enabled` (default `true`): prune inputs from errored tool calls
+  after a configurable number of turns while preserving the error message.
+- `strategies.purgeErrors.turns` (default `4`, minimum `1`): number of turns before errored
+  tool inputs are pruned.
+- `strategies.purgeErrors.protectedTools` (default `[]`): tool names or wildcards excluded
+  from error purging.
+
+### Prompt overrides
+
+With `experimental.customPrompts` enabled, DCP writes its managed default prompts to
+`~/.config/opencode/dcp-prompts/defaults/`, together with a `README.md` describing them. Add
+a file with the same name under an overrides directory to customize a prompt:
+
+1. `.opencode/dcp-prompts/overrides/` (project)
+2. `$OPENCODE_CONFIG_DIR/dcp-prompts/overrides/` (config directory)
+3. `~/.config/opencode/dcp-prompts/overrides/` (global)
+
+Editable prompts are `system`, `compress-range`, `compress-message`, `context-limit-nudge`,
+`turn-nudge`, and `iteration-nudge`. Delete an override file to restore the default.
+
+## Commands and permissions
+
+When `commands.enabled` is `true`, DCP registers two slash commands:
+
+- `/dcp` — in the TUI with no arguments, opens the DCP panel with Context, Stats, and
+  manual-mode controls. With arguments, forwards to the server command.
+- `/dcp-compress [focus]` — asks the model to run one compression pass, following the
+  active `compress.mode`. Optional focus text directs what to compress.
+
+Server-side `/dcp` subcommands:
+
+- `/dcp context` — show the token usage breakdown for the current session.
+- `/dcp stats` — show DCP pruning statistics.
+- `/dcp manual [on|off]` — toggle or set manual mode.
+- `/dcp sweep [count]` — prune tool output since the previous user message, or the last
+  `count` tools, respecting `commands.protectedTools` and `protectedFilePatterns`.
+- `/dcp compress [focus]` — trigger compression.
+- `/dcp decompress <n>` — restore a selected compression.
+- `/dcp recompress <n>` — re-apply a user-decompressed compression.
+- `/dcp help` — show available commands.
+
+`/dcp-compress --oob [instruction]` (alias `--out-of-band`) starts autonomous out-of-band
+compression. The plugin launches fresh child worker sessions that see the target session
+only through bounded `dcp_oob_*` tools, follow your instruction verbatim, and end each round
+with `DCP-OOB: DONE` or `DCP-OOB: CONTINUE`. The plugin starts another fresh worker when
+asked or when a worker exhausts its per-round write budget after making progress. Only one
+out-of-band run may be active per session; duplicate requests are rejected while a worker
+is running, and an identical request is briefly ignored after a completed run. Workers are
+isolated child sessions and never send the target session's oversized context to the model.
+
+### Permission modes
+
+`compress.permission` controls the `compress` tool and compression commands:
+
+- `allow` (default): the tool is registered and runs without prompting. Out-of-band runs
+  are permitted when `outOfBand` is `allow` or `always`.
+- `ask`: the tool prompts through OpenCode's permission API (`compress` / `*`) before
+  compressing. If the host does not provide `permission.assert` (OpenCode older than
+  2.0.29), compression is refused. Out-of-band commands still require `allow`.
+- `deny`: the `compress` tool is not registered, and server-side `/dcp`/`/dcp-compress`
+  commands do nothing.
+
+OpenCode's own permission rules can tighten the effective permission further: a matching
+`compress` rule for the active agent or session with effect `ask` or `deny` downgrades the
+resolved permission, and `compress.permission: "deny"` always wins. Subagent sessions are
+refused unless `experimental.allowSubAgents` is enabled.
+
+## TUI panel
+
+The package's `./tui` entry registers the `DCP` command in the TUI command palette and as
+the `/dcp` slash command. With no arguments it opens an xlarge dialog showing:
+
+- Status/error views when no session is open or the plugin RPC fails.
+- A panel with manual-mode toggle, compress eligibility, version and commit information, and
+  navigation to Context and Stats pages.
+- Context: token breakdown for the current session.
+- Stats: DCP pruning statistics.
+
+The TUI entry registers nothing when `enabled` or `commands.enabled` is `false`.
+
+## Standalone CLI (`dcp-compress`)
+
+The built package ships a `dcp-compress` executable (`package.json` maps the
+`dcp-compress` bin to `dist/cli/main.js`). It is a thin client of the plugin's
+`dcp.compress` RPC: the CLI resolves the OpenCode server, target session, DCP config, and
+target, then asks the running OpenCode server to run compression inside the DCP plugin
+process. It never starts its own worker, session state, or lock. The OpenCode server that
+owns the target session must have DCP loaded; the CLI operates on an existing session and
+does not create one. The usage banner inside `--help` uses the shorter `dcp` name.
+
+There are no subcommands; the CLI takes one session ID and options.
+
+### Invocation from the built package
+
+From the checkout after `npm ci --legacy-peer-deps && npm run build`:
+
+```bash
+node dist/cli/main.js --help
+node dist/cli/main.js --version
+node dist/cli/main.js <session-id> --dry-run
+```
+
+The build script marks `dist/cli/main.js` executable and it begins with a Node shebang, so
+you can also invoke it directly or expose the package's `dcp-compress` bin on your `PATH`
+(symlink or wrapper). Run it from a directory with the package's dependencies installed
+(the checkout after `npm ci`, or an installed plugin directory with its dependencies).
+
+`--help` and `--version` do not read DCP config, discover a server, or touch session state.
+Options accept both `--flag value` and `--flag=value`; `--` ends option parsing.
 
 ### Usage
 
-```bash
+```text
 dcp-compress <session-id> [options]
 ```
 
-Options:
-
-- `--instruction <text>` — focus text passed to the compression agent. When
-  omitted, the plugin's standard out-of-band instruction is used.
-- `--json` — print machine-readable JSON on stdout and errors on stderr.
-- `--server <url>` — override server discovery.
-- `--directory <path>` — directory used to resolve the DCP config. Defaults to
-  the session's directory.
-- `--timeout-minutes <n>` — overall deadline for the plugin run (default 30,
-  capped at the Node timer limit).
-- `--dry-run` — resolve config and target, print the plan, and change nothing.
-  No RPC run and no state writes.
-- `--verbose` — stream plugin progress to stderr.
-- `-h`, `--help` — show usage.
-- `--version` — show the CLI version.
+| Option                  | Description                                                                                    |
+| ----------------------- | ---------------------------------------------------------------------------------------------- |
+| `--instruction <text>`  | Instruction for the compression agent. Default: the plugin's standard out-of-band instruction. |
+| `--json`                | Print machine-readable JSON on stdout and JSON errors on stderr.                               |
+| `--server <url>`        | OpenCode server URL; overrides environment and discovery.                                      |
+| `--directory <path>`    | Directory used to resolve the DCP config. Defaults to the session's directory.                 |
+| `--timeout-minutes <n>` | Overall deadline in minutes (default `30`, maximum `35791`; the plugin enforces the deadline). |
+| `--dry-run`             | Resolve config and target, print the plan, and change nothing. No RPC run and no state writes. |
+| `--verbose`             | Stream plugin progress to stderr.                                                              |
+| `-h`, `--help`          | Show usage.                                                                                    |
+| `--version`             | Show the CLI version.                                                                          |
 
 Examples:
 
 ```bash
-dcp-compress ses_abc123 --dry-run
-dcp-compress ses_abc123 --instruction "Compress the completed migration work"
-dcp-compress ses_abc123 --json --timeout-minutes 10
-dcp-compress ses_abc123 --verbose
+node dist/cli/main.js ses_abc123 --dry-run
+node dist/cli/main.js ses_abc123 --instruction "Compress the completed refactor work"
+node dist/cli/main.js ses_abc123 --json --timeout-minutes 10
+node dist/cli/main.js ses_abc123 --verbose
 ```
+
+Replace `node dist/cli/main.js` with `dcp-compress` if the bin is on your `PATH`.
+
+A dry run prints the resolved session, agent, directory, message count, projected context
+tokens, compress permission, timeout, and instruction; with `--json` it prints those fields
+with `dryRun: true`. A live run prints context before/after tokens, blocks, rounds, write
+count, run ID, and elapsed time; `--json` also includes `blocksBefore`, `childSessionID`,
+and `chunks`. If DCP is disabled for the project, or no compressible messages exist, the
+CLI reports a no-target no-op and exits `0`.
 
 ### Server discovery and authentication
 
@@ -89,293 +362,116 @@ Discovery precedence, highest first:
 3. `$XDG_STATE_HOME/opencode/service.json` (default:
    `~/.local/state/opencode/service.json`)
 
-Authentication uses HTTP Basic with `OPENCODE_SERVER_USERNAME` (default
-`opencode`) and `OPENCODE_SERVER_PASSWORD`. A locally discovered service may
-provide its own password in `service.json`. Credentials are never printed.
-An explicit URL or environment URL only uses a password from the environment,
-so a discovered local password is never sent to an arbitrary host.
+A locally discovered service registration is health-checked before use. Authentication
+uses HTTP Basic with `OPENCODE_SERVER_USERNAME` (default `opencode`) and
+`OPENCODE_SERVER_PASSWORD`. A discovered local service may provide its own password in
+`service.json`; explicit `--server` and environment URLs only take a password from the
+environment, so a discovered local password is never sent to an arbitrary host. Credentials
+are never printed.
 
 ### Exit codes
 
-| Code | Meaning                                                              |
-| ---- | -------------------------------------------------------------------- |
-| `0`  | Success, including a legitimate no-target no-op and a dry run.       |
-| `2`  | Partial: the write budget was exhausted or a round made no progress. |
-| `3`  | Timeout: the plugin's deadline was reached.                          |
-| `4`  | Usage, config, permission, discovery, or RPC/run failure.            |
-| `5`  | Another out-of-band compression already holds this session's lock.   |
+| Code | Meaning                                                                         |
+| ---- | ------------------------------------------------------------------------------- |
+| `0`  | Completed, including a legitimate no-target no-op, a dry run, help, or version. |
+| `2`  | Partial: the write budget was exhausted or a round made no progress.            |
+| `3`  | Timeout: the plugin's deadline was reached.                                     |
+| `4`  | Usage, config, permission, discovery, or runtime/RPC failure.                   |
+| `5`  | Another out-of-band compression already holds this session's lock.              |
+
+A live run requires the target session's effective compress permission to be `allow`; if it
+is `ask` or `deny`, the CLI reports `permission-denied` and exits `4` without prompting.
+With `--json`, errors are emitted on stderr as JSON objects.
 
 ### One run per session
 
-At most one out-of-band compression may be active for a session. The plugin
-holds the per-session, cross-process lock for the whole run, and the CLI never
-creates a second lock or queues a request. A second CLI invocation returns exit
-code `5` immediately with a generic already-running message; the CLI does not
-receive or print the lock path. Only the plugin acquires and releases the lock;
-a crashed run can leave one behind. Recovery is manual: confirm that no
-compression is running for that session, then delete
-`<data dir>/opencode/storage/plugin/dcp/locks/<session>.lock` (for example
-`~/.local/share/opencode/...` on Linux) and retry.
+At most one out-of-band compression may be active for a session. The plugin holds a
+per-session, cross-process lock for the whole run, and the CLI never creates a second lock
+or queues a request. A second invocation returns exit code `5` immediately with a generic
+already-running message. The lock is owner-only: if a lock file already exists, the plugin
+fails closed instead of taking it over, so a crashed run can leave one behind. Recovery is
+manual: confirm that no compression is running for that session, then delete
+`$XDG_DATA_HOME/opencode/storage/plugin/dcp/locks/<encoded-session-id>.lock` (default:
+`~/.local/share/opencode/storage/plugin/dcp/locks/<encoded-session-id>.lock`) and retry.
 
-## How It Works
+## Plugin RPC
 
-DCP reduces context size through a compress tool and automatic cleanup. Your session history is never modified — DCP replaces pruned content with placeholders before sending requests to your LLM.
+The V2 plugin registers the `dcp` RPC domain with `status`, `snapshot`, `manual`, and
+`compress` methods. `dcp.compress` runs out-of-band compression inside the plugin process,
+so workers share the plugin's runtime and per-session lock.
 
-### Compress
+Request fields for `dcp.compress`:
 
-Compress is a tool exposed to your model that replaces closed, stale conversation content with high-fidelity technical summaries. You can think of this as a much smarter version of Opencode's compaction process. Instead of triggering statically when your session reaches its maximum context and on the entire coding session, Compress allows the model to pick when to activate based on task completion, and to only compress the specific messages that are no longer needed verbatim.
+- `sessionID` (required) — target session.
+- `instruction` (optional) — free-form instruction passed to each worker; omitted or blank
+  uses the plugin's standard instruction.
+- `timeoutMinutes` (optional) — one monotonic deadline for the whole request. Non-positive
+  or non-finite values fall back to 30 minutes; larger values are clamped to the Node timer
+  limit (35,791 minutes).
+- `dryRun` (optional) — when `true`, resolve the target and return a plan without acquiring
+  the lock, starting a worker, or persisting anything.
 
-DCP supports two compression modes:
+A dry run returns `{ sessionID, dryRun: true, plan }` where `plan` contains `sessionID`,
+`instruction`, `timeoutMinutes`, `permission`, and `before`. A live run requires effective
+permission `allow`; `ask` and `deny` return the `permissionDenied` error. Subagent targets
+are refused unless `experimental.allowSubAgents` is enabled, and targets outside the
+plugin's directory are refused before any lock or worker starts. A second concurrent run
+returns `alreadyRunning` immediately and is never queued.
 
-- `range` mode compresses contiguous spans of conversation into one or more summaries.
-- `message` mode (experimental) compresses individual raw messages independently, letting the model manage context much more surgically.
+A live run returns `{ sessionID, dryRun: false, stopped, chunks, rounds, before, after,
+blocks, blocksBefore, runId, childSessionID }`, where `stopped` is one of `completed`,
+`timeout`, `budget`, `no-progress`, or `failed`. A timeout returns a partial result with
+`stopped: "timeout"` and the last verified numbers. Failures are reported as the
+`runFailed` error. Typed errors are `alreadyRunning`, `permissionDenied`, and `runFailed`.
 
-In `range` mode, when a new compression overlaps an earlier one, the earlier summary is nested inside the new one so information is preserved through layers of compression rather than diluted away. In both modes, protected tool outputs (such as subagents and skills) and protected file patterns are kept in compression summaries, ensuring that the most important information is never lost. You can also enable `protectUserMessages` to preserve your messages verbatim during compression, though note that large prompts (e.g. copy-pasting log files in the prompt) will then never be compressed away.
+Progress events (`compressProgress`, `compressRound`, `compressResult`, `compressError`)
+are advisory and delivered over the RPC transport; the direct result or typed error is
+authoritative.
 
-### Deduplication
+## Impact on prompt caching
 
-Identifies repeated tool calls (same tool, same arguments) and keeps only the most recent output. Recalculated when the compress tool runs, so prompt cache is only impacted alongside compression.
+LLM providers cache prompts by exact prefix. When DCP prunes or compresses content, it
+changes messages and invalidates cached prefixes from that point forward. Pruning reduces
+context size but can increase cache misses, so the balance depends on your conversation,
+compression frequency, and provider pricing. Request-based billing and providers that
+charge cached and uncached tokens at the same rate are unaffected by cache misses.
 
-### Purge Errors
+## Development
 
-Prunes inputs from errored tool calls after a configurable number of turns. Error messages are preserved; only the potentially large input content is removed. Recalculated on compress tool use.
-
-## Configuration
-
-DCP uses its own config file, searched in order:
-
-1. Global: `~/.config/opencode/dcp.jsonc` (or `dcp.json`), created automatically on first run
-2. Custom config directory: `$OPENCODE_CONFIG_DIR/dcp.jsonc` (or `dcp.json`), if `OPENCODE_CONFIG_DIR` is set
-3. Project: `.opencode/dcp.jsonc` (or `dcp.json`) in your project's `.opencode` directory
-
-Each level overrides the previous, so project settings take priority over global. Restart OpenCode after making config changes.
-
-> [!NOTE]
-> If your model has a smaller context window, lower `compress.minContextLimit` and `compress.maxContextLimit` in your configuration to match the available context.
-
-> [!IMPORTANT]
-> Defaults are applied automatically. Expand this if you want to review or override settings.
-
-<details>
-<summary><strong>Default Configuration</strong> (click to expand)</summary>
-
-```jsonc
-{
-    "$schema": "https://raw.githubusercontent.com/mmabdpr/opencode-dynamic-context-pruning/main/dcp.schema.json",
-    // Enable or disable the plugin
-    "enabled": true,
-    // Automatically update npm-installed DCP when a newer npm latest is available.
-    // Version-locked plugin specs are not updated.
-    "autoUpdate": true,
-    // Enable debug logging to ~/.config/opencode/logs/dcp/
-    "debug": false,
-    // Notification display: "off", "minimal", or "detailed"
-    "pruneNotification": "detailed",
-    // Notification type: "chat" (in-conversation) or "toast" (system toast)
-    "pruneNotificationType": "chat",
-    // Slash commands configuration
-    "commands": {
-        "enabled": true,
-        // Additional tools to protect from pruning via commands (e.g., /dcp sweep)
-        "protectedTools": [],
-    },
-    // Manual mode: disables autonomous context management,
-    // tools only run when explicitly triggered via /dcp commands
-    "manualMode": {
-        "enabled": false,
-        // When true, automatic cleanup (deduplication, purgeErrors)
-        // still runs even in manual mode
-        "automaticStrategies": true,
-    },
-    // Protect from pruning for <turns> message turns past tool invocation
-    "turnProtection": {
-        "enabled": false,
-        "turns": 4,
-    },
-    // Experimental settings
-    "experimental": {
-        // Allow DCP processing in subagent sessions
-        "allowSubAgents": false,
-        // Enable user-editable prompt overrides under dcp-prompts directories
-        // When false (default), prompt override files/directories are ignored
-        "customPrompts": false,
-    },
-    // Protect file operations from pruning via glob patterns
-    // Patterns match tool parameters.filePath (e.g. read/write/edit)
-    "protectedFilePatterns": [],
-    // Unified context compression tool and behavior settings
-    "compress": {
-        // Compression mode: "range" (compress spans into block summaries)
-        // or experimental "message" (compress individual raw messages)
-        "mode": "range",
-        // Permission mode: "allow" (no prompt), "ask" (prompt), "deny" (tool not registered)
-        "permission": "allow",
-        // Show compression content in a chat notification
-        "showCompression": false,
-        // Let active summary tokens extend the effective maxContextLimit
-        "summaryBuffer": true,
-        // Soft upper threshold: above this, DCP keeps injecting strong
-        // compression nudges (based on nudgeFrequency), so compression is
-        // much more likely. Accepts: number or "X%" of model context window.
-        "maxContextLimit": 100000,
-        // Soft lower threshold for reminder nudges: below this, turn/iteration
-        // reminders are off (compression less likely). At/above this, reminders
-        // are on. Accepts: number or "X%" of model context window.
-        "minContextLimit": 50000,
-        // Optional per-model override for maxContextLimit by providerID/modelID.
-        // If present, this wins over the global maxContextLimit.
-        // Accepts: number or "X%".
-        // Example:
-        // "modelMaxLimits": {
-        //     "provider/model": "80%"
-        // },
-        // Optional per-model override for minContextLimit.
-        // If present, this wins over the global minContextLimit.
-        // "modelMinLimits": {
-        //     "provider/model": "25%"
-        // },
-        // How often the context-limit nudge fires (1 = every fetch, 5 = every 5th)
-        "nudgeFrequency": 5,
-        // Start adding compression reminders after this many
-        // messages have happened since the last user message
-        "iterationNudgeThreshold": 15,
-        // Controls how likely compression is after user messages
-        // ("strong" = more likely, "soft" = less likely)
-        "nudgeForce": "soft",
-        // Tool names whose completed outputs are appended to the compression
-        "protectedTools": [],
-        // Preserve text wrapped in <protect>...</protect> when compressed
-        "protectTags": false,
-        // Preserve your messages during compression.
-        // Warning: large copy-pasted prompts will never be compressed away
-        "protectUserMessages": false,
-        // Out-of-band compression: "off" | "ask" | "allow" | "always"
-        // "ask" (default) warns when the live context exceeds the model limit
-        // and suggests `/dcp-compress --oob`; "allow" runs it automatically;
-        // "always" uses out-of-band compression for every compress command;
-        // "off" keeps the original in-session compression behavior, even when
-        // over the model limit; `--oob` still forces an out-of-band run.
-        // The child agent follows your instruction; the plugin does not parse
-        // free-form text into a hard-coded target ratio.
-        "outOfBand": "ask",
-        // Suggested token size for candidate ranges shown to the child agent;
-        // capped by the model limit. Smaller ranges mean more tool calls.
-        "outOfBandChunkTokens": 200000,
-        // Global maximum successful compression writes across all fresh worker
-        // rounds. Each round is capped at 4 writes; this is a safety budget, not
-        // a target: the agent decides what and how much to compress, and the
-        // plugin reports when the budget is exhausted.
-        "outOfBandMaxChunks": 40,
-        // Optional agent for each fresh out-of-band compression worker.
-        // Defaults to the session's current agent.
-        // "outOfBandAgent": "build",
-        // Expose the model-callable `compress_oob` tool. When false (default)
-        // the tool is not registered at all. The tool runs OOB only when
-        // `compress.permission` is "allow" and `outOfBand` is "allow" or
-        // "always"; with "ask" it returns approval instructions for
-        // `/dcp-compress --oob`, and with "off" it refuses.
-        "outOfBandTool": false,
-    },
-    // Automatic pruning strategies
-    "strategies": {
-        // Remove duplicate tool calls (same tool with same arguments)
-        "deduplication": {
-            "enabled": true,
-            // Additional tools to protect from pruning
-            "protectedTools": [],
-        },
-        // Prune tool inputs for errored tools after X turns
-        "purgeErrors": {
-            "enabled": true,
-            // Number of turns before errored tool inputs are pruned
-            "turns": 4,
-            // Additional tools to protect from pruning
-            "protectedTools": [],
-        },
-    },
-}
+```bash
+npm ci --legacy-peer-deps
+npm run build
+npm test
+npm run typecheck
+npm run test:coverage:strict
+npm run format:check
+npm run verify:package
 ```
 
-</details>
+- `npm ci --legacy-peer-deps` installs dependencies and the `tests/logger` workspace. The
+  legacy peer flag is required for the OpenTUI versions used by the V2 host.
+- `npm run build` cleans `dist/` and bundles the plugin, TUI, and CLI ESM entries with tsup,
+  then marks `dist/cli/main.js` executable.
+- `npm test` runs the DCP test suite and the request-logger workspace tests.
+- `npm run typecheck` type-checks the shipped source, the test suite, and the logger
+  workspace; `npm run typecheck:tests` checks only tests.
+- `npm run test:coverage` writes coverage reports; `npm run coverage:check -- '<glob>'`
+  gates selected modules; `npm run test:coverage:strict` enforces 100% line, branch,
+  function, and statement coverage per included file. Coverage includes unimported modules
+  via the `--all` setting in `.c8rc.json`; only type-only modules, generated prompt files,
+  and dev-only test/script directories are excluded. CI runs the strict gate on every pull
+  request and on `main`.
+- `npm run format` writes Prettier formatting; `npm run format:check` verifies it.
+- `npm run verify:package` validates the built package contents, exports, declarations,
+  CLI bin shebang and executable bit, and dependency import interop. Run `npm run build`
+  first, or use `npm run check:package`, which runs the build followed by verification.
+- `npm run verify:cold-install` packs the package and smoke-tests installing and loading it
+  in a temporary project. None of these verification commands publishes anything.
 
-### Commands
-
-DCP provides a TUI panel and one prompt-producing slash command:
-
-- `/dcp` — Opens the DCP panel with context, stats, and manual-mode controls.
-- `/dcp-compress [focus]` — Asks the model to run one compression pass. Optional focus text directs what content to compress, following the active `compress.mode`.
-- `/dcp-compress --oob [instruction]` — Starts autonomous out-of-band compression workers in fresh child sessions, so the target session's oversized context is never sent to the model. Each worker sees the target through bounded `dcp_oob_*` tools, receives your free-form instruction verbatim, compresses a bounded amount, and ends with `DCP-OOB: DONE` or `DCP-OOB: CONTINUE`; the plugin starts another fresh worker when asked, or when a worker exhausts its per-round write budget after making progress. The plugin enforces lifecycle, authorization, and resource budgets; it does not parse your instruction into a hard-coded target. Workers are isolated child sessions (not nested task subagents, which would wake and pollute the target). Duplicate compression requests are rejected while a worker is running, and an identical request is ignored briefly after a completed run. `--out-of-band` is an alias.
-
-Forked sessions inherit the parent's compression state when the fork boundary maps cleanly, so a fork does not reload the parent's full uncompressed history.
-
-### Out-of-band compression tool
-
-Setting `compress.outOfBandTool` to `true` exposes `compress_oob` to the model, so it can choose out-of-band compression deliberately even below the 90% automatic threshold. The tool takes an optional free-form `instruction` that is passed verbatim to each worker; when omitted, the plugin's standard out-of-band instruction is used. It reuses the same out-of-band engine and per-session lock as `/dcp-compress --oob` and the `dcp.compress` RPC, so at most one run is active per session and a second call fails immediately instead of queueing. An in-band `compress` call joins the same per-session queue and cannot interleave with the worker. The tool runs only when `compress.permission` is `allow` and `compress.outOfBand` is `allow` or `always`; with `ask` it returns instructions to approve the run via `/dcp-compress --oob`, and with `off` it refuses without running.
-
-### Plugin RPC
-
-The V2 plugin registers the `dcp` RPC domain. In addition to `status`, `snapshot`, and `manual`, it exposes `dcp.compress`, which runs out-of-band compression inside the plugin process. Worker write tools therefore resolve against the same runtime and per-session lock as the V2 plugin tools, instead of a separate CLI process.
-
-Request fields:
-
-- `sessionID` (required) — the target session.
-- `instruction` (optional) — free-form focus text passed to each worker. When omitted or blank, the plugin's standard out-of-band instruction is used.
-- `timeoutMinutes` (optional) — one monotonic deadline for the whole request: target loads, lock acquisition, worker rounds, cleanup, and release. Non-positive or non-finite values fall back to 30 minutes; larger values are clamped to the Node timer limit (35,791 minutes).
-- `dryRun` (optional) — when `true`, resolve the target and return a plan without acquiring the compression lock, starting a worker, or persisting anything.
-
-The effective `compress` permission is resolved from `compress.permission` and the last matching agent/session `compress` rule for the target. A live run requires `allow`; `ask` and `deny` return the `permissionDenied` error, and the RPC never prompts on the caller's behalf. Subagent targets are refused unless `experimental.allowSubAgents` is enabled, and a target outside the plugin's directory is refused before any lock or worker starts. Only one out-of-band run may be active per session: a caller that loses the shared lock gets the `alreadyRunning` error immediately and is never queued. The lock is owner-only: if a lock file already exists, acquisition fails closed and the plugin never takes it over, even when its recorded run looks stale. A crashed run can therefore leave a lock behind. The `alreadyRunning` error is generic and does not include the lock path, so recovery is manual: confirm that no compression is running for that session, then delete `<data dir>/opencode/storage/plugin/dcp/locks/<session>.lock` (for example `~/.local/share/opencode/...` on Linux) and retry.
-
-A dry run returns `{ sessionID, dryRun: true, plan }`, where `plan` is `{ sessionID, instruction, timeoutMinutes, permission, before }`. A live run returns `{ sessionID, dryRun: false, stopped, chunks, rounds, before, after, blocks, blocksBefore, runId, childSessionID }`; `stopped` is one of `completed`, `timeout`, `budget`, `no-progress`, or `failed`. A failed run is reported as the `runFailed` error rather than a success result. When the deadline expires, the call returns a partial result with `stopped: "timeout"` and the last verified context numbers, and performs no handler-side save.
-
-Typed errors are `alreadyRunning`, `permissionDenied`, and `runFailed` (load failure, moved target, publication or persistence failure, or a failed worker run).
-
-Progress is advisory and delivered over the same RPC transport as best-effort events: `compressProgress` (`sessionID`, `phase` — `preparing` or `locked` — and `message`), `compressRound` (`sessionID`, `round`, `runId`, `childSessionID`), `compressResult`, and `compressError` (`sessionID`, `code`, `message`). A rejected, throwing, or never-settling subscriber never delays or fails the run, so callers must treat the direct result or typed error as authoritative. Broadcast results omit the caller's instruction and plan; the dry-run direct response is the only place the resolved plan is returned.
-
-### Prompt Overrides
-
-DCP exposes the following editable prompts:
-
-- `system`
-- `compress-range`
-- `compress-message`
-- `context-limit-nudge`
-- `turn-nudge`
-- `iteration-nudge`
-
-This feature is disabled by default. Set `experimental.customPrompts` to `true` in your DCP config to activate it.
-
-When enabled, managed defaults are written to `~/.config/opencode/dcp-prompts/defaults/` as plain-text prompt files. A single `README.md` in that directory explains each prompt and how to create overrides.
-
-To customize behavior, add a file with the same name under an overrides directory and edit it as plain text.
-
-To reset an override, delete the matching file from your overrides directory.
-
-### Protected Tools
-
-By default, these tools are always protected from pruning:
-`task`, `skill`, `todowrite`, `todoread`, `compress`, `batch`, `plan_enter`, `plan_exit`, `write`, `edit`
-
-The `protectedTools` arrays in `commands` and `strategies` add to this default list.
-
-For the `compress` tool, `compress.protectedTools` ensures specific tool outputs are appended to the compressed summary. By default it includes `task`, `skill`, `todowrite`, and `todoread`.
-
-## Impact on Prompt Caching
-
-LLM providers cache prompts based on exact prefix matching. When DCP prunes content, it changes messages, which invalidates cached prefixes from that point forward.
-
-**Trade-off:** Pruning reduces context size but can increase cache misses. The cost
-balance depends on your conversation, compression frequency, and provider pricing.
-
-**No impact for:**
-
-- **Request-based billing** — Some providers charge per request, not tokens.
-- **Uniform token pricing** — Providers that bill cached and uncached tokens at the same rate.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, local installation,
-and testing with the OpenCode sandbox.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution terms and additional sandbox,
+integration, and lab tooling. The compatibility target is the OpenCode V2 `@opencode/plugin`
+API only; the V2 source entries are `index.ts`, `tui.tsx`, and `lib/v2/`.
 
 ## License
 
-AGPL-3.0-or-later
+AGPL-3.0-or-later. See [LICENSE](LICENSE).
