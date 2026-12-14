@@ -269,6 +269,12 @@ Each level overrides the previous, so project settings take priority over global
         // Optional agent for each fresh out-of-band compression worker.
         // Defaults to the session's current agent.
         // "outOfBandAgent": "build",
+        // Expose the model-callable `compress_oob` tool. When false (default)
+        // the tool is not registered at all. The tool runs OOB only when
+        // `compress.permission` is "allow" and `outOfBand` is "allow" or
+        // "always"; with "ask" it returns approval instructions for
+        // `/dcp-compress --oob`, and with "off" it refuses.
+        "outOfBandTool": false,
     },
     // Automatic pruning strategies
     "strategies": {
@@ -301,6 +307,10 @@ DCP provides a TUI panel and one prompt-producing slash command:
 - `/dcp-compress --oob [instruction]` — Starts autonomous out-of-band compression workers in fresh child sessions, so the target session's oversized context is never sent to the model. Each worker sees the target through bounded `dcp_oob_*` tools, receives your free-form instruction verbatim, compresses a bounded amount, and ends with `DCP-OOB: DONE` or `DCP-OOB: CONTINUE`; the plugin starts another fresh worker when asked, or when a worker exhausts its per-round write budget after making progress. The plugin enforces lifecycle, authorization, and resource budgets; it does not parse your instruction into a hard-coded target. Workers are isolated child sessions (not nested task subagents, which would wake and pollute the target). Duplicate compression requests are rejected while a worker is running, and an identical request is ignored briefly after a completed run. `--out-of-band` is an alias.
 
 Forked sessions inherit the parent's compression state when the fork boundary maps cleanly, so a fork does not reload the parent's full uncompressed history.
+
+### Out-of-band compression tool
+
+Setting `compress.outOfBandTool` to `true` exposes `compress_oob` to the model, so it can choose out-of-band compression deliberately even below the 90% automatic threshold. The tool takes an optional free-form `instruction` that is passed verbatim to each worker; when omitted, the plugin's standard out-of-band instruction is used. It reuses the same out-of-band engine and per-session lock as `/dcp-compress --oob` and the `dcp.compress` RPC, so at most one run is active per session and a second call fails immediately instead of queueing. An in-band `compress` call joins the same per-session queue and cannot interleave with the worker. The tool runs only when `compress.permission` is `allow` and `compress.outOfBand` is `allow` or `always`; with `ask` it returns instructions to approve the run via `/dcp-compress --oob`, and with `off` it refuses without running.
 
 ### Plugin RPC
 

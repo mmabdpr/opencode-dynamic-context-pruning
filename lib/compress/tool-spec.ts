@@ -44,3 +44,24 @@ export interface ToolExecutionContext {
 }
 
 export { z }
+
+/** Model-callable out-of-band compression tool name. */
+export const COMPRESS_OUT_OF_BAND_TOOL_NAME = "compress_oob"
+
+/**
+ * JSON schema for the opt-in `compress_oob` tool. The only argument is an
+ * optional free-form instruction forwarded verbatim to the out-of-band worker.
+ */
+export function createCompressOutOfBandInputSchema(): Record<string, unknown> {
+    return {
+        type: "object",
+        properties: {
+            instruction: {
+                type: "string",
+                description:
+                    "Free-form instruction passed verbatim to each out-of-band compression worker. Omit to use the plugin's standard instruction.",
+            },
+        },
+        additionalProperties: false,
+    }
+}

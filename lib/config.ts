@@ -80,6 +80,7 @@ export interface CompressConfig {
     outOfBandChunkTokens: number
     outOfBandMaxChunks: number
     outOfBandAgent?: string
+    outOfBandTool: boolean
 }
 
 export interface Commands {
@@ -183,6 +184,7 @@ export const VALID_CONFIG_KEYS = new Set([
     "compress.outOfBandChunkTokens",
     "compress.outOfBandMaxChunks",
     "compress.outOfBandAgent",
+    "compress.outOfBandTool",
     "strategies",
     "strategies.deduplication",
     "strategies.deduplication.enabled",
@@ -588,6 +590,17 @@ export function validateConfigTypes(config: Record<string, any>): ValidationErro
                 })
             }
 
+            if (
+                compress.outOfBandTool !== undefined &&
+                typeof compress.outOfBandTool !== "boolean"
+            ) {
+                errors.push({
+                    key: "compress.outOfBandTool",
+                    expected: "boolean",
+                    actual: typeof compress.outOfBandTool,
+                })
+            }
+
             for (const key of ["outOfBandChunkTokens", "outOfBandMaxChunks"] as const) {
                 const value = compress[key]
                 if (
@@ -784,6 +797,7 @@ const defaultConfig: PluginConfig = {
         outOfBand: "ask",
         outOfBandChunkTokens: 200000,
         outOfBandMaxChunks: 40,
+        outOfBandTool: false,
     },
     strategies: {
         deduplication: {
@@ -961,6 +975,7 @@ function mergeCompress(
         outOfBandChunkTokens: override.outOfBandChunkTokens ?? base.outOfBandChunkTokens,
         outOfBandMaxChunks: override.outOfBandMaxChunks ?? base.outOfBandMaxChunks,
         outOfBandAgent: override.outOfBandAgent ?? base.outOfBandAgent,
+        outOfBandTool: override.outOfBandTool ?? base.outOfBandTool,
     }
 }
 

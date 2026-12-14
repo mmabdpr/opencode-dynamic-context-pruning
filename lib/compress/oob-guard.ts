@@ -96,3 +96,70 @@ export function isCompressionCommand(name: string, text: string): boolean {
     if (name !== "dcp") return false
     return text.trim().split(/\s+/)[0]?.toLowerCase() === "compress"
 }
+
+export type AgentOutOfBandMode = "off" | "ask" | "allow" | "always"
+
+export type AgentOutOfBandDecision =
+    | { kind: "run" }
+    | { kind: "refuse"; message: string }
+
+export interface AgentOutOfBandGateInput {
+    /** The config opt-in that controls whether the tool is registered. */
+    enabled: boolean
+    /** Effective `compress` permission for the calling agent/session. */
+    permission: "ask" | "allow" | "deny" | undefined
+    /** Effective `compress.outOfBand` mode. */
+    mode: AgentOutOfBandMode
+    /** Whether the calling agent is a subagent. */
+    subAgent: boolean
+    /** `experimental.allowSubAgents`. */
+    allowSubAgents: boolean
+}
+
+/**
+ * Decide whether the model-callable out-of-band tool may run. The tool is
+ * registered only when it is enabled and config-level permission is not
+ * `deny`, but the effective per-session permission and OOB mode are resolved
+ * at call time, so `ask`/`off` must refuse with an actionable message.
+ */
+export function resolveAgentOutOfBandTool(
+    input: AgentOutOfBandGateInput,
+): AgentOutOfBandDecision {
+    if (!input.enabled) {
+        return {
+            kind: "refuse",
+            message: "Out-of-band compression tool is disabled by configuration.",
+        }
+    }
+    if (input.permission !== "allow") {
+        return {
+            kind: "refuse",
+            message:
+                input.permission === "deny"
+                    ? "Out-of-band compression is denied by configuration."
+                    : "Out-of-band compression needs explicit permission. Ask the user to run `/dcp-compress --oob` to approve a run.",
+        }
+    }
+    if (input.mode === "off") {
+        return {
+            kind: "refuse",
+            message:
+                "Out-of-band compression is turned off. Ask the user to run `/dcp-compress --oob` if they want an out-of-band run.",
+        }
+    }
+    if (input.mode === "ask") {
+        return {
+            kind: "refuse",
+            message:
+                "Out-of-band compression requires user approval. Ask the user to run `/dcp-compress --oob`.",
+        }
+    }
+    if (input.subAgent && !input.allowSubAgents) {
+        return {
+            kind: "refuse",
+            message:
+                "Out-of-band compression is not available for subagent sessions unless `experimental.allowSubAgents` is enabled.",
+        }
+    }
+    return { kind: "run" }
+}

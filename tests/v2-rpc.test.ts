@@ -10046,3 +10046,121 @@ test("an in-band compress call is rejected when the session denies it", async ()
         )
     })
 })
+
+test("the agent OOB tool is absent unless explicitly enabled and permitted", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_agent_oob_registration"
+    const sessions = new Map([
+        [
+            sessionID,
+            {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                location: { directory, workspaceID: "ws-1" },
+                permissions: [],
+            },
+        ],
+    ])
+    async function boot(configIo: MemoryConfig) {
+        const h = pluginHarness({
+            directory,
+            workspaceID: "ws-1",
+            sessions,
+            entries: () => [],
+            config: configIo,
+        })
+        const cleanup = await setup(h.ctx as any, {
+            storage: h.storage,
+            lock: h.lock,
+            config: h.config.options,
+            prompts: h.promptStore,
+            logger: h.logger,
+        })
+        return { h, cleanup }
+    }
+
+    const disabled = await boot(memoryConfig())
+    try {
+        assert.equal(disabled.h.tools.has("compress_oob"), false)
+    } finally {
+        await disabled.cleanup()
+    }
+
+    const deniedConfig = memoryConfig()
+    deniedConfig.files.set(
+        deniedConfig.configPath,
+        JSON.stringify({ compress: { outOfBandTool: true, permission: "deny" } }),
+    )
+    const denied = await boot(deniedConfig)
+    try {
+        assert.equal(
+            denied.h.tools.has("compress_oob"),
+            false,
+            "a config-level deny must not publish the tool",
+        )
+    } finally {
+        await denied.cleanup()
+    }
+})
+
+test("the enabled agent OOB tool registers in V2 and explains approval in ask mode", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_agent_oob_ask"
+    const configIo = memoryConfig()
+    configIo.files.set(
+        configIo.configPath,
+        JSON.stringify({ compress: { outOfBandTool: true, outOfBand: "ask" } }),
+    )
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [],
+                },
+            ],
+        ]),
+        entries: () => [],
+        config: configIo,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const tool = h.tools.get("compress_oob")
+        assert.ok(tool, "the opt-in tool must be registered")
+        assert.equal(tool.input.type, "object")
+        assert.equal(tool.input.additionalProperties, false)
+        assert.equal(tool.input.properties.instruction.type, "string")
+        assert.equal(tool.output.type, "string")
+        assert.equal(typeof tool.execute, "function")
+
+        const result = await tool.execute(
+            { instruction: "focus on tests" },
+            {
+                sessionID,
+                agent: "build",
+                messageID: "msg-1",
+                id: "call-agent-oob",
+                progress: async () => {},
+            },
+        )
+        assert.match(result.output, /requires user approval/)
+        assert.match(result.output, /\/dcp-compress --oob/)
+        assert.equal(h.lockCalls.acquire, 0, "ask mode must not acquire the OOB lock")
+        assert.equal(h.created.length, 0, "ask mode must not create a worker")
+    } finally {
+        await cleanup()
+    }
+})

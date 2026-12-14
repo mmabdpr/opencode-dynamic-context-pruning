@@ -45,6 +45,7 @@ import { history, project } from "./messages"
 import { analyzeContextTokens } from "../commands/context"
 import { buildStatsReport } from "../commands/stats"
 import {
+    createAgentOutOfBandTool,
     createOutOfBandRuntime,
     createOutOfBandTools,
     DCP_NOTICE_PREFIX,
@@ -394,6 +395,14 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     }
     const removeOobChild: RemoveChild = async (sessionID) => {
         await ctx.session.interrupt({ sessionID })
+    }
+    // Shared by every OOB entry point (command, RPC, agent tool) so hook
+    // isolation recognizes a child even before its metadata is visible.
+    const rememberOobChild = (sessionID: string): void => {
+        oobSessions.add(sessionID)
+    }
+    const forgetOobChild = (sessionID: string): void => {
+        oobSessions.delete(sessionID)
     }
 
     async function isOutOfBandSession(sessionID: string): Promise<boolean> {
@@ -1100,6 +1109,17 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             }),
     }
     const oobToolDefinitions = createOutOfBandTools(oobHost)
+    const agentOobTool = createAgentOutOfBandTool({
+        ...oobHost,
+        lock: oobLock,
+        serialize: serial,
+        session: oobSessionApi,
+        directory: ctx.location.directory,
+        removeChild: removeOobChild,
+        onChildSessionCreated: rememberOobChild,
+        onChildSessionRemoved: forgetOobChild,
+        run: runOutOfBandAgent,
+    })
 
     type OobGateAdmission = Extract<OobGateEntry, { ok: true }>
 
@@ -1138,8 +1158,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     sessionID: input.sessionID,
                     directory: ctx.location.directory,
                     instruction: input.instruction,
-                    onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
-                    onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
+                    onChildSessionCreated: rememberOobChild,
+                    onChildSessionRemoved: forgetOobChild,
                     removeChild: removeOobChild,
                     storage: oobWriteStorage,
                     lockHandle: input.lockHandle,
@@ -1219,6 +1239,24 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 options: { codemode: false, permission: "dcp_oob" },
                 execute: (input, context) =>
                     entry.execute(input, {
+                        id: context.id,
+                        sessionID: context.sessionID,
+                        agent: context.agent,
+                        messageID: context.messageID,
+                        progress: context.progress,
+                        ask: async () => {},
+                    }),
+            })
+        }
+        if (config.compress.outOfBandTool && config.compress.permission !== "deny") {
+            editor.add({
+                name: agentOobTool.name,
+                description: agentOobTool.description,
+                input: agentOobTool.input,
+                output: agentOobTool.output,
+                options: { codemode: false, permission: "compress" },
+                execute: (input, context) =>
+                    agentOobTool.execute(input, {
                         id: context.id,
                         sessionID: context.sessionID,
                         agent: context.agent,
@@ -1647,8 +1685,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         loadPlan,
         lock: oobLock,
         emit: (name, data) => emitCompressEvent(name, data),
-        onChildSessionCreated: (childSessionID) => oobSessions.add(childSessionID),
-        onChildSessionRemoved: (childSessionID) => oobSessions.delete(childSessionID),
+        onChildSessionCreated: rememberOobChild,
+        onChildSessionRemoved: forgetOobChild,
         run: createOutOfBandRunAdapter({
             run: runOutOfBandAgent,
             session: oobSessionApi,

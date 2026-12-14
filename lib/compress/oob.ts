@@ -13,6 +13,11 @@ import { history } from "../v2/messages"
 import type { CompressRangeToolArgs } from "./types"
 import type { ToolDescriptor, ToolExecutionContext } from "./tool-spec"
 import {
+    COMPRESS_OUT_OF_BAND_TOOL_NAME,
+    createCompressOutOfBandInputSchema,
+} from "./tool-spec"
+import { resolveAgentOutOfBandTool } from "./oob-guard"
+import {
     allocateBlockId,
     allocateRunId,
     applyCompressionState,
@@ -20,6 +25,7 @@ import {
 } from "./state"
 import {
     createOobSessionLock,
+    isOobLockedError,
     OOB_LOCK_HEARTBEAT_MS,
     type OobLockHandle,
     type OobLockOptions,
@@ -1905,6 +1911,131 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
     }
 
     return [overview, read, compress]
+}
+
+/**
+ * Host seam for the opt-in model-callable OOB tool. Unlike the worker tools,
+ * this entry point starts a run, so every effect—target load, lock, runner,
+ * serialization—is injected.
+ */
+export interface AgentOutOfBandToolHost extends OutOfBandToolHost {
+    /** Shared per-session cross-process lock (R-0003). */
+    lock: OobSessionLock
+    /** The plugin's per-session serial queue, reused for the target load. */
+    serialize: OobSerialize
+    /** Child-session adapter forwarded to the runner. */
+    session: OutOfBandSessionApi
+    directory: string
+    /** The real runner; unit tests inject a fake. */
+    run: (input: OutOfBandAgentInput) => Promise<OutOfBandResult>
+    removeChild?: RemoveChild
+    onChildSessionCreated?: (childSessionID: string) => void
+    onChildSessionRemoved?: (childSessionID: string) => void
+}
+
+/** Descriptor shape accepted by the V2 tool registry. */
+export interface AgentOutOfBandToolDefinition
+    extends ToolDescriptor<Record<string, unknown>, Record<string, unknown>> {
+    readonly output: Record<string, unknown>
+}
+
+/**
+ * Public, secret-free summary of a completed OOB run. Worker reports, child
+ * session IDs, and the instruction stay internal.
+ */
+export function formatAgentOutOfBandResult(result: OutOfBandResult): string {
+    const lines = [
+        "Out-of-band compression finished.",
+        `runId: ${result.runId ?? "unknown"}`,
+        `stopped: ${result.stopped}`,
+        `rounds: ${result.rounds}`,
+        `chunks: ${result.chunks}`,
+        `before: ${result.before}`,
+        `after: ${result.after}`,
+        `blocks: ${result.blocks}`,
+    ]
+    if (result.blocksBefore !== undefined) {
+        lines.push(`blocksBefore: ${result.blocksBefore}`)
+    }
+    return lines.join("\n")
+}
+
+/**
+ * Model-callable out-of-band compression. The tool is registered only when
+ * `compress.outOfBandTool` is enabled, and refuses at call time when the
+ * effective permission or mode forbids a run. It joins the setup's serial
+ * queue for the target load and the same fail-closed per-session lock as every
+ * other OOB entry point; a second call rejects instead of queueing.
+ */
+export function createAgentOutOfBandTool(
+    host: AgentOutOfBandToolHost,
+): AgentOutOfBandToolDefinition {
+    return {
+        name: COMPRESS_OUT_OF_BAND_TOOL_NAME,
+        description:
+            "Run out-of-band compression in fresh child sessions so the target session's oversized context is never sent to the model. Omit instruction to use the plugin's standard instruction.",
+        input: createCompressOutOfBandInputSchema(),
+        output: { type: "string" },
+        async execute(input, toolCtx) {
+            const args = (input ?? {}) as { instruction?: unknown }
+            const instruction =
+                typeof args.instruction === "string" ? args.instruction : undefined
+            const { state, messages } = await host.serialize(toolCtx.sessionID, () =>
+                host.loadTarget(toolCtx.sessionID, { readOnly: true }),
+            )
+            const decision = resolveAgentOutOfBandTool({
+                enabled: host.config.compress.outOfBandTool,
+                permission: state.compressPermission,
+                mode: host.config.compress.outOfBand,
+                subAgent: state.isSubAgent,
+                allowSubAgents: host.config.experimental?.allowSubAgents === true,
+            })
+            if (decision.kind === "refuse") {
+                return { output: decision.message }
+            }
+
+            let lockHandle: OobLockHandle
+            try {
+                lockHandle = await host.lock.tryAcquire(toolCtx.sessionID)
+            } catch (error) {
+                if (isOobLockedError(error)) {
+                    throw new Error(
+                        "An out-of-band compression is already active for this session.",
+                    )
+                }
+                throw error
+            }
+
+            try {
+                const result = await host.run({
+                    session: host.session,
+                    host,
+                    state,
+                    messages,
+                    sessionID: toolCtx.sessionID,
+                    directory: host.directory,
+                    instruction,
+                    removeChild: host.removeChild,
+                    onChildSessionCreated: host.onChildSessionCreated,
+                    onChildSessionRemoved: host.onChildSessionRemoved,
+                    suppressSyntheticNotice: true,
+                    storage: host.storage,
+                    lock: host.lock,
+                    serialize: host.serialize,
+                    lockHandle: {
+                        ...lockHandle,
+                        // The runner releases its handle in its own finally; the
+                        // tool owns the real release so a runner failure cannot
+                        // double-release the cross-process lock.
+                        release: async () => {},
+                    },
+                })
+                return { output: formatAgentOutOfBandResult(result) }
+            } finally {
+                await lockHandle.release()
+            }
+        },
+    }
 }
 
 export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<OutOfBandResult> {
