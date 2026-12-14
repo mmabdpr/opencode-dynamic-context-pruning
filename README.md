@@ -9,6 +9,8 @@ Automatically reduces token usage in OpenCode by managing conversation context.
 
 ## Installation
 
+DCP requires Node.js 22 or newer.
+
 Install from the OpenCode V2 CLI:
 
 ```bash

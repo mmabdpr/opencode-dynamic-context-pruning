@@ -30,27 +30,21 @@ const requiredRepoFiles = [
     "dist/index.js",
     "dist/index.d.ts",
     "dist/cli/main.js",
+    "dist/cli/main.d.ts",
+    "dist/tui.js",
     "dist/tui.d.ts",
-    "tui.tsx",
     "README.md",
     "LICENSE",
 ]
 
-const requiredTarballFiles = [
-    "package.json",
-    "dist/index.js",
-    "dist/index.d.ts",
-    "dist/cli/main.js",
-    "dist/tui.d.ts",
-    "cli/main.ts",
-    "tui.tsx",
-    "README.md",
-    "LICENSE",
-]
+const requiredTarballFiles = ["package.json", ...requiredRepoFiles]
 
 const forbiddenTarballPatterns = [
     /^node_modules\//,
     /^index\.ts$/,
+    /^tui\.tsx$/,
+    /^cli\//,
+    /^lib\//,
     /^tests\//,
     /^scripts\//,
     /^docs\//,
@@ -59,7 +53,14 @@ const forbiddenTarballPatterns = [
     /^\.github\//,
     /^package-lock\.json$/,
     /^tsconfig\.json$/,
+    /^dcp\.schema\.json$/,
 ]
+
+// Shipped runtime must be compiled JavaScript; declarations are the only
+// TypeScript files a published tarball may contain. `files` already limits the
+// tarball to `dist/` plus metadata, so this catches a source file copied in by
+// accident as well as a stale allow-list entry.
+const shippedTypeScriptPattern = /^(?!.*\.d\.ts$).*\.(ts|tsx)$/
 
 const packageInfoCache = new Map()
 
@@ -75,7 +76,7 @@ export const NAMED_IMPORT_ALLOWLIST = new Map([
     ],
 ])
 
-const shippedEntries = ["dist/index.js", "dist/cli/main.js"]
+const shippedEntries = ["dist/index.js", "dist/tui.js", "dist/cli/main.js"]
 
 // Matches `from "<specifier>"`, dynamic `import("<specifier>")`, and bare
 // side-effect `import "<specifier>"` forms, including the minified
@@ -114,6 +115,12 @@ function assertPackageJsonShape() {
         fail(`package.json main must remain ./dist/index.js, found ${pkg.main ?? "<missing>"}`)
     }
 
+    if (pkg.types !== "./dist/index.d.ts") {
+        fail(
+            `package.json types must point at ./dist/index.d.ts, found ${pkg.types ?? "<missing>"}`,
+        )
+    }
+
     if (pkg.bin?.[CLI_BIN_NAME] !== CLI_BIN_TARGET) {
         fail(
             `package.json bin must map ${CLI_BIN_NAME} to ${CLI_BIN_TARGET}, found ${pkg.bin?.[CLI_BIN_NAME] ?? "<missing>"}`,
@@ -124,16 +131,137 @@ function assertPackageJsonShape() {
         fail("expected package.json exports['.'].import to be './dist/index.js'")
     }
 
-    if (pkg.exports?.["./tui"]?.import !== "./tui.tsx") {
-        fail("expected package.json exports['./tui'].import to be './tui.tsx'")
+    if (pkg.exports?.["."]?.types !== "./dist/index.d.ts") {
+        fail("expected package.json exports['.'].types to be './dist/index.d.ts'")
+    }
+
+    if (pkg.exports?.["./tui"]?.import !== "./dist/tui.js") {
+        fail("expected package.json exports['./tui'].import to be './dist/tui.js'")
+    }
+
+    if (pkg.exports?.["./tui"]?.types !== "./dist/tui.d.ts") {
+        fail("expected package.json exports['./tui'].types to be './dist/tui.d.ts'")
+    }
+
+    const range = pkg.engines?.node
+    if (typeof range !== "string" || !/(?:^|\.\.)>=?22(?:\.|$)/.test(range)) {
+        fail(`package.json engines.node must require Node 22+, found ${range ?? "<missing>"}`)
     }
 
     const files = Array.isArray(pkg.files) ? pkg.files : []
-    for (const entry of ["dist/", "cli/", "lib/", "tui.tsx", "README.md", "LICENSE"]) {
+    for (const entry of ["dist/", "README.md", "LICENSE"]) {
         if (!files.includes(entry)) {
             fail(`package.json files must include ${entry}`)
         }
     }
+
+    // The tarball ships compiled output only; a source directory or raw entry
+    // in `files` would publish TypeScript the host cannot import.
+    for (const entry of ["cli/", "lib/", "tui.tsx", "index.ts", "server.js"]) {
+        if (files.includes(entry)) {
+            fail(`package.json files must not include source entry ${entry}`)
+        }
+    }
+}
+
+/**
+ * Flatten every string target reachable from `exports`, `main`, `types`, and
+ * `bin`, keeping the condition trail for error messages.
+ */
+export function collectManifestTargets(manifest) {
+    const targets = []
+    const walk = (value, trail) => {
+        if (typeof value === "string") {
+            targets.push({ trail: trail.join("."), target: value })
+            return
+        }
+        if (Array.isArray(value)) {
+            value.forEach((child, index) => walk(child, [...trail, String(index)]))
+            return
+        }
+        if (value && typeof value === "object") {
+            for (const [key, child] of Object.entries(value)) {
+                walk(child, [...trail, key])
+            }
+        }
+    }
+
+    for (const [subpath, value] of Object.entries(manifest.exports ?? {})) {
+        walk(value, ["exports", subpath])
+    }
+    for (const [name, value] of Object.entries(manifest.bin ?? {})) {
+        walk(value, ["bin", name])
+    }
+    walk(manifest.main, ["main"])
+    walk(manifest.types, ["types"])
+    return targets
+}
+
+function normalizePackageTarget(target) {
+    if (typeof target !== "string" || !target.startsWith("./")) {
+        fail(`package target must be a string starting with "./", found ${JSON.stringify(target)}`)
+    }
+
+    const relativePath = toPosix(path.normalize(target.slice(2)))
+    if (relativePath === ".." || relativePath.startsWith("../") || path.isAbsolute(relativePath)) {
+        fail(`package target ${target} escapes the package`)
+    }
+    return relativePath
+}
+
+/**
+ * Prove every manifest-declared entry resolves to a file that exists, and that
+ * the file is present in the tarball when a packed file list is supplied.
+ * `label` names the manifest under test (repository or packed).
+ */
+export function assertManifestTargetsResolve(manifest, packageDir, options = {}) {
+    const {
+        label = "package.json",
+        packedPaths = null,
+        exists = existsSync,
+        stat = statSync,
+    } = options
+
+    const targets = collectManifestTargets(manifest)
+    if (targets.length === 0) {
+        fail(`${label} declares no exports, bin, main, or types targets`)
+    }
+
+    for (const { trail, target } of targets) {
+        const relativePath = normalizePackageTarget(target)
+        const absolutePath = path.join(packageDir, relativePath)
+
+        if (!exists(absolutePath) || !stat(absolutePath).isFile()) {
+            fail(`${label} ${trail} target ${target} does not resolve to a file`)
+        }
+
+        if (Array.isArray(packedPaths) && !packedPaths.includes(relativePath)) {
+            fail(`${label} ${trail} target ${target} is missing from the packed tarball`)
+        }
+
+        if (trail.endsWith(".types") && !relativePath.endsWith(".d.ts")) {
+            fail(`${label} ${trail} must resolve to a declaration file, found ${target}`)
+        }
+
+        if (trail.endsWith(".import") && !relativePath.endsWith(".js")) {
+            fail(`${label} ${trail} must resolve to built JavaScript, found ${target}`)
+        }
+    }
+
+    for (const [name, target] of Object.entries(manifest.bin ?? {})) {
+        const relativePath = normalizePackageTarget(target)
+        const absolutePath = path.join(packageDir, relativePath)
+        const source = readFileSync(absolutePath, "utf8")
+
+        if (!source.startsWith("#!/usr/bin/env node\n")) {
+            fail(`${label} bin ${name} target ${target} must start with the Node shebang`)
+        }
+        if ((stat(absolutePath).mode & 0o111) === 0) {
+            fail(`${label} bin ${name} target ${target} must be executable`)
+        }
+    }
+
+    return targets
 }
 
 function assertBuiltCliEntry() {
@@ -402,6 +530,14 @@ function validatePackedFiles() {
         fail(`packed tarball contains forbidden path ${forbidden}`)
     }
 
+    const shippedSource = packedPaths.find((file) => shippedTypeScriptPattern.test(file))
+    if (shippedSource) {
+        fail(`packed tarball contains TypeScript runtime source ${shippedSource}`)
+    }
+
+    const manifest = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
+    assertManifestTargetsResolve(manifest, root, { label: "repository package.json", packedPaths })
+
     console.log(`package verification passed for ${result.name}@${result.version}`)
     console.log(`tarball entries: ${result.entryCount}`)
 }
@@ -444,6 +580,10 @@ function assertPackedCliRuns() {
         if (packedPkg.bin?.[CLI_BIN_NAME] !== CLI_BIN_TARGET) {
             fail(`packed package.json lost the ${CLI_BIN_NAME} bin mapping`)
         }
+
+        // Every export/bin/main/types target must resolve inside the extracted
+        // tarball, not merely in the repository build.
+        assertManifestTargetsResolve(packedPkg, packageDir, { label: "packed package.json" })
 
         const entrySources = []
         for (const entry of shippedEntries) {
