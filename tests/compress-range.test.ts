@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createCompressRangeTool } from "../lib/tools/legacy-tools"
+import { createCompressRangeTool } from "./helpers/descriptor-tool"
 import {
     createSessionState,
     type StorageIo,

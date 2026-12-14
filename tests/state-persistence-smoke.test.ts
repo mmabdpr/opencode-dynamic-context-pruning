@@ -12,7 +12,7 @@ import {
     loadSessionState,
     type PersistedSessionState,
 } from "../lib/state/persistence"
-import { createCompressRangeTool } from "../lib/tools/legacy-tools"
+import { createCompressRangeTool } from "./helpers/descriptor-tool"
 
 /**
  * Disk-backed smoke check for the real storage adapter and the production

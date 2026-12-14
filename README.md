@@ -17,15 +17,6 @@ opencode plugin add @tarquinen/opencode-dcp@latest
 
 This installs the package and adds it to your global OpenCode config.
 
-### Legacy V1 server subpath
-
-The package still maps `@tarquinen/opencode-dcp/server` to the same entry as the
-root export, but the default export is a V2 plugin definition with no `.server`
-hook. A V1 host that calls `.server` therefore fails closed by design; use the
-V2 plugin entry. The retained `createServer` compatibility factory is not given
-a V2 command host, so `/dcp-compress --oob` through that path rejects with
-`Out-of-band compression is not available`.
-
 ## Standalone CLI
 
 The package also ships a `dcp-compress` executable. It is a thin client of the
@@ -383,7 +374,7 @@ balance depends on your conversation, compression frequency, and provider pricin
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, local installation,
-and testing with the V1/V2 sandbox.
+and testing with the OpenCode sandbox.
 
 ## License
 

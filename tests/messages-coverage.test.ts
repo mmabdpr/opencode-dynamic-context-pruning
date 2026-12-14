@@ -32,7 +32,7 @@ import {
     messageHasCompress,
 } from "../lib/messages/query"
 import { stripStaleMetadata } from "../lib/messages/reasoning-strip"
-import { filterMessages, filterMessagesInPlace, isMessageWithInfo } from "../lib/messages/shape"
+import { filterMessages, isMessageWithInfo } from "../lib/messages/shape"
 import { syncCompressionBlocks } from "../lib/messages/sync"
 import {
     appendToAllToolParts,
@@ -299,19 +299,12 @@ test("isMessageWithInfo rejects malformed messages", () => {
     assert.equal(isMessageWithInfo(userMessage("m", [])), true)
 })
 
-test("filterMessages and filterMessagesInPlace drop malformed entries", () => {
+test("filterMessages drops malformed entries", () => {
     assert.deepEqual(filterMessages(undefined), [])
     assert.deepEqual(filterMessages("nope"), [])
     const valid = userMessage("valid", [])
     const filtered = filterMessages([valid, null, { info: {} }])
     assert.deepEqual(filtered, [valid])
-
-    assert.deepEqual(filterMessagesInPlace(undefined), [])
-    const items: unknown[] = [null, valid, 42, assistantMessage("assistant", [])]
-    const inPlace = filterMessagesInPlace(items)
-    assert.equal(inPlace.length, 2)
-    assert.equal(items.length, 2)
-    assert.equal(inPlace[0], valid)
 })
 
 // ---------------------------------------------------------------------------

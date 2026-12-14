@@ -32,7 +32,6 @@ const requiredRepoFiles = [
     "dist/cli/main.js",
     "dist/tui.d.ts",
     "tui.tsx",
-    "server.js",
     "README.md",
     "LICENSE",
 ]
@@ -45,7 +44,6 @@ const requiredTarballFiles = [
     "dist/tui.d.ts",
     "cli/main.ts",
     "tui.tsx",
-    "server.js",
     "README.md",
     "LICENSE",
 ]
@@ -124,10 +122,6 @@ function assertPackageJsonShape() {
 
     if (pkg.exports?.["."]?.import !== "./dist/index.js") {
         fail("expected package.json exports['.'].import to be './dist/index.js'")
-    }
-
-    if (pkg.exports?.["./server"]?.import !== "./dist/index.js") {
-        fail("expected package.json exports['./server'].import to be './dist/index.js'")
     }
 
     if (pkg.exports?.["./tui"]?.import !== "./tui.tsx") {

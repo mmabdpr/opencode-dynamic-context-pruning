@@ -24,7 +24,7 @@ const { stripHallucinationsFromString, cleanResponsesEvent, cleanResponsesStream
 const { PromptStore } = await import("../lib/prompts/store")
 const { buildCompressedBlockGuidance } = await import("../lib/prompts/extensions/nudge")
 const { createCompressRangeTool, createCompressMessageTool } =
-    await import("../lib/tools/legacy-tools")
+    await import("./helpers/descriptor-tool")
 const { wrapCompressedSummary } = await import("../lib/compress/state")
 const logger = new Logger(false)
 

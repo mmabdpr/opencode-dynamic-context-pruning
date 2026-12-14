@@ -1,30 +1,10 @@
 import type { SessionState, WithParts } from "./state"
 import type { Logger } from "./logger"
 import type { PluginConfig } from "./config"
-import { assignMessageRefs } from "./message-ids"
-import {
-    buildPriorityMap,
-    buildToolIdList,
-    injectCompressNudges,
-    injectExtendedSubAgentResults,
-    injectMessageIds,
-    prune,
-    stripHallucinations,
-    stripHallucinationsFromString,
-    stripStaleMetadata,
-    syncCompressionBlocks,
-} from "./messages"
 import { renderSystemPrompt, type PromptStore } from "./prompts"
 import { buildProtectedToolsExtension } from "./prompts/extensions/system"
+import { filterMessages } from "./messages/shape"
 import {
-    applyPendingCompressionDurations,
-    buildCompressionTimingKey,
-    consumeCompressionStart,
-    resolveCompressionDuration,
-} from "./compress/timing"
-import { filterMessages, filterMessagesInPlace } from "./messages/shape"
-import {
-    applyPendingManualTrigger,
     handleContextCommand,
     handleDecompressCommand,
     handleHelpCommand,
@@ -43,14 +23,7 @@ import {
     resolveOutOfBandDecision,
     type OutOfBandMode,
 } from "./compress/oob"
-import {
-    checkSession,
-    ensureSessionInitialized,
-    saveSessionState,
-    syncToolCache,
-    type StorageOptions,
-} from "./state"
-import { cacheSystemPromptTokens } from "./ui/utils"
+import { ensureSessionInitialized, type StorageOptions } from "./state"
 
 const INTERNAL_AGENT_SIGNATURES = [
     "You are a title generator",
@@ -113,66 +86,6 @@ export function createSystemPromptHandler(
             output.system[output.system.length - 1] += "\n\n" + newPrompt
         } else {
             output.system.push(newPrompt)
-        }
-    }
-}
-
-export function createChatMessageTransformHandler(
-    client: any,
-    state: SessionState,
-    logger: Logger,
-    config: PluginConfig,
-    prompts: PromptStore,
-    hostPermissions: HostPermissionSnapshot,
-) {
-    return async (input: {}, output: { messages: WithParts[] }) => {
-        const receivedMessages = Array.isArray(output.messages) ? output.messages.length : 0
-        const messages = filterMessagesInPlace(output.messages)
-        if (messages.length !== receivedMessages) {
-            logger.warn("Skipping messages with unexpected shape during chat transform", {
-                received: receivedMessages,
-                usable: messages.length,
-            })
-        }
-
-        await checkSession(client, state, logger, output.messages, config.manualMode.enabled)
-
-        syncCompressPermissionState(state, config, hostPermissions, output.messages)
-
-        if (state.isSubAgent && !config.experimental.allowSubAgents) {
-            return
-        }
-
-        stripHallucinations(output.messages)
-        cacheSystemPromptTokens(state, output.messages)
-        assignMessageRefs(state, output.messages)
-        syncCompressionBlocks(state, logger, output.messages)
-        syncToolCache(state, config, logger, output.messages)
-        buildToolIdList(state, output.messages)
-        prune(state, logger, config, output.messages)
-        await injectExtendedSubAgentResults(
-            client,
-            state,
-            logger,
-            output.messages,
-            config.experimental.allowSubAgents,
-        )
-        const compressionPriorities = buildPriorityMap(config, state, output.messages)
-        prompts.reload()
-        injectCompressNudges(
-            state,
-            config,
-            logger,
-            output.messages,
-            prompts.getRuntimePrompts(),
-            compressionPriorities,
-        )
-        injectMessageIds(state, config, output.messages, compressionPriorities)
-        applyPendingManualTrigger(state, output.messages, logger)
-        stripStaleMetadata(output.messages)
-
-        if (state.sessionId) {
-            await logger.saveContext(state.sessionId, output.messages)
         }
     }
 }
@@ -245,12 +158,10 @@ export function requireManualTriggerPrompt(prompt: string | null): string {
 }
 
 /**
- * Test-only default storage adapter for the legacy command path. The legacy
- * host has no V2 setup context to carry storage, so the command path falls
- * back here when no adapter is threaded through. Production never calls the
- * setter: the seam stays unset and persistence resolves its Node adapter.
- * Tests install an in-memory adapter so a dropped adapter forwarding fails on
- * the fallback counter instead of probing the real data directory.
+ * Test-only default storage adapter. Tests install an in-memory adapter so a
+ * dropped adapter forwarding fails on the fallback counter instead of probing
+ * the real data directory; production leaves the seam unset and persistence
+ * resolves its Node adapter.
  */
 let commandStorageDefault: StorageOptions | undefined
 
@@ -460,99 +371,6 @@ export function createCommandExecuteHandler(
 
             await handleHelpCommand(commandCtx)
             return
-        }
-    }
-}
-
-export function createTextCompleteHandler() {
-    return async (
-        _input: { sessionID: string; messageID: string; partID: string },
-        output: { text: string },
-    ) => {
-        output.text = stripHallucinationsFromString(output.text)
-    }
-}
-
-export function createEventHandler(state: SessionState, logger: Logger) {
-    return async (input: { event: any }) => {
-        const eventTime =
-            typeof input.event?.time === "number" && Number.isFinite(input.event.time)
-                ? input.event.time
-                : typeof input.event?.properties?.time === "number" &&
-                    Number.isFinite(input.event.properties.time)
-                  ? input.event.properties.time
-                  : undefined
-
-        if (input.event.type !== "message.part.updated") {
-            return
-        }
-
-        const part = input.event.properties?.part
-        if (part?.type !== "tool" || part.tool !== "compress") {
-            return
-        }
-
-        if (part.state.status === "pending") {
-            if (typeof part.callID !== "string" || typeof part.messageID !== "string") {
-                return
-            }
-
-            const startedAt = eventTime ?? Date.now()
-            const key = buildCompressionTimingKey(part.messageID, part.callID)
-            if (state.compressionTiming.startsByCallId.has(key)) {
-                return
-            }
-            state.compressionTiming.startsByCallId.set(key, startedAt)
-            logger.debug("Recorded compression start", {
-                messageID: part.messageID,
-                callID: part.callID,
-                startedAt,
-            })
-            return
-        }
-
-        if (part.state.status === "completed") {
-            if (typeof part.callID !== "string" || typeof part.messageID !== "string") {
-                return
-            }
-
-            const key = buildCompressionTimingKey(part.messageID, part.callID)
-            const start = consumeCompressionStart(state, part.messageID, part.callID)
-            const durationMs = resolveCompressionDuration(start, eventTime, part.state.time)
-            if (typeof durationMs !== "number") {
-                return
-            }
-
-            state.compressionTiming.pendingByCallId.set(key, {
-                messageId: part.messageID,
-                callId: part.callID,
-                durationMs,
-            })
-
-            const updates = applyPendingCompressionDurations(state)
-            if (updates === 0) {
-                return
-            }
-
-            await saveSessionState(state, logger)
-
-            logger.info("Attached compression time to blocks", {
-                messageID: part.messageID,
-                callID: part.callID,
-                blocks: updates,
-                durationMs,
-            })
-            return
-        }
-
-        if (part.state.status === "running") {
-            return
-        }
-
-        if (typeof part.callID === "string" && typeof part.messageID === "string") {
-            state.compressionTiming.startsByCallId.delete(
-                buildCompressionTimingKey(part.messageID, part.callID),
-            )
         }
     }
 }
