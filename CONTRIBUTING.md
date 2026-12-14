@@ -114,8 +114,7 @@ npm ci --legacy-peer-deps
 npm run build
 ```
 
-Then install the built plugin into the global plugin directory that OpenCode V2
-auto-discovers:
+Then install the built plugin into a global plugin directory:
 
 ```sh
 mkdir -p ~/.config/opencode/plugins/opencode-dcp
@@ -125,10 +124,10 @@ cd ~/.config/opencode/plugins/opencode-dcp
 npm install --omit=dev --legacy-peer-deps
 ```
 
-OpenCode auto-discovers plugins installed in `~/.config/opencode/plugins/`, so no
-configuration entry is required. If you use an explicit `plugins` array in your
-OpenCode V2 configuration, point it at the installed directory
-(`~/.config/opencode/plugins/opencode-dcp`), not at the repository checkout.
+Add the installed directory to your OpenCode V2 `plugins` configuration using its
+absolute path as the `package` value (for example
+`/home/you/.config/opencode/plugins/opencode-dcp`). Point it at the installed
+directory, not at the repository checkout.
 
 Each GitHub release provides a `mmabdpr-opencode-dcp-<version>.tgz` tarball asset. To
 install that tarball into the same plugin directory:
@@ -141,6 +140,7 @@ cd ~/.config/opencode/plugins/opencode-dcp
 npm install --omit=dev --legacy-peer-deps
 ```
 
+Register the extracted directory in your `plugins` configuration as described above.
 `--omit=dev` installs only production dependencies, and `--legacy-peer-deps` avoids
 resolving the `@opencode/plugin` peer dependency because OpenCode supplies that peer
 itself; do not install `@opencode/plugin` manually. OpenCode applies config and plugin

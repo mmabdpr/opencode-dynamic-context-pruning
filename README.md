@@ -70,8 +70,9 @@ The `permissions` entry allows the `compress` tool; adjust it to fit your policy
 
 ### Install into the global plugin directory
 
-OpenCode V2 auto-discovers plugins placed in the standard global plugin directory. After
-building, copy the package files there:
+After building, copy the package files into a global plugin directory and register that
+directory in your OpenCode V2 `plugins` configuration (see
+[Point OpenCode at the checkout](#point-opencode-at-the-checkout)):
 
 ```bash
 mkdir -p ~/.config/opencode/plugins/opencode-dcp
@@ -84,9 +85,9 @@ npm install --omit=dev --legacy-peer-deps
 The directory should contain `package.json`, `dist/`, `README.md`, `LICENSE`, and the
 installed production dependencies in `node_modules/`. The build externalizes the package's
 runtime dependencies (`zod`, `@opentui/core`, `@opentui/solid`, `solid-js`,
-`@anthropic-ai/tokenizer`, `@opencode-ai/sdk`, and `jsonc-parser`), so
-`npm install --omit=dev --legacy-peer-deps` must be run in the directory that contains
-`package.json`. `--omit=dev` installs production dependencies, and `--legacy-peer-deps`
+`@anthropic-ai/tokenizer`, and `@opencode-ai/sdk`), while `jsonc-parser` is bundled into
+the output, so `npm install --omit=dev --legacy-peer-deps` must be run in the directory that
+contains `package.json`. `--omit=dev` installs production dependencies, and `--legacy-peer-deps`
 prevents npm from resolving the host-supplied `@opencode/plugin` peer; do not install
 `@opencode/plugin` manually.
 
@@ -94,7 +95,8 @@ prevents npm from resolving the host-supplied `@opencode/plugin` peer; do not in
 
 Each GitHub release provides a `mmabdpr-opencode-dcp-<version>.tgz` tarball asset built with
 `npm pack`. Download that asset and extract it into
-`~/.config/opencode/plugins/opencode-dcp/`, then install its runtime dependencies there:
+`~/.config/opencode/plugins/opencode-dcp/`, install its runtime dependencies there, and
+register that directory in your OpenCode V2 `plugins` configuration:
 
 ```bash
 mkdir -p ~/.config/opencode/plugins/opencode-dcp
@@ -106,7 +108,9 @@ npm install --omit=dev --legacy-peer-deps
 
 The tarball stores `package.json`, `dist/`, `README.md`, and `LICENSE` under a top-level
 `package/` directory, so `--strip-components=1` places them directly inside the plugin
-directory.
+directory. For either installation method, add the installed directory's absolute path as a
+`package` entry in your OpenCode V2 `plugins` list (for example
+`/home/you/.config/opencode/plugins/opencode-dcp`).
 
 Configuration changes apply live; use `/reload` to force a reload, including after
 installing or updating the plugin. Try `/dcp` to open the panel.
@@ -125,10 +129,11 @@ order:
 
 Later layers override earlier ones. Scalar values override, `protectedTools` and
 `protectedFilePatterns` arrays are combined with earlier layers, and
-`modelMaxLimits`/`modelMinLimits` maps replace the earlier map when provided. On first run, DCP creates
-`~/.config/opencode/dcp.jsonc` with a `$schema` reference. Unknown keys and type errors
-are reported with a warning toast. Configuration changes apply live; use `/reload` to
-force a reload.
+`modelMaxLimits`/`modelMinLimits` maps replace the earlier map when provided. On first run,
+DCP creates `$XDG_CONFIG_HOME/opencode/dcp.jsonc` with a `$schema` reference, or
+`~/.config/opencode/dcp.jsonc` when `XDG_CONFIG_HOME` is unset. Unknown keys and type errors
+are reported with a warning toast. Configuration changes apply live; use `/reload` to force
+a reload.
 
 ### Top-level options
 
@@ -190,8 +195,10 @@ Out-of-band modes:
 - `"off"`: keeps normal in-session compression even over the model limit.
 
 An explicit `--oob` (or `--out-of-band`) flag on `/dcp-compress` forces an out-of-band run in
-any mode. Out-of-band runs require `compress.permission` to resolve to `"allow"` and
-`compress.mode` to be `"range"`.
+any mode. Out-of-band runs require `compress.permission` to resolve to `"allow"`. The
+`/dcp-compress` command path (including `/dcp compress --oob`) additionally requires
+`compress.mode` to be `"range"`; the `dcp.compress` RPC, the `dcp-compress` CLI, and the
+`compress_oob` tool do not enforce that mode restriction.
 
 Setting `compress.outOfBandTool` to `true` registers `compress_oob` for the model. The tool
 takes an optional free-form `instruction` passed to each worker; omitting it uses the
@@ -268,10 +275,11 @@ isolated child sessions and never send the target session's oversized context to
 - `deny`: the `compress` tool is not registered, and server-side `/dcp`/`/dcp-compress`
   commands do nothing.
 
-OpenCode's own permission rules can tighten the effective permission further: a matching
-`compress` rule for the active agent or session with effect `ask` or `deny` downgrades the
-resolved permission, and `compress.permission: "deny"` always wins. Subagent sessions are
-refused unless `experimental.allowSubAgents` is enabled.
+OpenCode's own permission rules can tighten the effective permission further: a rule whose
+`action` matches `compress` and whose `resource` is `*` for the active agent or session
+with effect `ask` or `deny` downgrades the resolved permission, and
+`compress.permission: "deny"` always wins. Subagent sessions are refused unless
+`experimental.allowSubAgents` is enabled.
 
 ## TUI panel
 
@@ -322,17 +330,17 @@ Options accept both `--flag value` and `--flag=value`; `--` ends option parsing.
 dcp-compress <session-id> [options]
 ```
 
-| Option                  | Description                                                                                    |
-| ----------------------- | ---------------------------------------------------------------------------------------------- |
-| `--instruction <text>`  | Instruction for the compression agent. Default: the plugin's standard out-of-band instruction. |
-| `--json`                | Print machine-readable JSON on stdout and JSON errors on stderr.                               |
-| `--server <url>`        | OpenCode server URL; overrides environment and discovery.                                      |
-| `--directory <path>`    | Directory used to resolve the DCP config. Defaults to the session's directory.                 |
-| `--timeout-minutes <n>` | Overall deadline in minutes (default `30`, maximum `35791`; the plugin enforces the deadline). |
-| `--dry-run`             | Resolve config and target, print the plan, and change nothing. No RPC run and no state writes. |
-| `--verbose`             | Stream plugin progress to stderr.                                                              |
-| `-h`, `--help`          | Show usage.                                                                                    |
-| `--version`             | Show the CLI version.                                                                          |
+| Option                  | Description                                                                                                                                |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--instruction <text>`  | Instruction for the compression agent. Default: the plugin's standard out-of-band instruction.                                             |
+| `--json`                | Print machine-readable JSON on stdout and JSON errors on stderr (except the missing-session-ID error, which prints plain text plus usage). |
+| `--server <url>`        | OpenCode server URL; overrides environment and discovery.                                                                                  |
+| `--directory <path>`    | Directory used to resolve the DCP config. Defaults to the session's directory.                                                             |
+| `--timeout-minutes <n>` | Overall deadline in minutes (default `30`, maximum `35791`; the plugin enforces the deadline).                                             |
+| `--dry-run`             | Resolve config and target, print the plan, and change nothing. No RPC run and no state writes.                                             |
+| `--verbose`             | Stream plugin progress to stderr.                                                                                                          |
+| `-h`, `--help`          | Show usage.                                                                                                                                |
+| `--version`             | Show the CLI version.                                                                                                                      |
 
 Examples:
 
@@ -379,8 +387,11 @@ are never printed.
 | `5`  | Another out-of-band compression already holds this session's lock.              |
 
 A live run requires the target session's effective compress permission to be `allow`; if it
-is `ask` or `deny`, the CLI reports `permission-denied` and exits `4` without prompting.
-With `--json`, errors are emitted on stderr as JSON objects.
+is `ask` or `deny`, the CLI exits `4` without prompting. With `--json` it emits a
+`permission-denied` error object on stderr; in human mode it prints a plain sentence
+requiring the `"allow"` compress permission and does not include the code. With `--json`,
+other errors are emitted on stderr as JSON objects, except that a missing session ID always
+prints `dcp: missing session ID` plus the usage banner as plain text and exits `4`.
 
 ### One run per session
 
