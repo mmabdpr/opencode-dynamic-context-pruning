@@ -9067,6 +9067,203 @@ test("the in-band compress tool publishes only after its automatic saves settle"
     }
 })
 
+test("an in-band compress tool call during an RPC run queues behind the worker write instead of interleaving", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_rpc_inband_oob_${Date.now()}`
+    const statePath = join("/mem/dcp", `${sessionID}.json`)
+    // Two independent exchanges: the worker compresses the second and the
+    // in-band tool compresses the first, so neither publication is redundant.
+    const entries = [
+        { id: "u-1", type: "user", text: "First question", time: { created: 1 } },
+        {
+            id: "a-1",
+            type: "assistant",
+            content: [{ type: "text", text: "First answer" }],
+            time: { created: 2 },
+        },
+        { id: "u-2", type: "user", text: "Second question", time: { created: 3 } },
+        {
+            id: "a-2",
+            type: "assistant",
+            content: [{ type: "text", text: "Second answer" }],
+            time: { created: 4 },
+        },
+    ]
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+
+    // Hold the RPC run inside its child prompt. The runner is already
+    // registered and holding the OOB lock, but it does not hold serial.
+    const prompt = h.ctx.session.prompt.bind(h.ctx.session)
+    let releasePrompt!: () => void
+    const promptGate = new Promise<void>((resolve) => {
+        releasePrompt = resolve
+    })
+    let promptEntered!: () => void
+    const entered = new Promise<void>((resolve) => {
+        promptEntered = resolve
+    })
+    h.ctx.session.prompt = async (input: any) => {
+        promptEntered()
+        await promptGate
+        return prompt(input)
+    }
+
+    // Gate the worker's state save while it holds the per-session section.
+    const io = h.memory.storage.io!
+    const writeFile = io.writeFile.bind(io)
+    let releaseWorker!: () => void
+    const workerGate = new Promise<void>((resolve) => {
+        releaseWorker = resolve
+    })
+    let workerSaveStarted = false
+    let armed = false
+    const stateWrites: string[] = []
+    // Observe whether the in-band tool ever loads the target while the worker
+    // holds the section. A tool that did not share the queue would reach this
+    // read immediately.
+    const readContext = h.ctx.session.context.bind(h.ctx.session)
+    let observeInBand = false
+    let inBandLoaded = false
+    h.ctx.session.context = async (input: any) => {
+        if (observeInBand && input?.sessionID === sessionID) inBandLoaded = true
+        return readContext(input)
+    }
+    io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+        if (args[0] === statePath) {
+            stateWrites.push(String(args[1]))
+            if (armed && !workerSaveStarted) {
+                workerSaveStarted = true
+                await workerGate
+            }
+        }
+        return writeFile(...args)
+    }
+
+    try {
+        const compressRun = h.handlers.compress!(
+            { sessionID, instruction: "compress", timeoutMinutes: 5 },
+            rpcCallContext(),
+        )
+        await entered
+        const childSessionID = h.created[0]
+        assert.ok(childSessionID, "the RPC run must create its worker child")
+        armed = true
+        const toolCtx = {
+            sessionID: childSessionID,
+            agent: "build",
+            messageID: "a-2",
+            id: "call-worker-range",
+            progress: async () => {},
+            ask: async () => {},
+        }
+        await h.tools.get("dcp_oob_read")!.execute({ startRef: "@3@", endRef: "@4@" }, toolCtx)
+        const workerWrite = h.tools.get("dcp_oob_compress")!.execute(
+            {
+                topic: "worker range",
+                startId: "@3@",
+                endId: "@4@",
+                summary: "Compressed the second exchange.",
+            },
+            toolCtx,
+        )
+        while (!workerSaveStarted) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+
+        // The main-agent tool is dispatched while the worker's save holds the
+        // session section. It must queue behind it, not load the pre-write
+        // state and overwrite the worker's block with its own save.
+        observeInBand = true
+        const inBand = h.tools.get("compress")!.execute(
+            {
+                topic: "in-band range",
+                content: [
+                    {
+                        startId: "@1@",
+                        endId: "@2@",
+                        summary: "Compressed the first exchange.",
+                    },
+                ],
+            },
+            {
+                sessionID,
+                agent: "build",
+                messageID: "a-1",
+                id: "call-in-band-range",
+                progress: async () => {},
+                ask: async () => {},
+            },
+        )
+        for (let tick = 0; tick < 10; tick += 1) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        assert.equal(
+            stateWrites.length,
+            1,
+            "the in-band tool must not start its load or save while the worker holds the section",
+        )
+        assert.equal(
+            inBandLoaded,
+            false,
+            "the in-band tool must not read the target while the worker holds the section",
+        )
+
+        releaseWorker()
+        await workerWrite
+        const output = await inBand
+        assert.equal(inBandLoaded, true, "the in-band tool loads after the worker releases")
+        assert.match(output.content, /^Compressed 2 messages/)
+        assert.ok(
+            stateWrites.length >= 2,
+            "the in-band tool must publish after the worker releases the section",
+        )
+        const inBandWrite = stateWrites.find((payload) => payload.includes('"startId": "@1@"'))
+        assert.ok(inBandWrite, "the in-band tool must persist its own block")
+        assert.ok(
+            inBandWrite!.includes('"startId": "@3@"'),
+            "the in-band save must include the worker block it was ordered after",
+        )
+
+        releasePrompt()
+        const result = (await compressRun) as CompressResult
+        assert.equal(result.stopped, "completed")
+        const persisted = JSON.parse(h.memory.files.get(statePath)!) as {
+            prune: { messages: { blocksById: Record<string, { startId: string }> } }
+        }
+        const blocks = Object.values(persisted.prune.messages.blocksById)
+        assert.equal(blocks.length, 2, "both publications must survive")
+        assert.deepEqual(blocks.map((block) => block.startId).sort(), ["@1@", "@3@"])
+    } finally {
+        releasePrompt?.()
+        await cleanup?.()
+    }
+})
+
 test("the snapshot report reads all-time stats through the injected storage", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_snapshot_stats"
