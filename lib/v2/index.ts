@@ -358,9 +358,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     const limits = new Map<string, number>()
     const compressionGate = createOobGate()
     // One in-process compression at a time per session, shared by every entry
-    // point (in-band tool, compress_oob, command paths, RPC) so a contender is
-    // discarded immediately instead of queueing on serial(sessionID) and
-    // running back-to-back once the active compression finishes.
+    // point (in-band tool, compress_oob, command paths, RPC) and across plugin
+    // setup instances in this process, so a contender is discarded immediately
+    // instead of queueing on serial(sessionID) and running back-to-back once
+    // the active compression finishes. Setup cleanup never clears live slots:
+    // each slot is retired only when its owner settles.
     const compressionAdmission = createCompressionAdmissionGuard()
     const oobSessions = new Set<string>()
     const activeContextIds = new Map<string | null, Set<string>>()
@@ -1185,7 +1187,6 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         state: SessionState
         messages: WithParts[]
         entry: OobGateAdmission
-        admission: CompressionAdmission
         /** A no-op-release view; the admission owner releases the real handle. */
         lockHandle?: OobLockHandle
     }): Promise<OutOfBandResult | undefined> {
@@ -1209,9 +1210,18 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             sessionID: input.sessionID,
             onSettled: (completed) => {
                 input.entry.release(completed)
-                input.admission.release()
             },
         })
+    }
+
+    function releasePromptReservationWhenTurnSettles(
+        sessionID: string,
+        reservation: CompressionAdmission,
+    ): void {
+        const release = () => reservation.release()
+        void Promise.resolve()
+            .then(() => ctx.session.wait({ sessionID }))
+            .then(release, release)
     }
 
     await ctx.tool.transform((editor) => {
@@ -1223,7 +1233,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 input: compressInputSchema(config.compress.mode),
                 options: { codemode: false, permission: "compress" },
                 execute: async (input, context) => {
-                    const admission = compressionAdmission.tryEnter(context.sessionID)
+                    const admission = compressionAdmission.tryEnterInBandTool(context.sessionID)
                     if (!admission) {
                         throw new CompressionInProgressError(context.sessionID)
                     }
@@ -1328,8 +1338,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // itself stays serialized.
             const admission = compressionAdmission.tryEnter(sessionID)
             if (!admission) {
-                await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
-                return
+                throw new CompressionInProgressError(sessionID)
             }
             const entry = compressionGate.enterOob(sessionID, instruction)
             if (!entry.ok) {
@@ -1419,16 +1428,20 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     state: prepared.state,
                     messages: prepared.messages,
                     entry,
-                    admission,
                     lockHandle: runnerHandle,
                 })
             } finally {
-                // Both releases are idempotent: when the admitted command
-                // already settled they are no-ops; a load failure still frees
-                // the admissions here.
-                entry.release(false)
-                admission.release()
-                await lockHandle.release()
+                // Hold the process admission until the real lock cleanup has
+                // settled, then release the gate entry and admission from one
+                // outer finally even if the lock release throws. Both releases
+                // are idempotent: when the admitted command already settled
+                // they are no-ops; a load failure still frees them here.
+                try {
+                    await lockHandle.release()
+                } finally {
+                    entry.release(false)
+                    admission.release()
+                }
             }
         },
     }
@@ -1453,16 +1466,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                   }
                                 | undefined
                             let realLock: OobLockHandle | undefined
+                            let retainedPrompt: CompressionAdmission | undefined
                             if (isCompression) {
                                 const admission = compressionAdmission.tryEnter(
                                     invocation.sessionID,
                                 )
                                 if (!admission) {
-                                    await announceOobGateRejection(invocation.sessionID, {
-                                        ok: false,
-                                        reason: "active",
-                                    })
-                                    return
+                                    throw new CompressionInProgressError(invocation.sessionID)
                                 }
                                 const entry = compressionGate.enterOob(
                                     invocation.sessionID,
@@ -1683,27 +1693,54 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                         state: deferredRun.state,
                                         messages: deferredRun.messages,
                                         entry: admitted.entry,
-                                        admission: admitted.admission,
                                         lockHandle: admitted.lockHandle,
                                     })
                                 }
-                                if (prompt)
-                                    await ctx.session.prompt({
-                                        sessionID: invocation.sessionID,
-                                        text: prompt,
-                                        delivery: invocation.delivery,
-                                    })
-                            } finally {
-                                // Both releases are idempotent: a settled run
-                                // already released them. The lock is released
-                                // exactly once after every queued save settles.
-                                if (admitted) {
-                                    admitted.entry.release(false)
-                                    admitted.admission.release()
+                                if (prompt) {
+                                    const reservation = admitted!.admission
+                                    reservation.retainForPrompt()
+                                    retainedPrompt = reservation
+                                    try {
+                                        await ctx.session.prompt({
+                                            sessionID: invocation.sessionID,
+                                            text: prompt,
+                                            delivery: invocation.delivery,
+                                        })
+                                    } catch (error) {
+                                        reservation.cancelPromptRetention()
+                                        retainedPrompt = undefined
+                                        throw error
+                                    }
                                 }
-                                if (realLock) await realLock.release()
+                            } finally {
+                                // Hold the process admission until the real lock
+                                // cleanup has settled, then release the gate
+                                // entry and admission from this one outer
+                                // finally even if the lock release throws. A
+                                // retained manual-prompt reservation hands off
+                                // only to its in-band compress tool call, or is
+                                // released when that prompt's turn settles
+                                // without using the tool.
+                                try {
+                                    if (realLock) await realLock.release()
+                                } finally {
+                                    if (admitted) {
+                                        admitted.entry.release(false)
+                                        if (retainedPrompt) {
+                                            releasePromptReservationWhenTurnSettles(
+                                                invocation.sessionID,
+                                                retainedPrompt,
+                                            )
+                                        } else {
+                                            admitted.admission.release()
+                                        }
+                                    }
+                                }
                             }
                         } catch (error: any) {
+                            if (error instanceof CompressionInProgressError) {
+                                throw error
+                            }
                             const message = error?.message ?? String(error)
                             logger.error("DCP command failed", {
                                 command: name,
@@ -1840,7 +1877,6 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         fullContext.clear()
         partialContextWarned.clear()
         compressionGate.clear()
-        compressionAdmission.clear()
         oobRuntime.runs.clear()
         oobSessions.clear()
         disposeCommandHost()

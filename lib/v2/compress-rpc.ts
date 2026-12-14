@@ -883,13 +883,13 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
     ): Promise<CompressResult | Failure> {
         const granted = admission.tryEnter(input.sessionID)
         if (!granted) {
-            return reportFailure(
-                deps.emit,
-                fail,
-                input.sessionID,
-                "already-running",
-                `An out-of-band compression is already running for session ${input.sessionID}.`,
+            // The caller learns immediately that this session is busy; a
+            // discarded request must not broadcast a compressError event or
+            // perform any side effect.
+            return fail(
                 "alreadyRunning",
+                `An out-of-band compression is already running for session ${input.sessionID}.`,
+                { sessionID: input.sessionID },
             )
         }
         try {

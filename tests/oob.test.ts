@@ -7157,12 +7157,23 @@ test("formatAgentOutOfBandResult reports runId and counts but no worker text", (
     assert.match(unknown, /runId: unknown/)
 })
 
-test("compression admission guard rejects only the active session until idempotent release", () => {
+test("compression admission guard is process-shared and retires slots only when owners settle", () => {
     const guard = createCompressionAdmissionGuard()
+    const otherGuard = createCompressionAdmissionGuard()
     const first = guard.tryEnter("ses_admission_a")
     assert.ok(first)
     assert.equal(first.sessionID, "ses_admission_a")
     assert.equal(guard.tryEnter("ses_admission_a"), undefined, "the same session is discarded")
+    assert.equal(
+        otherGuard.tryEnter("ses_admission_a"),
+        undefined,
+        "a replacement setup must share the process admission slot",
+    )
+    assert.equal(
+        otherGuard.tryEnterInBandTool("ses_admission_a"),
+        undefined,
+        "an active tool admission is not a prompt reservation",
+    )
     const other = guard.tryEnter("ses_admission_b")
     assert.ok(other, "a different session remains independent")
 
@@ -7177,13 +7188,57 @@ test("compression admission guard rejects only the active session until idempote
     )
     again.release()
 
-    const beforeClear = guard.tryEnter("ses_admission_c")
-    assert.ok(beforeClear)
-    guard.clear()
-    const afterClear = guard.tryEnter("ses_admission_c")
-    assert.ok(afterClear, "clear must drop every in-process admission")
+    const reserved = guard.tryEnter("ses_admission_prompt")
+    assert.ok(reserved)
+    reserved.retainForPrompt()
+    assert.equal(
+        otherGuard.tryEnter("ses_admission_prompt"),
+        undefined,
+        "a prompt reservation rejects every non-tool entry point",
+    )
+    const handedOff = otherGuard.tryEnterInBandTool("ses_admission_prompt")
+    assert.ok(handedOff, "the corresponding in-band tool claims the prompt reservation")
+    handedOff.retainForPrompt()
+    reserved.retainForPrompt()
+    reserved.cancelPromptRetention()
+    reserved.release()
+    assert.equal(
+        guard.tryEnter("ses_admission_prompt"),
+        undefined,
+        "the old reservation token must not free the handed-off tool slot",
+    )
+    handedOff.release()
+    const afterHandoff = guard.tryEnter("ses_admission_prompt")
+    assert.ok(afterHandoff, "the tool's release retires the shared slot")
+    afterHandoff.release()
+
+    const promptOnly = guard.tryEnter("ses_admission_prompt_release")
+    assert.ok(promptOnly)
+    promptOnly.retainForPrompt()
+    promptOnly.release()
+    const afterPromptRelease = guard.tryEnter("ses_admission_prompt_release")
+    assert.ok(afterPromptRelease, "a failed or cancelled prompt releases its reservation")
+    afterPromptRelease.release()
+
+    const cancelledPrompt = guard.tryEnter("ses_admission_prompt_cancel")
+    assert.ok(cancelledPrompt)
+    cancelledPrompt.retainForPrompt()
+    cancelledPrompt.cancelPromptRetention()
+    assert.equal(
+        otherGuard.tryEnterInBandTool("ses_admission_prompt_cancel"),
+        undefined,
+        "a cancelled prompt cannot hand its slot off to a tool",
+    )
+    cancelledPrompt.cancelPromptRetention()
+    cancelledPrompt.release()
+    const afterCancelledPrompt = guard.tryEnter("ses_admission_prompt_cancel")
+    assert.ok(afterCancelledPrompt, "the slot retires when the command cleanup releases it")
+    afterCancelledPrompt.release()
+
+    const freshTool = otherGuard.tryEnterInBandTool("ses_admission_tool")
+    assert.ok(freshTool, "the in-band tool without an active slot claims normally")
+    freshTool.release()
     other.release()
-    afterClear.release()
 })
 
 test("compress_oob rejects immediately when the shared admission is held", async () => {
