@@ -16,7 +16,7 @@ jobs:
             - name: Setup Node.js
               uses: actions/setup-node@v4
               with:
-                  node-version: "20"
+                  node-version: "22"
                   cache: "npm"
 
             - name: Install dependencies
@@ -33,6 +33,9 @@ jobs:
 
             - name: Verify package
               run: npm run verify:package
+
+            - name: Verify cold install
+              run: npm run verify:cold-install
 
             - name: Test
               run: npm test

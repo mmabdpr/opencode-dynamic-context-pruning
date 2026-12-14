@@ -7,6 +7,9 @@
         "tests/logger"
     ],
     "description": "OpenCode plugin that optimizes token usage by pruning obsolete tool outputs from conversation context",
+    "engines": {
+        "node": ">=22.0.0"
+    },
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts",
     "bin": {
@@ -19,13 +22,14 @@
         },
         "./tui": {
             "types": "./dist/tui.d.ts",
-            "import": "./tui.tsx"
+            "import": "./dist/tui.js"
         }
     },
     "scripts": {
         "clean": "rm -rf dist",
         "build": "npm run clean && tsup && tsc --emitDeclarationOnly && chmod +x dist/cli/main.js",
         "verify:package": "node scripts/verify-package.mjs",
+        "verify:cold-install": "node scripts/cold-install.mjs",
         "check:package": "npm run build && npm run verify:package",
         "prepublishOnly": "npm run check:package",
         "dev": "opencode plugin dev",
@@ -89,9 +93,6 @@
     },
     "files": [
         "dist/",
-        "cli/",
-        "lib/",
-        "tui.tsx",
         "README.md",
         "LICENSE"
     ]
