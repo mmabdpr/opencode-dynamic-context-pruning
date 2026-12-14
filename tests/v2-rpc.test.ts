@@ -2010,6 +2010,25 @@ function nextTick(): Promise<void> {
     return new Promise((resolve) => setImmediate(resolve))
 }
 
+/**
+ * Await a request that must settle immediately. A request stuck in a per-session
+ * or admission queue would otherwise hang the whole test run.
+ */
+function immediateOutcome<T>(
+    promise: Promise<T>,
+    timeoutMs = 100,
+): Promise<{ kind: "value"; value: T } | { kind: "error"; error: unknown } | { kind: "timeout" }> {
+    return Promise.race([
+        promise.then(
+            (value) => ({ kind: "value" as const, value }),
+            (error) => ({ kind: "error" as const, error }),
+        ),
+        new Promise<{ kind: "timeout" }>((resolve) => {
+            setTimeout(() => resolve({ kind: "timeout" }), timeoutMs)
+        }),
+    ])
+}
+
 test("the registered compress handler runs end to end and keeps raw text off the channel", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = `ses_rpc_registration_${Date.now()}`
@@ -9425,7 +9444,7 @@ test("the in-band compress tool publishes only after its automatic saves settle"
     }
 })
 
-test("an in-band compress tool call during an RPC run queues behind the worker write instead of interleaving", async () => {
+test("an in-band compress tool call during an RPC run is discarded immediately and never runs later", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = `ses_rpc_inband_oob_${Date.now()}`
     const statePath = join("/mem/dcp", `${sessionID}.json`)
@@ -9506,7 +9525,6 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
         releaseWorkerGate()
     }
     let workerSaveStarted = false
-    let workerWriteIndex = -1
     let armed = false
     const stateWrites: string[] = []
     // Record that the in-band load ran. The worker's own post-commit reload
@@ -9524,7 +9542,6 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
             stateWrites.push(String(args[1]))
             if (armed && !workerSaveStarted) {
                 workerSaveStarted = true
-                workerWriteIndex = stateWrites.length - 1
                 await workerGate
             }
         }
@@ -9583,9 +9600,11 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
         assert.equal(workerSaveStarted, true, "the worker must reach its state save")
 
         // The main-agent tool is dispatched while the worker's save holds the
-        // session section. It must queue behind it, not load the pre-write
-        // state and overwrite the worker's block with its own save.
+        // session section. The active run admitted this session, so the second
+        // compression request must be discarded immediately instead of
+        // queueing behind the held section and running back-to-back after it.
         observeInBand = true
+        const writesBeforeDiscard = stateWrites.length
         inBand = h.tools.get("compress")!.execute(
             {
                 topic: "in-band range",
@@ -9606,54 +9625,54 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
                 ask: async () => {},
             },
         )
-        // One macrotask is the minimum turn a tool scheduled outside the held
-        // section needs to reach its first await (the worker's gated save keeps
-        // the section). A concurrency regression is therefore observable here,
-        // while a queued tool cannot start no matter how long this waits.
-        await new Promise((resolve) => setImmediate(resolve))
+        const inBandOutcome = await Promise.race([
+            inBand!.then(
+                () => ({ kind: "resolved" as const }),
+                (error: Error) => ({ kind: "rejected" as const, error }),
+            ),
+            new Promise<{ kind: "timeout" }>((resolve) => {
+                setTimeout(() => resolve({ kind: "timeout" }), 100)
+            }),
+        ])
         assert.equal(
-            inBandLoaded,
-            false,
-            "the in-band tool must not read the target while the worker holds the section",
+            inBandOutcome.kind,
+            "rejected",
+            "the in-band request must reject without waiting for the active run",
         )
-        assert.equal(
-            stateWrites.length,
-            workerWriteIndex + 1,
-            "the in-band tool must not start its load or save while the worker holds the section",
+        assert.match(
+            inBandOutcome.kind === "rejected" ? inBandOutcome.error.message : "",
+            /already active for this session/,
         )
+        assert.equal(inBandLoaded, false, "the discarded tool must not read the target")
+        assert.equal(stateWrites.length, writesBeforeDiscard, "the discarded tool must not write")
+        assert.equal(h.lockCalls.acquire, 1, "the discarded tool must not touch the lock")
+        assert.equal(h.lockCalls.release, 0, "the active run still owns the lock")
 
         releaseWorker()
         await workerWrite
-        const output = await inBand
-        assert.match((output as any).content, /^Compressed 2 messages/)
-        // The in-band payload carrying @1@ must land on disk only after the
-        // worker's gated write, which is the observable ordering proof.
-        const inBandWriteIndex = stateWrites.findIndex((payload) =>
-            payload.includes('"startId": "@1@"'),
-        )
-        assert.ok(
-            inBandWriteIndex > workerWriteIndex,
-            "the in-band tool must publish only after the worker's write lands",
-        )
-        const inBandWrite = stateWrites[inBandWriteIndex]
-        assert.ok(
-            inBandWrite!.includes('"startId": "@3@"'),
-            "the in-band save must include the worker block it was ordered after",
-        )
 
         releasePrompt()
         const result = (await compressRun) as CompressResult
         assert.equal(result.stopped, "completed")
+        // Let any wrongly queued request run after the active run finishes.
+        for (let tick = 0; tick < 5; tick += 1) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
         const persisted = JSON.parse(h.memory.files.get(statePath)!) as {
             prune: { messages: { blocksById: Record<string, { startId: string }> } }
         }
         const blocks = Object.values(persisted.prune.messages.blocksById)
-        assert.equal(blocks.length, 2, "both publications must survive")
-        assert.deepEqual(blocks.map((block) => block.startId).sort(), ["@1@", "@3@"])
+        assert.equal(blocks.length, 1, "only the active run's block may be published")
+        assert.equal(blocks[0]?.startId, "@3@")
+        assert.ok(
+            stateWrites.every((payload) => !payload.includes('"startId": "@1@"')),
+            "the discarded request must never execute after the active run finishes",
+        )
+        assert.equal(h.lockCalls.release, 1, "the active run releases its lock once")
     } finally {
         // Every exit path releases the gate and drains the worker write, the
-        // queued in-band tool, and the run, so a failed assertion cannot leave
-        // a serial section held or an unhandled rejection behind.
+        // discarded in-band tool, and the run, so a failed assertion cannot
+        // leave a serial section held or an unhandled rejection behind.
         releaseWorker()
         await workerWrite?.catch(() => {})
         await inBand?.catch(() => {})
@@ -10520,5 +10539,591 @@ test("the enabled agent OOB tool registers in V2 and explains approval in ask mo
         assert.equal(h.created.length, 0, "ask mode must not create a worker")
     } finally {
         await cleanup!()
+    }
+})
+
+test("a second dcp.compress RPC request rejects immediately while the first is active", async () => {
+    let releaseRun!: () => void
+    const runGate = new Promise<void>((resolve) => {
+        releaseRun = resolve
+    })
+    let runStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+        runStarted = resolve
+    })
+    let activeRuns = 0
+    const h = harness({
+        run: async () => {
+            activeRuns += 1
+            runStarted()
+            await runGate
+            activeRuns -= 1
+            return result()
+        },
+    })
+    let first: Promise<CompressResult | undefined> | undefined
+    try {
+        first = h.handler(input({ instruction: "first" }), failWith) as Promise<
+            CompressResult | undefined
+        >
+        await started
+        const callsBefore = {
+            verifyTarget: h.calls.verifyTarget,
+            loadPlan: h.calls.loadPlan,
+            load: h.calls.load,
+            run: h.calls.run,
+        }
+        const acquiresBefore = h.lockCalls.acquire
+
+        for (const secondInput of [
+            input({ instruction: "second" }),
+            input({ dryRun: true, instruction: "second dry" }),
+        ]) {
+            const outcome = await immediateOutcome(
+                h.handler(secondInput, failWith) as Promise<Record<string, any>>,
+            )
+            assert.equal(outcome.kind, "value")
+            const rejected = outcome.kind === "value" ? outcome.value : undefined
+            assert.equal(failureType(rejected), "alreadyRunning")
+            assert.match(rejected!.message, /already running for session/)
+            assert.equal(rejected!.data.sessionID, SESSION_ID)
+            assert.equal(h.calls.verifyTarget, callsBefore.verifyTarget)
+            assert.equal(h.calls.loadPlan, callsBefore.loadPlan)
+            assert.equal(h.calls.load, callsBefore.load)
+            assert.equal(h.calls.run, callsBefore.run)
+            assert.equal(h.lockCalls.acquire, acquiresBefore)
+            assert.equal(h.lockCalls.release, 0)
+            assert.equal(h.events.at(-1)?.name, "compressError")
+            assert.equal((h.events.at(-1)?.data as { code?: string }).code, "already-running")
+        }
+        assert.equal(activeRuns, 1)
+
+        releaseRun()
+        const firstResult = (await first) as CompressResult
+        assert.equal(firstResult.stopped, "completed")
+        assert.equal(activeRuns, 0)
+        assert.equal(h.lockCalls.release, 1)
+
+        const retry = (await h.handler(input({ instruction: "retry" }), failWith)) as CompressResult
+        assert.equal(retry.stopped, "completed")
+        assert.equal(h.calls.run, callsBefore.run + 1)
+    } finally {
+        releaseRun()
+        await first?.catch(() => {})
+    }
+})
+
+test("dcp.compress releases its admission after an early preflight failure", async () => {
+    let failVerify = true
+    const h = harness({
+        verifyTarget: async () => {
+            if (failVerify) {
+                throw new Error("verify exploded")
+            }
+        },
+    })
+    const failed = await h.handler(input(), failWith)
+    assert.equal(failureType(failed), "runFailed")
+    failVerify = false
+    const output = (await h.handler(input(), failWith)) as CompressResult
+    assert.equal(output.stopped, "completed")
+    assert.equal(h.calls.run, 1)
+})
+
+test("an in-band compression discards concurrent command, RPC, and compress_oob requests immediately", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_inband_active_${Date.now()}`
+    const otherSessionID = `ses_inband_other_${Date.now()}`
+    const entries = [
+        { id: "u-1", type: "user", text: "First question", time: { created: 1 } },
+        {
+            id: "a-1",
+            type: "assistant",
+            content: [{ type: "text", text: "First answer" }],
+            time: { created: 2 },
+        },
+        { id: "u-2", type: "user", text: "Second question", time: { created: 3 } },
+        {
+            id: "a-2",
+            type: "assistant",
+            content: [{ type: "text", text: "Second answer" }],
+            time: { created: 4 },
+        },
+    ]
+    const configIo = memoryConfig()
+    configIo.files.set(
+        configIo.configPath,
+        JSON.stringify({ compress: { outOfBandTool: true, outOfBand: "always" } }),
+    )
+    const sessionRecord = (id: string) => ({
+        id,
+        agent: "build",
+        model: { providerID: "provider", id: "model" },
+        location: { directory, workspaceID: "ws-1" },
+        permissions: [{ action: "compress", resource: "*", effect: "allow" as const }],
+    })
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [sessionID, sessionRecord(sessionID)],
+            [otherSessionID, sessionRecord(otherSessionID)],
+        ]),
+        entries: (id) => (id === sessionID || id === otherSessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+        config: configIo,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    const tool = h.tools.get("compress")
+    const oobTool = h.tools.get("compress_oob")
+    const command = h.commands.get("dcp-compress")
+    const host = getV2CommandHost(directory)
+    assert.ok(tool, "the in-band compress tool must be registered")
+    assert.ok(oobTool, "the opt-in agent OOB tool must be registered")
+    assert.ok(command, "the dcp-compress command must be registered")
+    assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
+
+    let releaseLoad!: () => void
+    const loadGate = new Promise<void>((resolve) => {
+        releaseLoad = resolve
+    })
+    let loadEntered!: () => void
+    const loadStarted = new Promise<void>((resolve) => {
+        loadEntered = resolve
+    })
+    const originalGet = h.ctx.session.get
+    let gated = false
+    h.ctx.session.get = async (input: any) => {
+        if (!gated && input.sessionID === sessionID) {
+            gated = true
+            loadEntered()
+            await loadGate
+        }
+        return originalGet(input)
+    }
+
+    const toolCtx = (messageID: string, id: string) => ({
+        sessionID,
+        agent: "build",
+        messageID,
+        id,
+        progress: async () => {},
+        ask: async () => {},
+    })
+    let first: Promise<any> | undefined
+    let snapshot: Promise<any> | undefined
+    try {
+        first = tool.execute(
+            {
+                topic: "first exchange",
+                content: [
+                    {
+                        startId: "@1@",
+                        endId: "@2@",
+                        summary: "Compressed the first exchange.",
+                    },
+                ],
+            },
+            toolCtx("a-1", "call-first"),
+        )
+        await loadStarted
+        const sessionGetsBefore = h.sessionGets()
+        const agentGetsBefore = h.agentGets()
+        const writesBefore = h.memory.writes.length
+        const lockAcquireBefore = h.lockCalls.acquire
+        const createdBefore = h.created.length
+
+        const secondInBand = await immediateOutcome(
+            tool.execute(
+                {
+                    topic: "second exchange",
+                    content: [
+                        {
+                            startId: "@3@",
+                            endId: "@4@",
+                            summary: "Compressed the second exchange.",
+                        },
+                    ],
+                },
+                toolCtx("a-2", "call-second"),
+            ),
+        )
+        assert.equal(secondInBand.kind, "error")
+        assert.match(
+            secondInBand.kind === "error" ? String((secondInBand.error as Error).message) : "",
+            /already active for this session/,
+        )
+
+        const oobAttempt = await immediateOutcome(
+            oobTool.execute({ instruction: "oob" }, { ...toolCtx("msg", "call-oob"), sessionID }),
+        )
+        assert.equal(oobAttempt.kind, "error")
+        assert.match(
+            oobAttempt.kind === "error" ? String((oobAttempt.error as Error).message) : "",
+            /already active for this session/,
+        )
+
+        const rpcAttempt = await immediateOutcome(
+            h.handlers.compress!({ sessionID, instruction: "rpc" }, rpcCallContext()) as Promise<
+                Record<string, any>
+            >,
+        )
+        assert.equal(rpcAttempt.kind, "value")
+        assert.equal(
+            rpcAttempt.kind === "value" ? failureType(rpcAttempt.value) : undefined,
+            "alreadyRunning",
+        )
+
+        const syntheticsBefore = h.synthetics.length
+        const commandAttempt = await immediateOutcome(
+            command.execute({
+                sessionID,
+                prompt: { text: "compress" },
+                delivery: "prompt",
+            }),
+        )
+        assert.equal(commandAttempt.kind, "value")
+        assert.ok(
+            h.synthetics
+                .slice(syntheticsBefore)
+                .some((notice) => notice.includes("already running")),
+            "the native command must announce the already-running outcome",
+        )
+
+        const noticesBeforeHost = h.synthetics.length
+        const hostAttempt = await immediateOutcome(
+            host.runOutOfBand!({ sessionID, instruction: "host" }),
+        )
+        assert.equal(hostAttempt.kind, "value")
+        assert.equal(hostAttempt.kind === "value" ? hostAttempt.value : "unexpected", undefined)
+        assert.ok(
+            h.synthetics
+                .slice(noticesBeforeHost)
+                .some((notice) => notice.includes("already running")),
+            "the delegated command host must announce the already-running outcome",
+        )
+
+        assert.equal(h.sessionGets(), sessionGetsBefore, "discarded requests must not load")
+        assert.equal(h.agentGets(), agentGetsBefore, "discarded requests must not resolve agents")
+        assert.equal(h.memory.writes.length, writesBefore, "discarded requests must not write")
+        assert.equal(h.lockCalls.acquire, lockAcquireBefore, "discarded requests must not lock")
+        assert.equal(h.created.length, createdBefore, "discarded requests must not run")
+        assert.ok(
+            !h.synthetics.some((notice) => notice.includes("DCP command failed")),
+            "a discard is not a command failure",
+        )
+
+        let snapshotSettled = false
+        snapshot = h.handlers.snapshot!({ sessionID }, rpcCallContext()).then((value) => {
+            snapshotSettled = true
+            return value
+        })
+        await nextTick()
+        assert.equal(
+            snapshotSettled,
+            false,
+            "non-compression serial work must keep waiting behind the active section",
+        )
+
+        const otherSessionResult = await tool.execute(
+            {
+                topic: "other session",
+                content: [
+                    {
+                        startId: "@1@",
+                        endId: "@2@",
+                        summary: "Compressed the other session.",
+                    },
+                ],
+            },
+            {
+                ...toolCtx("a-1", "call-other"),
+                sessionID: otherSessionID,
+            },
+        )
+        assert.match((otherSessionResult as any).content, /^Compressed/)
+
+        releaseLoad()
+        const firstResult = await first
+        assert.match((firstResult as any).content, /^Compressed/)
+        const snapshotResult = await snapshot
+        assert.ok(typeof snapshotResult === "object" && snapshotResult !== null)
+        assert.equal(snapshotSettled, true)
+
+        const retry = await tool.execute(
+            {
+                topic: "second exchange",
+                content: [
+                    {
+                        startId: "@3@",
+                        endId: "@4@",
+                        summary: "Compressed the second exchange.",
+                    },
+                ],
+            },
+            toolCtx("a-2", "call-retry"),
+        )
+        assert.match((retry as any).content, /^Compressed/)
+        assert.equal(h.created.length, 0, "discarded requests never create a compression worker")
+        assert.equal(h.lockCalls.acquire, 0, "discarded requests never acquire the OOB lock")
+    } finally {
+        releaseLoad()
+        await first?.catch(() => {})
+        await snapshot?.catch(() => {})
+        await cleanup?.()
+    }
+})
+
+test("an active compress_oob discards concurrent compression entry points immediately", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_oob_active_${Date.now()}`
+    const entries = [
+        { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+        {
+            id: "a1",
+            type: "assistant",
+            agent: "build",
+            time: { created: 2 },
+            content: [{ type: "text", text: "done" }],
+        },
+    ]
+    const configIo = memoryConfig()
+    configIo.files.set(
+        configIo.configPath,
+        JSON.stringify({ compress: { outOfBandTool: true, outOfBand: "always" } }),
+    )
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+        config: configIo,
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    const oobTool = h.tools.get("compress_oob")
+    const inBandTool = h.tools.get("compress")
+    const command = h.commands.get("dcp-compress")
+    const host = getV2CommandHost(directory)
+    assert.ok(oobTool, "the opt-in agent OOB tool must be registered")
+    assert.ok(inBandTool, "the in-band compress tool must be registered")
+    assert.ok(command, "the dcp-compress command must be registered")
+    assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
+
+    let releaseWait!: () => void
+    const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve
+    })
+    let waitEntered!: () => void
+    const waitStarted = new Promise<void>((resolve) => {
+        waitEntered = resolve
+    })
+    h.ctx.session.wait = async () => {
+        waitEntered()
+        await waitGate
+    }
+    const toolCtx = {
+        sessionID,
+        agent: "build",
+        messageID: "msg-oob-active",
+        id: "call-oob-active",
+        progress: async () => {},
+        ask: async () => {},
+    }
+    let active: Promise<any> | undefined
+    try {
+        active = oobTool.execute({ instruction: "active" }, toolCtx)
+        await waitStarted
+        assert.equal(h.created.length, 1, "the active OOB run must have created its child")
+        const sessionGetsBefore = h.sessionGets()
+        const agentGetsBefore = h.agentGets()
+        const writesBefore = h.memory.writes.length
+        const lockAcquireBefore = h.lockCalls.acquire
+        assert.equal(lockAcquireBefore, 1)
+        assert.equal(h.lockCalls.release, 0, "the active run still owns the lock")
+
+        const secondOob = await immediateOutcome(
+            oobTool.execute({ instruction: "second" }, toolCtx),
+        )
+        assert.equal(secondOob.kind, "error")
+        assert.match(
+            secondOob.kind === "error" ? String((secondOob.error as Error).message) : "",
+            /already active for this session/,
+        )
+
+        const inBandAttempt = await immediateOutcome(
+            inBandTool.execute(
+                {
+                    topic: "in-band",
+                    content: [
+                        {
+                            startId: "@1@",
+                            endId: "@2@",
+                            summary: "Discarded in-band compression.",
+                        },
+                    ],
+                },
+                toolCtx,
+            ),
+        )
+        assert.equal(inBandAttempt.kind, "error")
+        assert.match(
+            inBandAttempt.kind === "error" ? String((inBandAttempt.error as Error).message) : "",
+            /already active for this session/,
+        )
+
+        const rpcAttempt = await immediateOutcome(
+            h.handlers.compress!({ sessionID, instruction: "rpc" }, rpcCallContext()) as Promise<
+                Record<string, any>
+            >,
+        )
+        assert.equal(rpcAttempt.kind, "value")
+        assert.equal(
+            rpcAttempt.kind === "value" ? failureType(rpcAttempt.value) : undefined,
+            "alreadyRunning",
+        )
+
+        const noticesBeforeCommand = h.synthetics.length
+        const commandAttempt = await immediateOutcome(
+            command.execute({
+                sessionID,
+                prompt: { text: "compress" },
+                delivery: "prompt",
+            }),
+        )
+        assert.equal(commandAttempt.kind, "value")
+        assert.ok(
+            h.synthetics
+                .slice(noticesBeforeCommand)
+                .some((notice) => notice.includes("already running")),
+            "the automatic command trigger must announce the already-running outcome",
+        )
+
+        const noticesBeforeHost = h.synthetics.length
+        const hostAttempt = await immediateOutcome(
+            host.runOutOfBand!({ sessionID, instruction: "host" }),
+        )
+        assert.equal(hostAttempt.kind, "value")
+        assert.equal(hostAttempt.kind === "value" ? hostAttempt.value : "unexpected", undefined)
+        assert.ok(
+            h.synthetics
+                .slice(noticesBeforeHost)
+                .some((notice) => notice.includes("already running")),
+            "the delegated host must announce the already-running outcome",
+        )
+
+        assert.equal(h.sessionGets(), sessionGetsBefore, "discarded requests must not load")
+        assert.equal(h.agentGets(), agentGetsBefore, "discarded requests must not resolve agents")
+        assert.equal(h.memory.writes.length, writesBefore, "discarded requests must not write")
+        assert.equal(h.lockCalls.acquire, lockAcquireBefore, "discarded requests must not lock")
+        assert.equal(h.lockCalls.release, 0, "discarded requests must not release the active lock")
+        assert.equal(h.created.length, 1, "discarded requests must not start a run")
+        assert.ok(
+            !h.synthetics.some((notice) => notice.includes("DCP command failed")),
+            "a discard is not a command failure",
+        )
+
+        releaseWait()
+        const output = (await active) as { output: string }
+        assert.match(output.output, /Out-of-band compression finished/)
+        assert.match(output.output, /stopped:/)
+        assert.equal(h.lockCalls.release, 1)
+        assert.deepEqual(h.removed, h.created)
+        for (let tick = 0; tick < 5; tick += 1) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        assert.equal(h.created.length, 1, "no discarded request may run after completion")
+        assert.equal(h.lockCalls.acquire, 1)
+    } finally {
+        releaseWait()
+        await active?.catch(() => {})
+        await cleanup?.()
+    }
+})
+
+test("a command host cooldown rejection releases its compression admission", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_cmd_host_cooldown_${Date.now()}`
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand, "the V2 command host must be registered")
+        const first = await host.runOutOfBand({ sessionID, instruction: "first" })
+        assert.equal(first?.stopped, "completed")
+        const second = await host.runOutOfBand({ sessionID, instruction: "first" })
+        assert.equal(second, undefined, "the cooldown request must not start a run")
+        assert.ok(
+            h.synthetics.some((notice) => notice.includes("completed recently")),
+            "the cooldown notice must be announced",
+        )
+        const third = await host.runOutOfBand({ sessionID, instruction: "second" })
+        assert.equal(third?.stopped, "completed", "the cooldown must not leak admission")
+        assert.equal(h.created.length, 2)
+        assert.equal(h.lockCalls.acquire, 2)
+        assert.equal(h.lockCalls.release, 2)
+    } finally {
+        await cleanup?.()
     }
 })

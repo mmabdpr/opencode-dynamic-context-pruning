@@ -120,6 +120,68 @@ export function isOobLockedError(error: unknown): error is OobLockedError {
     )
 }
 
+export const COMPRESSION_ALREADY_ACTIVE_MESSAGE =
+    "A compression is already active for this session."
+
+/** A compression request arrived while this session's compression was active. */
+export class CompressionInProgressError extends Error {
+    readonly code = "COMPRESSION_IN_PROGRESS"
+
+    constructor(readonly sessionID: string) {
+        super(COMPRESSION_ALREADY_ACTIVE_MESSAGE)
+        this.name = "CompressionInProgressError"
+    }
+}
+
+export interface CompressionAdmission {
+    readonly sessionID: string
+    /** Idempotent release of this request's in-process admission. */
+    release(): void
+}
+
+/**
+ * Process-local admission for the one compression allowed per session. The
+ * cross-process lock remains the authority across processes; this guard closes
+ * the in-process window where a second entry point would otherwise wait behind
+ * `serial(sessionID)` and run back-to-back once the active compression ends.
+ * Admission never queues and never waits.
+ */
+export interface CompressionAdmissionGuard {
+    /**
+     * Claim the session's compression slot without waiting. Returns undefined
+     * when a compression is already active or admitted for that session.
+     */
+    tryEnter(sessionID: string): CompressionAdmission | undefined
+    /** Drop every in-process admission (plugin disposal). */
+    clear(): void
+}
+
+export function createCompressionAdmissionGuard(): CompressionAdmissionGuard {
+    const active = new Set<string>()
+    return {
+        tryEnter(sessionID) {
+            if (active.has(sessionID)) {
+                return undefined
+            }
+            active.add(sessionID)
+            let released = false
+            return {
+                sessionID,
+                release() {
+                    if (released) {
+                        return
+                    }
+                    released = true
+                    active.delete(sessionID)
+                },
+            }
+        },
+        clear() {
+            active.clear()
+        },
+    }
+}
+
 export interface OobLockHandle {
     readonly sessionID: string
     readonly lockPath: string
