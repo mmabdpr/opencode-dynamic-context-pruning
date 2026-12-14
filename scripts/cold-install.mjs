@@ -88,6 +88,16 @@ const plugin = await import(${JSON.stringify(PACKAGE_NAME)})
 if (!plugin.default || typeof plugin.default !== "object") {
     throw new Error("plugin entry has no default export object")
 }
+const tui = await import(${JSON.stringify(`${PACKAGE_NAME}/tui`)})
+if (!tui.default || typeof tui.default !== "object") {
+    throw new Error("TUI entry has no default export object")
+}
+if (tui.default.id !== "opencode-dcp") {
+    throw new Error(\`TUI entry id is \${JSON.stringify(tui.default.id)}, expected "opencode-dcp"\`)
+}
+if (typeof tui.default.setup !== "function") {
+    throw new Error("TUI entry default export has no setup function")
+}
 const pluginUrl = import.meta.resolve(${JSON.stringify(PACKAGE_NAME)})
 const tuiUrl = import.meta.resolve(${JSON.stringify(`${PACKAGE_NAME}/tui`)})
 if (!pluginUrl.endsWith("/dist/index.js")) {
@@ -99,7 +109,16 @@ if (!tuiUrl.endsWith("/dist/tui.js")) {
 console.log(pluginUrl)
 console.log(tuiUrl)
 `
-    const resolved = runNode(["--input-type=module", "--eval", probe], { cwd: appDir })
+    let resolved
+    try {
+        resolved = runNode(["--input-type=module", "--eval", probe], { cwd: appDir })
+    } catch (error) {
+        const detail =
+            typeof error?.stderr === "string" && error.stderr.trim().length > 0
+                ? error.stderr.trim()
+                : String(error?.message ?? error)
+        fail(`packed plugin and TUI entries failed to load: ${detail}`)
+    }
     const [pluginUrl, tuiUrl] = resolved.trim().split("\n")
     console.log(`plugin entry resolved: ${pluginUrl}`)
     console.log(`tui entry resolved: ${tuiUrl}`)
