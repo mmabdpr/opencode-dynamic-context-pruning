@@ -137,6 +137,18 @@ export interface CompressionAdmission {
     readonly sessionID: string
     /** Idempotent release of this request's in-process admission. */
     release(): void
+    /**
+     * Keep this admission as the reservation for the prompt emitted by a
+     * manual compression command. The reservation is released by `release()`
+     * if the prompt's turn finishes without a compress tool call, or handed
+     * off to the corresponding in-band compress tool invocation.
+     */
+    retainForPrompt(): void
+    /**
+     * Drop only the prompt handoff allowance while keeping the admission slot
+     * occupied until the command's outer cleanup finally releases it.
+     */
+    cancelPromptRetention(): void
 }
 
 /**
@@ -145,39 +157,92 @@ export interface CompressionAdmission {
  * the in-process window where a second entry point would otherwise wait behind
  * `serial(sessionID)` and run back-to-back once the active compression ends.
  * Admission never queues and never waits.
+ *
+ * Entries are process-wide so a plugin setup replacing an older setup still
+ * sees in-flight work from that older instance. A slot is retired only when
+ * its owner settles (releases it); setup cleanup never clears a live slot.
  */
 export interface CompressionAdmissionGuard {
     /**
      * Claim the session's compression slot without waiting. Returns undefined
-     * when a compression is already active or admitted for that session.
+     * when a compression is already active, reserved, or admitted for that
+     * session. This entry point never consumes a prompt reservation.
      */
     tryEnter(sessionID: string): CompressionAdmission | undefined
-    /** Drop every in-process admission (plugin disposal). */
-    clear(): void
+    /**
+     * Admission for the model-facing in-band compress tool. It may take over
+     * the pending manual prompt reservation for the same session so the
+     * admitted prompt's tool call can run; every other active holder and every
+     * other entry point still fails immediately. When no slot is active it
+     * behaves like `tryEnter`.
+     */
+    tryEnterInBandTool(sessionID: string): CompressionAdmission | undefined
 }
 
+interface CompressionAdmissionSlot {
+    owner: object
+    reservedForPrompt: boolean
+}
+
+const processCompressionAdmissions = new Map<string, CompressionAdmissionSlot>()
+
 export function createCompressionAdmissionGuard(): CompressionAdmissionGuard {
-    const active = new Set<string>()
+    function makeAdmission(
+        sessionID: string,
+        slot: CompressionAdmissionSlot,
+    ): CompressionAdmission {
+        const admission: CompressionAdmission = {
+            sessionID,
+            release() {
+                if (slot.owner !== admission) {
+                    return
+                }
+                processCompressionAdmissions.delete(sessionID)
+                slot.owner = {}
+                slot.reservedForPrompt = false
+            },
+            retainForPrompt() {
+                if (slot.owner === admission) {
+                    slot.reservedForPrompt = true
+                }
+            },
+            cancelPromptRetention() {
+                if (slot.owner === admission) {
+                    slot.reservedForPrompt = false
+                }
+            },
+        }
+        slot.owner = admission
+        return admission
+    }
+
+    function claim(sessionID: string): CompressionAdmission {
+        const slot: CompressionAdmissionSlot = {
+            owner: {},
+            reservedForPrompt: false,
+        }
+        const admission = makeAdmission(sessionID, slot)
+        processCompressionAdmissions.set(sessionID, slot)
+        return admission
+    }
+
     return {
         tryEnter(sessionID) {
-            if (active.has(sessionID)) {
+            if (processCompressionAdmissions.has(sessionID)) {
                 return undefined
             }
-            active.add(sessionID)
-            let released = false
-            return {
-                sessionID,
-                release() {
-                    if (released) {
-                        return
-                    }
-                    released = true
-                    active.delete(sessionID)
-                },
-            }
+            return claim(sessionID)
         },
-        clear() {
-            active.clear()
+        tryEnterInBandTool(sessionID) {
+            const slot = processCompressionAdmissions.get(sessionID)
+            if (!slot) {
+                return claim(sessionID)
+            }
+            if (!slot.reservedForPrompt) {
+                return undefined
+            }
+            slot.reservedForPrompt = false
+            return makeAdmission(sessionID, slot)
         },
     }
 }
