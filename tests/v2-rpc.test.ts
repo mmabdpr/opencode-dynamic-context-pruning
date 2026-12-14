@@ -1493,9 +1493,10 @@ interface AtomicMemoryStorage {
     files: Map<string, string>
     writes: string[]
     renames: Array<{ from: string; to: string }>
-    reads: string[]
     /** Reads served while this adapter's publication guard was held. */
     guardedReads: string[]
+    /** Staged token recorded for a held guard path, or undefined when free. */
+    guardToken: (guardPath: string) => string | undefined
     /** Absolute path of the current guard holder, or null when free. */
     guardHolder: () => string | null
     /** Commit through the same guard/stage/rename path another process uses. */
@@ -1514,39 +1515,104 @@ function atomicMemoryStorage(): AtomicMemoryStorage {
     const dirs = new Set<string>()
     const writes: string[] = []
     const renames: Array<{ from: string; to: string }> = []
-    const reads: string[] = []
     const guardedReads: string[] = []
-    const waiters: Array<{
-        guardPath: string
-        grant: (owner: PublicationGuardOwner) => void
-    }> = []
-    let guard: PublicationGuardOwner | null = null
+    interface GuardWaiter {
+        token: string
+        signal?: AbortSignal
+        resolve: (owner: PublicationGuardOwner) => void
+        reject: (error: Error) => void
+        onAbort?: () => void
+    }
+    const guards = new Map<string, PublicationGuardOwner>()
+    const guardTokens = new Map<string, string>()
+    const waiters = new Map<string, GuardWaiter[]>()
     let nextGuardIno = 1
     let externalNonce = 0
 
-    function grant(guardPath: string): PublicationGuardOwner {
+    function abortError(): Error {
+        return Object.assign(new Error("publication guard wait aborted"), {
+            name: "AbortError",
+        })
+    }
+
+    function grant(guardPath: string, token: string): PublicationGuardOwner {
         const owner = { path: guardPath, dev: 1, ino: nextGuardIno++ }
-        guard = owner
+        guards.set(guardPath, owner)
+        guardTokens.set(guardPath, token)
         return owner
     }
 
-    function acquire(guardPath: string): Promise<PublicationGuardOwner> {
-        if (!guard) {
-            return Promise.resolve(grant(guardPath))
+    function removeWaiter(guardPath: string, waiter: GuardWaiter): void {
+        const queue = waiters.get(guardPath)
+        if (!queue) {
+            return
         }
-        return new Promise((resolve) => {
-            waiters.push({ guardPath, grant: resolve })
+        const index = queue.indexOf(waiter)
+        if (index >= 0) {
+            queue.splice(index, 1)
+        }
+        if (queue.length === 0) {
+            waiters.delete(guardPath)
+        }
+        if (waiter.onAbort) {
+            waiter.signal?.removeEventListener("abort", waiter.onAbort)
+        }
+    }
+
+    function acquire(
+        guardPath: string,
+        token: string,
+        signal?: AbortSignal,
+    ): Promise<PublicationGuardOwner> {
+        if (signal?.aborted) {
+            return Promise.reject(abortError())
+        }
+        if (!guards.has(guardPath)) {
+            return Promise.resolve(grant(guardPath, token))
+        }
+        const heldToken = guardTokens.get(guardPath)
+        if (heldToken !== token) {
+            // The production guard refuses to publish a baseline that no longer
+            // matches what was staged, so a mismatched token never waits.
+            return Promise.reject(
+                new Error(
+                    `publication guard token mismatch for ${guardPath}: ` +
+                        `held ${heldToken ?? "none"}, requested ${token}`,
+                ),
+            )
+        }
+        return new Promise((resolve, reject) => {
+            const waiter: GuardWaiter = { token, signal, resolve, reject }
+            const queue = waiters.get(guardPath) ?? []
+            queue.push(waiter)
+            waiters.set(guardPath, queue)
+            if (signal) {
+                waiter.onAbort = () => {
+                    removeWaiter(guardPath, waiter)
+                    reject(abortError())
+                }
+                signal.addEventListener("abort", waiter.onAbort, { once: true })
+            }
         })
     }
 
     function release(owner: PublicationGuardOwner): void {
-        if (!guard || guard.ino !== owner.ino) {
+        const holder = guards.get(owner.path)
+        if (!holder || holder.ino !== owner.ino) {
             throw new Error(`release without ownership: ${owner.path}`)
         }
-        guard = null
-        const waiter = waiters.shift()
+        guards.delete(owner.path)
+        guardTokens.delete(owner.path)
+        const queue = waiters.get(owner.path)
+        const waiter = queue?.shift()
+        if (!queue || queue.length === 0) {
+            waiters.delete(owner.path)
+        }
         if (waiter) {
-            waiter.grant(grant(waiter.guardPath))
+            if (waiter.onAbort) {
+                waiter.signal?.removeEventListener("abort", waiter.onAbort)
+            }
+            waiter.resolve(grant(owner.path, waiter.token))
         }
     }
 
@@ -1570,8 +1636,7 @@ function atomicMemoryStorage(): AtomicMemoryStorage {
             if (content === undefined) {
                 throw new Error(`ENOENT: ${path}`)
             }
-            reads.push(path)
-            if (guard) {
+            if (guards.has(`${path}.publish-guard`)) {
                 guardedReads.push(path)
             }
             return content
@@ -1590,7 +1655,7 @@ function atomicMemoryStorage(): AtomicMemoryStorage {
                 throw new Error(`ENOENT: ${path}`)
             }
         },
-        acquirePublicationGuard: (guardPath) => acquire(guardPath),
+        acquirePublicationGuard: (guardPath, token, signal) => acquire(guardPath, token, signal),
         releasePublicationGuard: async (owner) => release(owner),
     }
 
@@ -1599,12 +1664,12 @@ function atomicMemoryStorage(): AtomicMemoryStorage {
         files,
         writes,
         renames,
-        reads,
         guardedReads,
-        guardHolder: () => guard?.path ?? null,
+        guardToken: (guardPath) => guardTokens.get(guardPath),
+        guardHolder: () => guards.keys().next().value ?? null,
         commitExternally: async (path, content) => {
             const guardPath = `${path}.publish-guard`
-            const owner = await acquire(guardPath)
+            const owner = await acquire(guardPath, "state")
             try {
                 const tempPath = `${path}.tmp-external-${externalNonce++}`
                 writes.push(tempPath)
@@ -3133,9 +3198,10 @@ test("the atomic storage fake serializes publication guard ownership", async () 
     const memory = atomicMemoryStorage()
     const io = memory.storage.io!
     const guardPath = "/mem/dcp/ses_guard.json.publish-guard"
-    const first = await io.acquirePublicationGuard!(guardPath, "first")
+    const first = await io.acquirePublicationGuard!(guardPath, "state")
+    assert.equal(memory.guardToken(guardPath), "state")
     let secondAcquired = false
-    const second = io.acquirePublicationGuard!(guardPath, "second").then((owner) => {
+    const second = io.acquirePublicationGuard!(guardPath, "state").then((owner) => {
         secondAcquired = true
         return owner
     })
@@ -3146,8 +3212,72 @@ test("the atomic storage fake serializes publication guard ownership", async () 
     const owner = await second
     assert.equal(secondAcquired, true, "releasing the guard admits the next writer")
     assert.equal(owner.path, guardPath)
+    assert.equal(memory.guardToken(guardPath), "state")
     await io.releasePublicationGuard!(owner)
     assert.equal(memory.guardHolder(), null)
+    assert.equal(memory.guardToken(guardPath), undefined)
+})
+
+test("the atomic storage fake keys guards by path", async () => {
+    const memory = atomicMemoryStorage()
+    const io = memory.storage.io!
+    const firstPath = "/mem/dcp/first.json.publish-guard"
+    const secondPath = "/mem/dcp/second.json.publish-guard"
+    const first = await io.acquirePublicationGuard!(firstPath, "state")
+    // A different target's guard is independent: it must not wait for the
+    // first path and must record its own token.
+    const second = await io.acquirePublicationGuard!(secondPath, "state")
+    assert.equal(memory.guardToken(firstPath), "state")
+    assert.equal(memory.guardToken(secondPath), "state")
+    await io.releasePublicationGuard!(first)
+    assert.equal(memory.guardToken(firstPath), undefined)
+    assert.equal(memory.guardToken(secondPath), "state")
+    await io.releasePublicationGuard!(second)
+    assert.equal(memory.guardHolder(), null)
+})
+
+test("the atomic storage fake rejects mismatched tokens and aborted waits", async () => {
+    const memory = atomicMemoryStorage()
+    const io = memory.storage.io!
+    const guardPath = "/mem/dcp/ses_guard.json.publish-guard"
+    const first = await io.acquirePublicationGuard!(guardPath, "state")
+    await assert.rejects(
+        io.acquirePublicationGuard!(guardPath, "other"),
+        /publication guard token mismatch/,
+    )
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await assert.rejects(
+        io.acquirePublicationGuard!(
+            "/mem/dcp/pre-aborted.json.publish-guard",
+            "state",
+            preAborted.signal,
+        ),
+        { name: "AbortError" },
+    )
+
+    const controller = new AbortController()
+    let waiterSettled = false
+    const waiting = io.acquirePublicationGuard!(guardPath, "state", controller.signal)
+    waiting.then(
+        () => {
+            waiterSettled = true
+        },
+        () => {
+            waiterSettled = true
+        },
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(waiterSettled, false, "a waiter must stay pending until it is aborted")
+    controller.abort()
+    await assert.rejects(waiting, { name: "AbortError" })
+    assert.equal(waiterSettled, true, "aborting the wait must settle the waiter")
+    // The aborted waiter was removed, so release admits nobody and the guard
+    // stays free instead of being granted to a cancelled publication.
+    await io.releasePublicationGuard!(first)
+    assert.equal(memory.guardHolder(), null)
+    assert.equal(memory.guardToken(guardPath), undefined)
 })
 
 test("persistStagedSessionState writes nothing when the fence revokes", async () => {
