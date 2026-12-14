@@ -1,3 +1,10 @@
+/**
+ * Legacy auto-update check retained only for the `createServer` compatibility
+ * factory in `index.ts`. The V2 plugin entry never calls `startAutoUpdate`, so
+ * auto-update is unsupported on the V2 host. This module and its test stay
+ * until the legacy factory and the rest of the V1 surface are removed; do not
+ * wire new hosts to it.
+ */
 import { readFile as fsReadFile, rm as fsRm } from "node:fs/promises"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
