@@ -22,6 +22,7 @@ mkdirSync(testConfigHome, { recursive: true })
 function buildConfig(mode: "message" | "range"): PluginConfig {
     return {
         enabled: true,
+        autoUpdate: false,
         debug: false,
         pruneNotification: "off",
         pruneNotificationType: "chat",
@@ -54,6 +55,11 @@ function buildConfig(mode: "message" | "range"): PluginConfig {
             protectedTools: ["task"],
             protectTags: false,
             protectUserMessages: false,
+            summaryBuffer: false,
+            outOfBand: "off",
+            outOfBandChunkTokens: 1,
+            outOfBandMaxChunks: 1,
+            outOfBandTool: false,
         },
         strategies: {
             deduplication: {
@@ -97,6 +103,9 @@ function toolPart(
             status: "completed" as const,
             input: { description: "demo" },
             output,
+            title: "demo",
+            metadata: {},
+            time: { start: 1, end: 2 },
         },
     }
 }

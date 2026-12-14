@@ -298,10 +298,18 @@ export async function watch(directory, destination = join(directory, "readable")
         const buffer = Buffer.alloc(65536)
         try {
             while (true) {
-                const { bytesRead } = await handle.read(buffer, 0, buffer.length, state.offset)
-                if (!bytesRead) break
-                state.offset += bytesRead
-                await consume(state.decoder.write(buffer.subarray(0, bytesRead)))
+                while (true) {
+                    const { bytesRead } = await handle.read(buffer, 0, buffer.length, state.offset)
+                    if (!bytesRead) break
+                    state.offset += bytesRead
+                    await consume(state.decoder.write(buffer.subarray(0, bytesRead)))
+                }
+                // A watch event can fire while the writer is still filling the
+                // file, and no later event is guaranteed after a coalesced
+                // rename/write. Re-stat so bytes that landed during the first
+                // read are drained instead of stranded behind a missing event.
+                const info = await stat(file)
+                if (info.size <= state.offset) break
             }
         } finally {
             await handle.close()
@@ -309,7 +317,9 @@ export async function watch(directory, destination = join(directory, "readable")
     }
     async function readHttp(prefix) {
         let state = http.get(prefix)
-        if (state?.ended) return
+        // An end marker can be observed before the body append that precedes it
+        // on disk is drained. Revisit instead of returning on `ended`, or those
+        // bytes stay stranded behind an already-seen end event.
         if (!state) {
             const record = await optional(`${prefix}request.json`)
             if (!record) return

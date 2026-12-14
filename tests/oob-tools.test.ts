@@ -354,7 +354,7 @@ function createHarness(
     }
 
     async function call(name: string, args: Record<string, unknown>, childID = "child-1") {
-        const descriptor = tools.get(name)
+        const descriptor = tools.get(name as "dcp_oob_overview")
         assert.ok(descriptor, `missing tool ${name}`)
         const result = await descriptor.execute(args, {
             id: "call-oob",
@@ -1113,7 +1113,7 @@ test("a non-expiry worker rejection at the exact deadline fails instead of repor
     )
     assert.equal(result.rounds, 1)
     assert.equal(result.chunks, 0)
-    assert.equal(result.publication.kind, "skipped", "a failed round must not publish")
+    assert.equal(result.publication!.kind, "skipped", "a failed round must not publish")
     assert.equal(harness.legacyCalls.length, 0)
     assert.deepEqual(interrupts, [childID])
     assert.equal(notices.length, 1)
@@ -1206,7 +1206,7 @@ test("an unrelated rejection after a recorded deadline rejection stays a failure
         )
         assert.equal(result.rounds, 1)
         assert.equal(result.chunks, 0)
-        assert.equal(result.publication.kind, "skipped", "a failed round must not publish")
+        assert.equal(result.publication!.kind, "skipped", "a failed round must not publish")
         assert.equal(harness.legacyCalls.length, 0)
         assert.deepEqual(interrupts, [childID])
         assert.equal(notices.length, 1)
@@ -1280,7 +1280,7 @@ test("a deadline error two cause levels deep is not deadline evidence", async ()
     )
     assert.equal(result.rounds, 1)
     assert.equal(result.chunks, 0)
-    assert.equal(result.publication.kind, "skipped", "a failed round must not publish")
+    assert.equal(result.publication!.kind, "skipped", "a failed round must not publish")
     assert.equal(harness.legacyCalls.length, 0)
     assert.deepEqual(interrupts, [childID])
     assert.equal(notices.length, 1)
@@ -1543,7 +1543,7 @@ test("a lock takeover observed while the worker disposal is pending wins over a 
         lockLostObserved = resolve
     })
     const logWarn = harness.host.logger.warn.bind(harness.host.logger)
-    harness.host.logger.warn = (message: string, ...rest: unknown[]) => {
+    harness.host.logger.warn = async (message: string, ...rest: unknown[]) => {
         if (message.includes("lock was taken over")) {
             lockLostObserved()
         }
@@ -1662,7 +1662,7 @@ test("a lock takeover observed while the worker disposal is pending wins over a 
     assert.equal(result.stopped, "failed", "a takeover must not be reported as a timeout")
     assert.equal(result.rounds, 1)
     assert.equal(result.chunks, 0)
-    assert.equal(result.publication.kind, "skipped", "a lost lock must block publication")
+    assert.equal(result.publication!.kind, "skipped", "a lost lock must block publication")
     assert.equal(harness.legacyCalls.length, 0)
     assert.equal(writes.length, 0, "a revoked run must not persist")
     assert.deepEqual(
@@ -1699,7 +1699,7 @@ test("a takeover observed after the round re-read still fails the run", async ()
         lockLostObserved = resolve
     })
     const logWarn = harness.host.logger.warn.bind(harness.host.logger)
-    harness.host.logger.warn = (message: string, ...rest: unknown[]) => {
+    harness.host.logger.warn = async (message: string, ...rest: unknown[]) => {
         if (message.includes("lock was taken over")) lockLostObserved()
         logWarn(message, ...rest)
     }
@@ -1816,7 +1816,7 @@ test("a takeover observed after the round re-read still fails the run", async ()
     )
     assert.equal(result.rounds, 1)
     assert.equal(result.chunks, 0)
-    assert.equal(result.publication.kind, "skipped", "a lost lock must block publication")
+    assert.equal(result.publication!.kind, "skipped", "a lost lock must block publication")
     assert.equal(harness.legacyCalls.length, 0)
     assert.equal(writes.length, 0, "a revoked run must not persist")
     assert.deepEqual(interrupts, [childID], "the round disposes the child exactly once")
@@ -1979,7 +1979,7 @@ test("a worker creation rejection during the startup timeout fails closed", asyn
             "a create rejection must not become a timeout partial",
         )
         assert.equal(result.rounds, 0)
-        assert.equal(result.publication.kind, "skipped", "an uncreated worker must not publish")
+        assert.equal(result.publication!.kind, "skipped", "an uncreated worker must not publish")
         assert.equal(harness.legacyCalls.length, 0)
         assert.equal(writes.length, 0, "a failed create must not persist")
         // No child ever existed, so the failed create cannot interrupt anything.
@@ -2094,7 +2094,7 @@ test("a wall-clock expiry before the monotonic deadline fails instead of timing 
         )
         assert.equal(result.rounds, 1)
         assert.equal(result.chunks, 0)
-        assert.equal(result.publication.kind, "skipped", "a failed round must not publish")
+        assert.equal(result.publication!.kind, "skipped", "a failed round must not publish")
         assert.equal(harness.legacyCalls.length, 0)
         assert.equal(writes.length, 0, "a failed round must not persist")
         assert.deepEqual(interrupts, [childID])

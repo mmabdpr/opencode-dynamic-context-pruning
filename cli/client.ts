@@ -46,14 +46,21 @@ export async function probeServerHealth(
 ): Promise<boolean> {
     const fetchImpl = options.fetchImpl ?? fetch
     const timeoutMs = options.timeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS
+    // A referenced timer is mandatory: AbortSignal.timeout() uses an unref'd
+    // timer, so a pending probe can silently outlive the event loop and let
+    // node:test cancel the surrounding test (R-0008). Clear it on every path.
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
         const response = await fetchImpl(`${server.url}/global/health`, {
             headers: authHeaders(server),
-            signal: AbortSignal.timeout(timeoutMs),
+            signal: controller.signal,
         })
         return response.ok === true
     } catch {
         return false
+    } finally {
+        clearTimeout(timer)
     }
 }
 

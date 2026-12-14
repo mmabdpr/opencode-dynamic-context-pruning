@@ -12,6 +12,7 @@ import { resolveSystemPromptTokens } from "../lib/system-prompt"
 function buildConfig(maxContextLimit: number, minContextLimit = 1): PluginConfig {
     return {
         enabled: true,
+        autoUpdate: false,
         debug: false,
         pruneNotification: "off",
         pruneNotificationType: "chat",
@@ -45,6 +46,10 @@ function buildConfig(maxContextLimit: number, minContextLimit = 1): PluginConfig
             protectedTools: ["task"],
             protectTags: false,
             protectUserMessages: false,
+            outOfBand: "off",
+            outOfBandChunkTokens: 1,
+            outOfBandMaxChunks: 1,
+            outOfBandTool: false,
         },
         strategies: {
             deduplication: {
@@ -85,7 +90,7 @@ function buildCompactedMessages(): WithParts[] {
                 sessionID,
                 agent: "assistant",
                 time: { created: 1 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [
                 textPart(
                     "msg-user-summary",
@@ -112,7 +117,7 @@ function buildCompactedMessages(): WithParts[] {
                         write: 0,
                     },
                 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [
                 textPart(
                     "msg-assistant-summary",
@@ -129,7 +134,7 @@ function buildCompactedMessages(): WithParts[] {
                 sessionID,
                 agent: "assistant",
                 time: { created: 3 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [
                 textPart(
                     "msg-user-follow-up",
@@ -161,7 +166,7 @@ function buildPostCompactionAssistantMessage(): WithParts {
                     write: 0,
                 },
             },
-        } as WithParts["info"],
+        } as unknown as WithParts["info"],
         parts: [
             textPart(
                 "msg-assistant-post-compaction",
@@ -185,6 +190,7 @@ function createActiveBlock(
         deactivatedByUser: false,
         compressedTokens: 0,
         summaryTokens,
+        durationMs: 0,
         mode: "message",
         topic: `Summary ${blockId}`,
         batchTopic: `Summary ${blockId}`,
@@ -311,7 +317,7 @@ test("analyzeContextTokens subtracts a compacted first user from the system esti
                 sessionID: "ses_context_tokens",
                 agent: "assistant",
                 time: { created: 1 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("msg-first", "ses_context_tokens", "msg-first-part", firstUserText)],
         },
         {
@@ -327,7 +333,7 @@ test("analyzeContextTokens subtracts a compacted first user from the system esti
                     reasoning: 0,
                     cache: { read: 0, write: 0 },
                 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [
                 textPart(
                     "msg-first-assistant",
@@ -344,7 +350,7 @@ test("analyzeContextTokens subtracts a compacted first user from the system esti
                 sessionID: "ses_context_tokens",
                 agent: "assistant",
                 time: { created: 3 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("msg-second", "ses_context_tokens", "msg-second-part", "next")],
         },
         {
@@ -360,7 +366,7 @@ test("analyzeContextTokens subtracts a compacted first user from the system esti
                     reasoning: 0,
                     cache: { read: 0, write: 0 },
                 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [
                 textPart(
                     "msg-second-assistant",
@@ -411,7 +417,7 @@ test("uses measured system tokens instead of a historical first-active assistant
                     reasoning: 0,
                     cache: { read: 0, write: 0 },
                 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [],
         },
         {
@@ -421,7 +427,7 @@ test("uses measured system tokens instead of a historical first-active assistant
                 sessionID: "ses_system_metric",
                 agent: "assistant",
                 time: { created: 150 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("msg-next-user", "ses_system_metric", "next-user", "next request")],
         },
         {
@@ -437,7 +443,7 @@ test("uses measured system tokens instead of a historical first-active assistant
                     reasoning: 0,
                     cache: { read: 0, write: 0 },
                 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("msg-current-assistant", "ses_system_metric", "current", "done")],
         },
     ]
@@ -471,7 +477,7 @@ test("reports an unknown system baseline after compaction without a measurement"
                     reasoning: 0,
                     cache: { read: 0, write: 0 },
                 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [],
         },
         {
@@ -481,7 +487,7 @@ test("reports an unknown system baseline after compaction without a measurement"
                 sessionID: "ses_system_unknown",
                 agent: "assistant",
                 time: { created: 150 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("msg-user", "ses_system_unknown", "user", "next")],
         },
         {
@@ -497,7 +503,7 @@ test("reports an unknown system baseline after compaction without a measurement"
                     reasoning: 0,
                     cache: { read: 0, write: 0 },
                 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("msg-assistant", "ses_system_unknown", "assistant", "done")],
         },
     ]
@@ -530,7 +536,7 @@ test("counts active compression summaries exactly once", () => {
                 sessionID: "ses_summary_metric",
                 agent: "assistant",
                 time: { created: 1 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("old-user", "ses_summary_metric", "old", "old text")],
         },
         {
@@ -546,7 +552,7 @@ test("counts active compression summaries exactly once", () => {
                     reasoning: 0,
                     cache: { read: 0, write: 0 },
                 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("visible-assistant", "ses_summary_metric", "reply", "reply")],
         },
     ]
@@ -581,7 +587,7 @@ test("does not double count an injected DCP summary", () => {
                 sessionID: "ses_summary_injected",
                 agent: "assistant",
                 time: { created: 1 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [
                 textPart(
                     "msg_dcp_summary_injected",
@@ -598,7 +604,7 @@ test("does not double count an injected DCP summary", () => {
                 sessionID: "ses_summary_injected",
                 agent: "assistant",
                 time: { created: 2 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("msg-visible-user", "ses_summary_injected", "hello", "hello")],
         },
         {
@@ -614,7 +620,7 @@ test("does not double count an injected DCP summary", () => {
                     reasoning: 0,
                     cache: { read: 0, write: 0 },
                 },
-            } as WithParts["info"],
+            } as unknown as WithParts["info"],
             parts: [textPart("msg-visible-assistant", "ses_summary_injected", "world", "world")],
         },
     ]
@@ -636,7 +642,7 @@ test("getCurrentParams tolerates user messages without model metadata", () => {
             },
             parts: [textPart("user-without-model", "ses_missing_model", "text", "hello")],
         },
-    ] as WithParts[]
+    ] as unknown as WithParts[]
 
     const params = getCurrentParams(createSessionState(), messages, {
         debug() {},
@@ -664,7 +670,7 @@ function promptMessage(
             sessionID: "ses_system_prompt",
             time: { created },
             ...info,
-        } as WithParts["info"],
+        } as unknown as WithParts["info"],
         parts,
     }
 }
@@ -875,7 +881,7 @@ test("getCurrentTokenUsage tolerates partial token reports", () => {
             tokens: { output: 5 },
         },
         parts: [],
-    } as WithParts
+    } as unknown as WithParts
 
     assert.equal(getCurrentTokenUsage(state, [message]), 5)
 })
@@ -891,7 +897,7 @@ test("getCurrentTokenUsage skips assistants without output tokens", () => {
             tokens: { output: 0 },
         },
         parts: [],
-    } as WithParts
+    } as unknown as WithParts
     const noTokens = {
         info: {
             id: "no-tokens",
@@ -900,7 +906,7 @@ test("getCurrentTokenUsage skips assistants without output tokens", () => {
             time: { created: 2 },
         },
         parts: [],
-    } as WithParts
+    } as unknown as WithParts
 
     assert.equal(getCurrentTokenUsage(state, [zeroOutput]), 0)
     assert.equal(getCurrentTokenUsage(state, [noTokens]), 0)

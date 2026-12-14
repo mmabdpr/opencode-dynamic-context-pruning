@@ -37,7 +37,7 @@ function config(mode: "range" | "message" = "range"): PluginConfig {
         strategies: { deduplication: { enabled: false }, purgeErrors: { enabled: false } },
         pruneNotification: "off",
         protectedFilePatterns: [],
-    } as PluginConfig
+    } as unknown as PluginConfig
 }
 
 function messages(sessionID: string): WithParts[] {
@@ -273,7 +273,7 @@ test("V2 prompt defaults, schemas and reloads all describe compact IDs", () => {
         const { tool } = fixture(mode)
         assert.match(tool.description, /@4@/)
         assert.doesNotMatch(tool.description, /mNNNN|m000\d|dcp-message-id|XML/)
-        const schema = tool.args.content.element.shape
+        const schema = (tool.args.content as any).element.shape
         assert.match((mode === "range" ? schema.startId : schema.messageId).description, /@1@/)
     }
     const overrides = join(process.env.OPENCODE_CONFIG_DIR!, "dcp-prompts", "overrides")

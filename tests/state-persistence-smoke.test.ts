@@ -62,6 +62,11 @@ function buildConfig(): PluginConfig {
             protectedTools: [],
             protectTags: false,
             protectUserMessages: false,
+            summaryBuffer: false,
+            outOfBand: "off",
+            outOfBandChunkTokens: 1,
+            outOfBandMaxChunks: 1,
+            outOfBandTool: false,
         },
         strategies: {
             deduplication: {
@@ -86,7 +91,7 @@ function buildMessages(sessionID: string): WithParts[] {
                 sessionID,
                 time: { created: 1 },
             } as WithParts["info"],
-            parts: [{ type: "text", text: "Investigate the persistence path" }],
+            parts: [{ type: "text", text: "Investigate the persistence path" } as any],
         },
         {
             info: {
@@ -95,7 +100,9 @@ function buildMessages(sessionID: string): WithParts[] {
                 sessionID,
                 time: { created: 2 },
             } as WithParts["info"],
-            parts: [{ type: "text", text: "The default adapter resolves the XDG data root" }],
+            parts: [
+                { type: "text", text: "The default adapter resolves the XDG data root" } as any,
+            ],
         },
     ]
 }
@@ -180,7 +187,7 @@ test("smoke: a compression write lands under the real XDG storage root", async (
         const raw = await readFile(sessionFile, "utf-8")
         const persisted = JSON.parse(raw) as PersistedSessionState
         assert.equal(persisted.lastUpdated, new Date(FIXED_NOW).toISOString())
-        const block = persisted.prune.messages.blocksById["1"]
+        const block = persisted.prune.messages!.blocksById["1"]
         assert.ok(block)
         // The block that reached disk came from this executed call, not from a
         // hand-seeded state object.
@@ -191,11 +198,11 @@ test("smoke: a compression write lands under the real XDG storage root", async (
         assert.equal(block.topic, "Smoke")
         assert.equal(block.active, true)
         assert.match(block.summary, /Captured the persistence investigation\./)
-        assert.equal(persisted.prune.messages.activeBlockIds.includes(1), true)
+        assert.equal(persisted.prune.messages!.activeBlockIds.includes(1), true)
         assert.equal(persisted.stats.totalPruneTokens, block.compressedTokens)
 
         const loaded = await loadSessionState(sessionID, logger, { now: () => FIXED_NOW })
-        assert.equal(loaded?.prune.messages.blocksById["1"]?.compressCallId, "call-smoke")
+        assert.equal(loaded?.prune.messages!.blocksById["1"]?.compressCallId, "call-smoke")
 
         const stats = await loadAllSessionStats(logger, { now: () => FIXED_NOW })
         assert.equal(stats.sessionCount, 1)

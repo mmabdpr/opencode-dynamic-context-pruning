@@ -3,6 +3,8 @@ name: PR Checks
 on:
     pull_request:
         branches: [main]
+    push:
+        branches: [main]
 
 jobs:
     validate:
@@ -40,8 +42,8 @@ jobs:
             - name: Test
               run: npm test
 
-            - name: Coverage report
-              run: npm run test:coverage
+            - name: Strict coverage (100% required)
+              run: npm run test:coverage:strict
 
             - name: Security audit
               run: npm audit --audit-level=high

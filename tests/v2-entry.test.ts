@@ -152,7 +152,7 @@ test("entry setup registers the V2 hooks, tools and commands", async () => {
     assert.ok(getV2CommandHost(DIRECTORY)?.runOutOfBand, "setup must publish the command host")
 
     assert.equal(typeof cleanup, "function")
-    await cleanup?.()
+    await (cleanup as any)?.()
     assert.equal(
         getV2CommandHost(DIRECTORY),
         undefined,
@@ -177,7 +177,7 @@ test("setup builds the default lock through the injected factory", async () => {
         assert.equal(constructions, 1, "the injected factory constructs the lock exactly once")
         assert.ok(getV2CommandHost(directory)?.runOutOfBand)
     } finally {
-        await cleanup?.()
+        await (cleanup as any)?.()
     }
     assert.equal(getV2CommandHost(directory), undefined)
 })
@@ -221,7 +221,9 @@ test("a late registration rejection leaves no command host behind", async () => 
         const plugin = createV2Plugin({ options: setupOptions() })
 
         await assert.rejects(
-            () => plugin.setup(h.ctx as unknown as Plugin.Context),
+            async () => {
+                await plugin.setup(h.ctx as unknown as Plugin.Context)
+            },
             new RegExp(`${fail}.*rejected`),
         )
         assert.equal(
@@ -237,7 +239,7 @@ test("a late registration rejection leaves no command host behind", async () => 
             retry.ctx as unknown as Plugin.Context,
         )
         assert.ok(getV2CommandHost(directory)?.runOutOfBand)
-        await cleanup?.()
+        await (cleanup as any)?.()
         assert.equal(getV2CommandHost(directory), undefined)
     }
 })
@@ -253,9 +255,9 @@ test("dispose runs the returned cleanup exactly once", async () => {
     const cleanup = await plugin.setup({} as Plugin.Context)
 
     assert.equal(typeof cleanup, "function")
-    await cleanup?.()
-    await cleanup?.()
-    await cleanup?.()
+    await (cleanup as any)?.()
+    await (cleanup as any)?.()
+    await (cleanup as any)?.()
 
     assert.equal(runs, 1)
 })
@@ -272,7 +274,7 @@ test("a disabled setup returns no cleanup and dispose stays a no-op", async () =
 
     assert.equal(runs, 1)
     assert.equal(typeof cleanup, "function")
-    await cleanup?.()
-    await cleanup?.()
+    await (cleanup as any)?.()
+    await (cleanup as any)?.()
     assert.equal(runs, 1)
 })

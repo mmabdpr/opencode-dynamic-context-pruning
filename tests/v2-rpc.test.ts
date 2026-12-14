@@ -409,7 +409,9 @@ test("round observer delegates to the shared runtime and never breaks it", async
             [...runs.values()].find((run) => run.targetSessionID === targetSessionID),
     }
     const rounds: Array<{ runId: string; childSessionID: string }> = []
-    const observed = createRoundObservingRuntime(runtime, (round) => rounds.push(round))
+    const observed = createRoundObservingRuntime(runtime, (round) => {
+        rounds.push(round)
+    })
     assert.equal(observed.runs, runtime.runs)
 
     const run = {
@@ -471,7 +473,7 @@ test("run adapter binds the plugin runner, shared runtime, and held lock", async
         runtime,
         loadTarget: async () => ({ state: createSessionState(), messages: [] }),
         legacyFor: () => ({ execute: async () => "" }),
-    } as OutOfBandToolHost
+    } as unknown as OutOfBandToolHost
     let captured: OutOfBandAgentInput | undefined
     const storage = { baseDir: "/mem/adapter" }
     const adapter = createOutOfBandRunAdapter({
@@ -499,7 +501,9 @@ test("run adapter binds the plugin runner, shared runtime, and held lock", async
         },
         onChildSessionCreated() {},
         onChildSessionRemoved() {},
-        onRound: (round) => rounds.push(round),
+        onRound: (round) => {
+            rounds.push(round)
+        },
     }
 
     const output = await adapter(runInput)
@@ -2228,7 +2232,7 @@ test("worker tools register through the V2 JSON schema and typed executor", asyn
             "lib/v2/index.ts must not import the legacy V1 plugin API",
         )
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 
     const messageConfig = memoryConfig()
@@ -2261,7 +2265,7 @@ test("worker tools register through the V2 JSON schema and typed executor", asyn
             "Batch of individual message summaries to create in one tool call.",
         )
     } finally {
-        await messageCleanup()
+        await messageCleanup!()
     }
 })
 
@@ -2458,7 +2462,7 @@ test("an overview, read, and write on a compacted target share one revision", as
             "the overview revision must match the write path's compacted target",
         )
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -2585,7 +2589,7 @@ test("a warm cache keeps read-only and write-path message refs identical", async
             "the write path must resolve the refs the overview advertised",
         )
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -2725,7 +2729,7 @@ test("a write-capable loader that resolves after the run ends publishes nothing"
             "the late loader must not publish its older snapshot into the cache",
         )
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -2892,7 +2896,7 @@ test("a staged migration refuses to overwrite a baseline committed while it awai
         assert.equal(memory.renames.length, renamesBefore, "the stale migration must not rename")
         assert.equal(memory.guardHolder(), null, "the refused save must release the guard")
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -3001,7 +3005,7 @@ test("the shared loader refuses to initialize over an unreadable record", async 
     const sessionID = "ses_shared_unreadable"
     const memory = memoryStorage()
     const io = memory.storage.io!
-    const read = io.readFile.bind(io)
+    const read = io.readFile!.bind(io)
     io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
         if (args[0] === join("/mem/dcp", `${sessionID}.json`)) {
             throw new Error("EIO: transient read failure")
@@ -3390,7 +3394,7 @@ test("a staged load keeps the live manual-mode marker", async () => {
             "a staged publication must not drop the live manual-mode marker",
         )
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -3462,7 +3466,7 @@ test("an unreadable state file fails the write load closed", async () => {
     })
     try {
         const io = memory.storage.io!
-        const read = io.readFile.bind(io)
+        const read = io.readFile!.bind(io)
         let stateReads = 0
         io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
             if (args[0] === stateFile) {
@@ -3496,7 +3500,7 @@ test("an unreadable state file fails the write load closed", async () => {
             "the committed prune state must survive the unreadable read",
         )
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -3640,7 +3644,7 @@ test("a staged load persists its fork migration once before publishing", async (
         }
         assert.equal(stored.stats.totalPruneTokens, 5, "the migrated parent baseline must be kept")
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -3740,7 +3744,7 @@ test("a fork migration from a missing baseline saves under a null token", async 
         }
         assert.equal(stored.stats.totalPruneTokens, 5)
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -3812,7 +3816,7 @@ test("an unreadable staging read after the baseline read fails closed before any
     })
     try {
         const io = memory.storage.io!
-        const read = io.readFile.bind(io)
+        const read = io.readFile!.bind(io)
         let stateReads = 0
         io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
             if (args[0] === stateFile) {
@@ -3842,7 +3846,7 @@ test("an unreadable staging read after the baseline read fails closed before any
         assert.equal(memory.writes.length, writesBefore)
         assert.equal(memory.files.get(stateFile), persistedState)
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -3971,7 +3975,7 @@ test("a failed migration save surfaces as a typed failure without starting a wor
         assert.equal(memory.writes.length, writesBefore)
         assert.equal(memory.files.get(stateFile), empty)
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -5629,7 +5633,7 @@ test("a native command initializes its session through the injected storage adap
             ...h.storage.io!,
             readFile: async (path) => {
                 forwardedReads.push(path)
-                return h.storage.io!.readFile(path)
+                return h.storage.io!.readFile!(path, "utf-8")
             },
         },
     }
@@ -5721,7 +5725,7 @@ test("a native command reads handler-time stats through the forwarded storage ad
     // Seed one persisted session file so the stats handler's storage scan has a
     // real session to read through commandCtx.storage, and create the directory
     // so the scan enumerates it instead of short-circuiting on existsSync.
-    await baseIo.mkdir("/mem/dcp", { recursive: true })
+    await baseIo.mkdir!("/mem/dcp", { recursive: true })
     h.memory.files.set(
         stateFile,
         JSON.stringify({
@@ -5761,19 +5765,19 @@ test("a native command reads handler-time stats through the forwarded storage ad
             ...baseIo,
             existsSync: (path) => {
                 forwarded.existsSync.push(path)
-                return baseIo.existsSync(path)
+                return baseIo.existsSync!(path)
             },
             readdir: async (path) => {
                 forwarded.readdir.push(path)
-                return baseIo.readdir(path)
+                return baseIo.readdir!(path)
             },
             readFile: async (path) => {
                 forwarded.readFile.push(path)
-                return baseIo.readFile(path, "utf-8")
+                return baseIo.readFile!(path, "utf-8")
             },
             writeFile: async (path, content, encoding, options) => {
                 forwarded.writeFile.push(path)
-                return baseIo.writeFile(path, content, encoding, options)
+                return baseIo.writeFile!(path, content, encoding, options)
             },
         },
     }
@@ -6420,7 +6424,7 @@ test("a native command waits for the deferred reset before starting its runner",
         ]
         const statePath = join("/mem/dcp", `${sessionID}.json`)
         const io = h.memory.storage.io!
-        const write = io.writeFile.bind(io)
+        const write = io.writeFile!.bind(io)
         let releaseReset!: () => void
         const resetGate = new Promise<void>((resolve) => {
             releaseReset = resolve
@@ -6545,7 +6549,7 @@ test("a native command drops its admission when the queue outlives the lock leas
     try {
         const statePath = join("/mem/dcp", `${sessionID}.json`)
         const io = h.memory.storage.io!
-        const write = io.writeFile.bind(io)
+        const write = io.writeFile!.bind(io)
         let releaseManual!: () => void
         const manualGate = new Promise<void>((resolve) => {
             releaseManual = resolve
@@ -6636,7 +6640,7 @@ test("a delegated command drops its admission when the queue outlives the lock l
     try {
         const statePath = join("/mem/dcp", `${sessionID}.json`)
         const io = h.memory.storage.io!
-        const write = io.writeFile.bind(io)
+        const write = io.writeFile!.bind(io)
         let releaseManual!: () => void
         const manualGate = new Promise<void>((resolve) => {
             releaseManual = resolve
@@ -6770,7 +6774,7 @@ test("a native command re-probes the mutex inside the serial queue before loadin
     try {
         const statePath = join("/mem/dcp", `${sessionID}.json`)
         const io = h.memory.storage.io!
-        const write = io.writeFile.bind(io)
+        const write = io.writeFile!.bind(io)
         let releaseManual!: () => void
         const manualGate = new Promise<void>((resolve) => {
             releaseManual = resolve
@@ -6907,7 +6911,7 @@ test("a delegated command re-probes the mutex inside the serial queue before loa
     try {
         const statePath = join("/mem/dcp", `${sessionID}.json`)
         const io = h.memory.storage.io!
-        const write = io.writeFile.bind(io)
+        const write = io.writeFile!.bind(io)
         let releaseManual!: () => void
         const manualGate = new Promise<void>((resolve) => {
             releaseManual = resolve
@@ -7610,7 +7614,7 @@ test("a takeover during a blocked deferred reset starts no runner and releases t
         ]
         const statePath = join("/mem/dcp", `${sessionID}.json`)
         const io = h.memory.storage.io!
-        const write = io.writeFile.bind(io)
+        const write = io.writeFile!.bind(io)
         let releaseReset!: () => void
         const resetGate = new Promise<void>((resolve) => {
             releaseReset = resolve
@@ -8369,7 +8373,7 @@ test("a runner timeout partial is returned without a handler-side save", async (
 test("permission revoked on the write-capable record performs zero writes", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_permission_changed"
-    const allow = {
+    const allow: any = {
         id: sessionID,
         agent: "build",
         model: { providerID: "provider", id: "model" },
@@ -8383,7 +8387,7 @@ test("permission revoked on the write-capable record performs zero writes", asyn
     const h = pluginHarness({
         directory,
         workspaceID: "ws-1",
-        sessions: new Map([[sessionID, allow]]),
+        sessions: new Map([[sessionID, allow]]) as Map<string, any>,
         entries: () => [],
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
         config: memoryConfig(),
@@ -8418,7 +8422,7 @@ test("permission revoked on the write-capable record performs zero writes", asyn
 test("a target that becomes a subagent on the write-capable record is denied before writes", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_subagent_changed"
-    const allow = {
+    const allow: any = {
         id: sessionID,
         agent: "build",
         model: { providerID: "provider", id: "model" },
@@ -8428,7 +8432,7 @@ test("a target that becomes a subagent on the write-capable record is denied bef
     const h = pluginHarness({
         directory,
         workspaceID: "ws-1",
-        sessions: new Map([[sessionID, allow]]),
+        sessions: new Map([[sessionID, allow]]) as Map<string, any>,
         entries: () => [],
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
         config: memoryConfig(),
@@ -8574,7 +8578,7 @@ test("the context hook settles an automatic save inside its serial section", asy
         }),
     )
     const io = memory.storage.io!
-    const write = io.writeFile.bind(io)
+    const write = io.writeFile!.bind(io)
     let releaseWrite: () => void = () => {}
     let enteredWrite: () => void = () => {}
     const gate = new Promise<void>((resolve) => {
@@ -8700,7 +8704,7 @@ test("an RPC load joins the serial section before its automatic save can overwri
         }),
     )
     const io = memory.storage.io!
-    const read = io.readFile.bind(io)
+    const read = io.readFile!.bind(io)
     let armed = false
     let releaseRead: () => void = () => {}
     let enteredRead: () => void = () => {}
@@ -8720,12 +8724,12 @@ test("an RPC load joins the serial section before its automatic save can overwri
             gatedRead = true
             // Capture the state the load will apply, then suspend it so an
             // in-band publish can land between that read and the load's write.
-            const content = await read(path)
+            const content = await read(path, "utf-8")
             enteredRead()
             await readGate
             return content
         }
-        return read(path)
+        return read(path, "utf-8")
     }
 
     const hooks = new Map<string, (event: any) => Promise<unknown>>()
@@ -8821,7 +8825,7 @@ test("an RPC load aborted while queued behind an in-band section never starts", 
         }),
     )
     const io = memory.storage.io!
-    const write = io.writeFile.bind(io)
+    const write = io.writeFile!.bind(io)
     let releaseWrite: () => void = () => {}
     let enteredWrite: () => void = () => {}
     const gate = new Promise<void>((resolve) => {
@@ -8923,7 +8927,7 @@ test("a failed final validation read is a typed failure with zero writes", async
         const h = lateTargetHarness({ sessionID })
         h.memory.files.set(statePath, seed)
         const io = h.memory.storage.io!
-        const read = io.readFile.bind(io)
+        const read = io.readFile!.bind(io)
         io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
             // Only the cleanup validation read happens after the child is
             // disposed; earlier reads must keep succeeding so the run reaches
@@ -9083,7 +9087,7 @@ test("a failed automatic save does not reject the context hook", async () => {
         memory.files.set(statePath, seed)
         const storage: StorageOptions = { ...memory.storage, throwOnError: true }
         const io = memory.storage.io!
-        const write = io.writeFile.bind(io)
+        const write = io.writeFile!.bind(io)
         let attempts = 0
         io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
             if (args[0] === statePath) {
@@ -9204,7 +9208,7 @@ test("the in-band compress tool publishes only after its automatic saves settle"
         ]
         const statePath = join("/mem/dcp", `${sessionID}.json`)
         const io = h.memory.storage.io!
-        const write = io.writeFile.bind(io)
+        const write = io.writeFile!.bind(io)
         let releaseAutomatic!: () => void
         const automaticGate = new Promise<void>((resolve) => {
             releaseAutomatic = resolve
@@ -9276,7 +9280,7 @@ test("the in-band compress tool publishes only after its automatic saves settle"
         releaseAutomatic()
         const output = await pending
 
-        assert.match(output.content, /^Compressed 2 messages/)
+        assert.match((output as any).content, /^Compressed 2 messages/)
         assert.deepEqual(
             h.memory.writes,
             [statePath, statePath, statePath],
@@ -9359,7 +9363,7 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
 
     // Gate the worker's state save while it holds the per-session section.
     const io = h.memory.storage.io!
-    const writeFile = io.writeFile.bind(io)
+    const writeFile = io.writeFile!.bind(io)
     let releaseWorkerGate!: () => void
     const workerGate = new Promise<void>((resolve) => {
         releaseWorkerGate = resolve
@@ -9491,7 +9495,7 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
         releaseWorker()
         await workerWrite
         const output = await inBand
-        assert.match(output.content, /^Compressed 2 messages/)
+        assert.match((output as any).content, /^Compressed 2 messages/)
         // The in-band payload carrying @1@ must land on disk only after the
         // worker's gated write, which is the observable ordering proof.
         const inBandWriteIndex = stateWrites.findIndex((payload) =>
@@ -9534,7 +9538,7 @@ test("the snapshot report reads all-time stats through the injected storage", as
     const sessionID = "ses_rpc_snapshot_stats"
     const storage = memoryStorage()
     storage.storage.baseDir = "/mem/stats-home"
-    await storage.storage.io!.mkdir("/mem/stats-home", { recursive: true })
+    await storage.storage.io!.mkdir!("/mem/stats-home", { recursive: true })
     storage.files.set(
         join("/mem/stats-home", "all-time.json"),
         JSON.stringify({
@@ -9626,13 +9630,13 @@ test("config warnings reach the toast adapter through the scheduled callback", a
     }
     let cleanup: (() => Promise<void>) | undefined
     try {
-        cleanup = await setup(h.ctx as any, {
+        cleanup = (await setup(h.ctx as any, {
             storage: h.storage,
             lock: h.lock,
             config: h.config.options,
             prompts: h.promptStore,
             logger: h.logger,
-        })
+        })) as any
         assert.ok(warnings.some((warning) => warning.includes("DCP:")))
     } finally {
         console.warn = originalWarn
@@ -9691,7 +9695,7 @@ test("wire cleaning hooks pass through empty, foreign, and response bodies", asy
         await ws(frame)
         assert.equal(frame.frame, "plain-frame")
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -9746,7 +9750,7 @@ test("out-of-band hooks isolate worker tools and cache the session classificatio
         assert.deepEqual(Object.keys(second.tools), ["dcp_oob_read"])
         assert.equal(h.sessionGets(), lookupsBefore + 1, "the classification is cached")
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -9779,7 +9783,7 @@ test("an unknown session falls through out-of-band classification and fails the 
             }),
         )
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -9829,7 +9833,7 @@ test("the context hook caches native tail messages for later projections", async
         const snapshot = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
         assert.equal(snapshot.canCompress, true)
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -9890,7 +9894,7 @@ test("the context hook drops the compress tool for a disallowed subagent", async
         const snapshot = await h.handlers.snapshot!({ sessionID }, rpcCallContext())
         assert.equal(snapshot.canCompress, false)
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -9948,7 +9952,7 @@ async function withAskHarness(
     try {
         await run(harness)
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 }
 
@@ -10045,7 +10049,7 @@ test("an over-limit compress command announces the out-of-band limits", async ()
             ),
         )
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -10080,7 +10084,7 @@ test("a failing command still reports when the synthetic channel fails", async (
             delivery: "prompt",
         })
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -10135,7 +10139,7 @@ test("a toast notification reaches the V2 client shim", async () => {
         const result = await tool.execute(askInput, askContext(sessionID))
         assert.match(result.content, /Compressed 2 messages/)
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -10182,7 +10186,7 @@ test("the context hook removes compress when the session denies it", async () =>
         assert.equal("compress" in event.tools, false)
         assert.ok("other" in event.tools)
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })
 
@@ -10227,7 +10231,7 @@ async function withGuardHarness(
     try {
         await run(harness)
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 }
 
@@ -10308,7 +10312,7 @@ test("the agent OOB tool is absent unless explicitly enabled and permitted", asy
     try {
         assert.equal(disabled.h.tools.has("compress_oob"), false)
     } finally {
-        await disabled.cleanup()
+        await disabled.cleanup!()
     }
 
     const deniedConfig = memoryConfig()
@@ -10324,7 +10328,7 @@ test("the agent OOB tool is absent unless explicitly enabled and permitted", asy
             "a config-level deny must not publish the tool",
         )
     } finally {
-        await denied.cleanup()
+        await denied.cleanup!()
     }
 })
 
@@ -10385,6 +10389,6 @@ test("the enabled agent OOB tool registers in V2 and explains approval in ask mo
         assert.equal(h.lockCalls.acquire, 0, "ask mode must not acquire the OOB lock")
         assert.equal(h.created.length, 0, "ask mode must not create a worker")
     } finally {
-        await cleanup()
+        await cleanup!()
     }
 })

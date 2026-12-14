@@ -29,7 +29,7 @@ function message(
                     : undefined,
         },
         parts: [{ id: `${id}:text`, type: "text", text }],
-    } as WithParts
+    } as unknown as WithParts
 }
 
 test("recentContextMessages excludes messages outside the last reported context window", () => {

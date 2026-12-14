@@ -20,6 +20,7 @@ mkdirSync(testConfigHome, { recursive: true })
 function buildConfig(): PluginConfig {
     return {
         enabled: true,
+        autoUpdate: false,
         debug: false,
         pruneNotification: "off",
         pruneNotificationType: "chat",
@@ -52,6 +53,11 @@ function buildConfig(): PluginConfig {
             protectedTools: ["task"],
             protectTags: false,
             protectUserMessages: false,
+            summaryBuffer: false,
+            outOfBand: "off",
+            outOfBandChunkTokens: 1,
+            outOfBandMaxChunks: 1,
+            outOfBandTool: false,
         },
         strategies: {
             deduplication: {
@@ -95,6 +101,9 @@ function toolPart(
             status: "completed" as const,
             input: { description: "demo" },
             output,
+            title: "demo",
+            metadata: {},
+            time: { start: 1, end: 2 },
         },
     }
 }
@@ -584,6 +593,9 @@ test("compress message mode allows messages containing compress tool parts", asy
                     status: "completed" as const,
                     input: { topic: "Earlier compression" },
                     output: "done",
+                    title: "demo",
+                    metadata: {},
+                    time: { start: 1, end: 2 },
                 },
             },
         ],

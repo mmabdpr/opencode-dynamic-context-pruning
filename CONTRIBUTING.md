@@ -40,10 +40,16 @@ Run the checks relevant to your changes before submitting a pull request:
 
 ```sh
 npm test                  # DCP and request-logger tests
-npm run typecheck         # TypeScript validation
+npm run typecheck         # Source and test TypeScript validation
+npm run typecheck:tests   # Test-only TypeScript validation
 npm run check:package     # Build and validate the npm package
 npm run format:check      # Formatting
 ```
+
+`npm run typecheck` type-checks the shipped source and then the test suite
+through [tsconfig.test.json](tsconfig.test.json), which covers `tests/**/*.ts`
+including the CLI tests. CI runs the same command, so test code cannot drift
+untyped.
 
 ## Coverage Gate
 
@@ -70,7 +76,15 @@ the offending rows.
 Type-only modules (`**/types.ts`, `**/*.d.ts`) and generated prompt files
 (`lib/prompts/**/*.generated.ts`) are excluded because they contain no runtime
 statements. Dev-only tooling (`tests/**`, `scripts/**`) is excluded because it is
-never shipped.
+never shipped. These are the only exclusions: there are no per-file thresholds,
+blanket directory excludes, or coverage ignore pragmas. If an included file
+genuinely cannot reach 100%, record the technical reason in [.c8rc.json](.c8rc.json)
+and this document instead of hiding statements with a pragma.
+
+CI enforces `npm run test:coverage:strict` on every pull request and every push
+to `main`; the step fails the job for any included file below 100% on lines,
+branches, functions, or statements. Run it locally before opening a pull
+request.
 
 ## Compatibility
 

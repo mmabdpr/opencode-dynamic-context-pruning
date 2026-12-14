@@ -436,7 +436,7 @@ test("command execute prepares a manual compress trigger for dcp-compress", asyn
         focused,
     )
     assert.equal(focused.parts[0]?.text, "/dcp-compress keep the API")
-    assert.equal(state.pendingManualTrigger?.prompt.includes("keep the API"), true)
+    assert.equal(((state.pendingManualTrigger as any)?.prompt ?? "").includes("keep the API"), true)
 })
 
 test("command execute prepares a manual compress trigger for dcp compress", async () => {

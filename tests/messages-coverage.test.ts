@@ -153,7 +153,7 @@ function completedToolPart(
         state: {
             status: "completed" as const,
             input,
-            output,
+            output: output as string,
             title: "demo",
             metadata: {},
             time: { start: 1, end: 2 },
@@ -515,7 +515,10 @@ test("stripStaleMetadata drops metadata from parts of a different model only", (
         "same",
         [
             textPart("same", "text", { metadata: { a: 1 } }),
-            { ...completedToolPart("same", "call", "read", "out"), metadata: { b: 2 } },
+            {
+                ...completedToolPart("same", "call", "read", "out"),
+                metadata: { b: 2 },
+            } as WithParts["parts"][number],
             {
                 ...textPart("same", "reason"),
                 type: "reasoning",
@@ -538,7 +541,10 @@ test("stripStaleMetadata drops metadata from parts of a different model only", (
         "different",
         [
             textPart("different", "text", { metadata: { a: 1 } }),
-            { ...completedToolPart("different", "call2", "read", "out"), metadata: { b: 2 } },
+            {
+                ...completedToolPart("different", "call2", "read", "out"),
+                metadata: { b: 2 },
+            } as WithParts["parts"][number],
             {
                 ...textPart("different", "reason"),
                 type: "reasoning",
@@ -914,11 +920,11 @@ test("cleanResponsesStream preserves framing and cleans data lines", () => {
     })
 
     return cleanResponsesStream(stream)
-        .pipeThrough(new TextDecoderStream())
+        .pipeThrough(new TextDecoderStream() as any)
         .getReader()
         .read()
         .then((result) => {
-            const output = result.value ?? ""
+            const output = String(result.value ?? "")
             assert.match(output, /event: message/)
             assert.match(output, /"text":"hi"/)
             assert.match(output, /data: tail @b2@/)
@@ -956,7 +962,7 @@ test("prune replaces completed tool output and skips special tools", () => {
     const pending = {
         ...completedToolPart("a", "pending-call", "read", "pending-output"),
         state: { status: "pending", input: {}, raw: "" },
-    }
+    } as WithParts["parts"][number]
     const messages = [
         assistantMessage("a", [
             textPart("a", "text"),
@@ -1593,8 +1599,8 @@ test("isContextOverLimits evaluates numeric, percent, and model-specific limits"
         buildConfig({
             compress: {
                 ...buildConfig().compress,
-                maxContextLimit: "abc%",
-                minContextLimit: "abc%",
+                maxContextLimit: "abc%" as any,
+                minContextLimit: "abc%" as any,
             },
         }),
         state,
@@ -1845,7 +1851,7 @@ test("injectExtendedSubAgentResults skips ineligible tool parts", async () => {
             {
                 ...completedToolPart("a", "no-metadata", "task", "out"),
                 state: { ...completedToolPart("a", "x", "task", "out").state, metadata: {} },
-            },
+            } as WithParts["parts"][number],
         ]),
     ]
     state.subAgentResultCache.set("hello", "cached")

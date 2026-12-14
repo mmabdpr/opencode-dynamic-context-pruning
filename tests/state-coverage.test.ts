@@ -288,7 +288,7 @@ test("saveSessionState skips sessions without an id and creates the storage dire
     state.sessionId = "ses_save"
     state.manualMode = "active"
     state.prune.tools.set("tool-a", 5)
-    state.prune.messages.byMessageId.set("msg-a", {
+    state.prune.messages!.byMessageId.set("msg-a", {
         tokenCount: 3,
         allBlockIds: [1],
         activeBlockIds: [1],
@@ -307,7 +307,7 @@ test("saveSessionState skips sessions without an id and creates the storage dire
     assert.equal(written.sessionName, "Session Name")
     assert.equal(written.manualMode, true)
     assert.deepEqual(written.prune.tools, { "tool-a": 5 })
-    assert.deepEqual(written.prune.messages.byMessageId["msg-a"].allBlockIds, [1])
+    assert.deepEqual(written.prune.messages!.byMessageId["msg-a"].allBlockIds, [1])
     assert.deepEqual(written.nudges.contextLimitAnchors, ["anchor-a"])
     assert.deepEqual(written.nudges.turnNudgeAnchors, ["anchor-b"])
     assert.deepEqual(written.nudges.iterationNudgeAnchors, ["anchor-c"])
@@ -1634,14 +1634,14 @@ test("isMessageCompacted covers malformed, old and actively pruned messages", ()
     assert.equal(isMessageCompacted(state, message("m1", "user", 50, [])), true)
     assert.equal(isMessageCompacted(state, message("m2", "user", 150, [])), false)
 
-    state.prune.messages.byMessageId.set("m3", {
+    state.prune.messages!.byMessageId.set("m3", {
         tokenCount: 1,
         allBlockIds: [1],
         activeBlockIds: [1],
     })
     assert.equal(isMessageCompacted(state, message("m3", "user", 150, [])), true)
 
-    state.prune.messages.byMessageId.set("m4", {
+    state.prune.messages!.byMessageId.set("m4", {
         tokenCount: 1,
         allBlockIds: [1],
         activeBlockIds: [],
@@ -1845,12 +1845,12 @@ test("collectTurnNudgeAnchors stops at the last compression and skips ignored us
 
 test("getActiveSummaryTokenUsage sums only active, resolvable blocks", () => {
     const state = createSessionState()
-    state.prune.messages.activeBlockIds.add(1)
-    state.prune.messages.activeBlockIds.add(2)
+    state.prune.messages!.activeBlockIds.add(1)
+    state.prune.messages!.activeBlockIds.add(2)
     assert.equal(getActiveSummaryTokenUsage(state), 0)
 
-    state.prune.messages.blocksById.set(1, blockFixture(1, "m1", "m1", { summaryTokens: 5 }))
-    state.prune.messages.blocksById.set(2, blockFixture(2, "m2", "m2", { active: false }))
+    state.prune.messages!.blocksById.set(1, blockFixture(1, "m1", "m1", { summaryTokens: 5 }))
+    state.prune.messages!.blocksById.set(2, blockFixture(2, "m2", "m2", { active: false }))
     assert.equal(getActiveSummaryTokenUsage(state), 5)
 })
 
@@ -1858,12 +1858,12 @@ test("resetOnCompaction clears transient state", () => {
     const state = createSessionState()
     state.toolParameters.set("t", {} as any)
     state.prune.tools.set("t", 1)
-    state.prune.messages.byMessageId.set("m", {} as any)
+    state.prune.messages!.byMessageId.set("m", {} as any)
     state.nudges.contextLimitAnchors.add("a")
     resetOnCompaction(state)
     assert.equal(state.toolParameters.size, 0)
     assert.equal(state.prune.tools.size, 0)
-    assert.equal(state.prune.messages.byMessageId.size, 0)
+    assert.equal(state.prune.messages!.byMessageId.size, 0)
     assert.equal(state.nudges.contextLimitAnchors.size, 0)
 })
 
@@ -2436,7 +2436,11 @@ test("remapForkState remaps blocks, tools and anchors onto the fork", () => {
                     "4": blockFixture(4, "m1", "m1", { deactivatedByUser: true }),
                     "5": blockFixture(5, "m1", "m1", { deactivatedByBlockId: 1 }),
                     "0": blockFixture(0, "m1", "m1"),
-                    x: { blockId: 3, anchorMessageId: "unknown", compressMessageId: "m1" },
+                    x: {
+                        blockId: 3,
+                        anchorMessageId: "unknown",
+                        compressMessageId: "m1",
+                    } as any,
                 },
                 activeBlockIds: [],
                 activeByAnchorMessageId: {},
@@ -2461,13 +2465,13 @@ test("remapForkState remaps blocks, tools and anchors onto the fork", () => {
     assert.equal(result.mappedBlocks, 4)
 
     const state = result.state
-    assert.equal(state.prune.messages.byMessageId.f1?.tokenCount, 5)
-    assert.deepEqual(state.prune.messages.byMessageId.f1?.allBlockIds, [1, 2])
-    assert.deepEqual(state.prune.messages.byMessageId.f1?.activeBlockIds, [1])
-    assert.equal(state.prune.messages.byMessageId.f2?.allBlockIds.length, 1)
-    assert.equal(state.prune.messages.byMessageId.f3, undefined)
+    assert.equal(state.prune.messages!.byMessageId.f1?.tokenCount, 5)
+    assert.deepEqual(state.prune.messages!.byMessageId.f1?.allBlockIds, [1, 2])
+    assert.deepEqual(state.prune.messages!.byMessageId.f1?.activeBlockIds, [1])
+    assert.equal(state.prune.messages!.byMessageId.f2?.allBlockIds.length, 1)
+    assert.equal(state.prune.messages!.byMessageId.f3, undefined)
 
-    const first = state.prune.messages.blocksById["1"]
+    const first = state.prune.messages!.blocksById["1"]
     assert.deepEqual(first.directMessageIds, ["f1"])
     assert.deepEqual(first.effectiveMessageIds, ["f1", "f3"])
     assert.deepEqual(first.directToolIds, ["tool1"])
@@ -2477,14 +2481,14 @@ test("remapForkState remaps blocks, tools and anchors onto the fork", () => {
     assert.deepEqual(first.parentBlockIds, [])
     assert.equal(first.deactivatedByBlockId, undefined)
 
-    assert.equal(state.prune.messages.blocksById["4"].active, false)
-    assert.equal(state.prune.messages.blocksById["5"].deactivatedByBlockId, 1)
-    assert.equal(state.prune.messages.blocksById["2"].active, false)
+    assert.equal(state.prune.messages!.blocksById["4"].active, false)
+    assert.equal(state.prune.messages!.blocksById["5"].deactivatedByBlockId, 1)
+    assert.equal(state.prune.messages!.blocksById["2"].active, false)
 
-    assert.deepEqual(state.prune.messages.activeBlockIds, [1, 5])
-    assert.deepEqual(state.prune.messages.activeByAnchorMessageId, { f1: 5 })
-    assert.equal(state.prune.messages.nextBlockId, 6)
-    assert.equal(state.prune.messages.nextRunId, 6)
+    assert.deepEqual(state.prune.messages!.activeBlockIds, [1, 5])
+    assert.deepEqual(state.prune.messages!.activeByAnchorMessageId, { f1: 5 })
+    assert.equal(state.prune.messages!.nextBlockId, 6)
+    assert.equal(state.prune.messages!.nextRunId, 6)
     assert.deepEqual(state.prune.tools, { tool1: 5 })
     assert.deepEqual(state.nudges.contextLimitAnchors, ["f1"])
     assert.deepEqual(state.nudges.turnNudgeAnchors, ["f2"])
@@ -2826,11 +2830,11 @@ test("remapForkState survives partially populated persisted records", () => {
     )
     assert.ok(result)
     assert.deepEqual(result.state.prune.tools, {})
-    assert.deepEqual(result.state.prune.messages.blocksById["1"].includedBlockIds, [])
-    assert.deepEqual(result.state.prune.messages.byMessageId.f1?.allBlockIds, [])
-    assert.equal(result.state.prune.messages.byMessageId.f1?.tokenCount, 0)
-    assert.equal(result.state.prune.messages.byMessageId.f2?.activeBlockIds.length, 0)
-    assert.equal(result.state.prune.messages.blocksById["1"].blockId, 1)
+    assert.deepEqual(result.state.prune.messages!.blocksById["1"].includedBlockIds, [])
+    assert.deepEqual(result.state.prune.messages!.byMessageId.f1?.allBlockIds, [])
+    assert.equal(result.state.prune.messages!.byMessageId.f1?.tokenCount, 0)
+    assert.equal(result.state.prune.messages!.byMessageId.f2?.activeBlockIds.length, 0)
+    assert.equal(result.state.prune.messages!.blocksById["1"].blockId, 1)
     assert.deepEqual(result.state.stats, { pruneTokenCounter: 0, totalPruneTokens: 0 })
     assert.deepEqual(result.state.nudges.contextLimitAnchors, [])
 })
@@ -3015,7 +3019,7 @@ test("remapForkState skips null blocks and defaults missing run ids", () => {
     )
     assert.ok(result)
     assert.equal(result.mappedBlocks, 1)
-    assert.equal(result.state.prune.messages.nextRunId, 1)
+    assert.equal(result.state.prune.messages!.nextRunId, 1)
 })
 
 function stagedState(id: string, tokens: number) {

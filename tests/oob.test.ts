@@ -39,7 +39,6 @@ import {
     type OutOfBandAgentInput,
     type OutOfBandResult,
     type OutOfBandToolHost,
-    type OobLockHandle,
     type OobRun,
     type OobRunOwnership,
 } from "../lib/compress/oob"
@@ -48,6 +47,7 @@ import {
     OOB_ALREADY_RUNNING_NOTICE,
     OobLockedError,
     type OobLockFileHandle,
+    type OobLockHandle,
     type OobLockFileStat,
     type OobLockFileSystem,
     type OobSessionLock,
@@ -57,7 +57,7 @@ import { createCommandExecuteHandler } from "../lib/hooks"
 import { resolveAgentOutOfBandTool } from "../lib/compress/oob-guard"
 import { getConfig, validateConfigTypes } from "../lib/config"
 import { assignMessageRefs } from "../lib/message-ids"
-import { createSessionState, type StorageOptions } from "../lib/state"
+import { createSessionState, type SessionState, type StorageOptions } from "../lib/state"
 import { loadSessionState, saveSessionState } from "../lib/state/persistence"
 import { countTokens } from "../lib/token-utils"
 import { wrapCompressedSummary } from "../lib/compress/state"
@@ -930,7 +930,7 @@ function agentLockTarget(options: { permission?: string } = {}) {
     const sessionID = `ses_oob_lock_${Date.now()}_${agentLockCounter++}`
     const state = createSessionState("compact")
     state.sessionId = sessionID
-    state.compressPermission = options.permission ?? "allow"
+    state.compressPermission = (options.permission ?? "allow") as "ask" | "allow" | "deny"
     state.modelContextLimit = 100_000
     const messages = [message("m1", "user", 1, "hello"), message("m2", "assistant", 2, "done")]
     assignMessageRefs(state, messages)
@@ -1743,9 +1743,9 @@ test("a manual mode toggle while a worker is paused survives the run", async () 
 test("an RPC-driven run suppresses the legacy synthetic notice and its worker text", async () => {
     const harness = agentLockTarget()
     const synthetics: string[] = []
-    harness.session.synthetic = async (input: any) => {
+    harness.session.synthetic = (async (input: any) => {
         synthetics.push(input.text)
-    }
+    }) as any
     harness.session.context = (async () => [
         {
             id: "report-1",
@@ -2653,12 +2653,12 @@ test("logs a non-error heartbeat failure and keeps the run alive", async () => {
     const debugFields: any[] = []
     harness.host.logger = {
         ...harness.host.logger,
-        debug(message: string, fields: any) {
+        async debug(message: string, fields: any) {
             if (message === "Failed to refresh the out-of-band compression lock") {
                 debugFields.push(fields)
             }
         },
-    }
+    } as any
     let resolveBeat: () => void = () => {}
     const firstBeat = new Promise<void>((resolve) => {
         resolveBeat = resolve
@@ -2696,12 +2696,12 @@ test("ignores a non-error interrupt failure after losing the lock", async () => 
     const debugFields: any[] = []
     harness.host.logger = {
         ...harness.host.logger,
-        debug(message: string, fields: any) {
+        async debug(message: string, fields: any) {
             if (message === "Failed to interrupt the out-of-band child after losing the lock") {
                 debugFields.push(fields)
             }
         },
-    }
+    } as any
     harness.session.interrupt = async () => {
         interrupts++
         throw "interrupt failed"
@@ -2734,12 +2734,12 @@ function restoreFailureHarness(errorThrown: unknown) {
         error() {
             throw errorThrown
         },
-        debug(message: string, fields: any) {
+        async debug(message: string, fields: any) {
             if (message === "Failed to persist restored manual mode") {
                 debugFields.push(fields)
             }
         },
-    }
+    } as any
     harness.host.loadTarget = async () => {
         throw new Error("target unavailable")
     }
@@ -4980,8 +4980,8 @@ test("the block replacement tool records a persistence failure on the run", asyn
 
 test("a run without any child disposal capability fails closed before creating a child", async () => {
     const target = completingTarget(async () => ({ state: createSessionState(), messages: [] }))
-    target.host.loadTarget = async () => ({ state: target.state, messages: [] })
-    target.session.interrupt = undefined
+    target.host.loadTarget = (async () => ({ state: target.state, messages: [] })) as any
+    ;(target.session as any).interrupt = undefined
     let creates = 0
     target.session.create = (async () => {
         creates += 1
@@ -6008,7 +6008,7 @@ test("a stalled cleanup queue admission is bounded by the operator deadline", as
             storage: storage.storage,
             suppressSyntheticNotice: true,
             serialize: async (_sessionID, operation) => {
-                queued = operation
+                queued = operation as any
                 // The predecessor in the session queue never settles.
                 return new Promise<never>(() => {})
             },
@@ -6583,10 +6583,10 @@ test("a runner carries the session model variant into the child", async () => {
     const target = completingTarget(async () => ({ state: live!, messages: [user] }))
     live = target.state
     const sessionID = target.sessionID
-    target.session.create = async (input: any) => {
+    target.session.create = (async (input: any) => {
         createdInput = input
         return { id: "child-variant" }
-    }
+    }) as any
 
     const result = await runOutOfBandAgent({
         session: target.session as any,
@@ -6738,7 +6738,7 @@ function agentToolHarness(
         runtime: createOutOfBandRuntime(),
         loadTarget: async (_sessionID, loadOptions) => {
             loadCalls += 1
-            loadOptionsSeen.push(loadOptions)
+            loadOptionsSeen.push(loadOptions as unknown as Record<string, unknown>)
             return { state, messages }
         },
         legacyFor: () => ({ execute: async () => "" }),
@@ -6853,7 +6853,7 @@ test("compress_oob passes an explicit instruction verbatim and hides secrets fro
             })
         },
     })
-    h.host.config.experimental = { allowSubAgents: true }
+    h.host.config.experimental = { allowSubAgents: true, customPrompts: false }
     const tool = createAgentOutOfBandTool(h.host)
     const result = (await tool.execute(
         { instruction: "  focus on auth  " },
