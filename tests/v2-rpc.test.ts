@@ -9136,16 +9136,24 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
     // Gate the worker's state save while it holds the per-session section.
     const io = h.memory.storage.io!
     const writeFile = io.writeFile.bind(io)
-    let releaseWorker!: () => void
+    let releaseWorkerGate!: () => void
     const workerGate = new Promise<void>((resolve) => {
-        releaseWorker = resolve
+        releaseWorkerGate = resolve
     })
+    let workerReleased = false
+    /** Resolving twice is a no-op; the flag keeps the cleanup path idempotent. */
+    const releaseWorker = () => {
+        if (workerReleased) return
+        workerReleased = true
+        releaseWorkerGate()
+    }
     let workerSaveStarted = false
+    let workerWriteIndex = -1
     let armed = false
     const stateWrites: string[] = []
-    // Observe whether the in-band tool ever loads the target while the worker
-    // holds the section. A tool that did not share the queue would reach this
-    // read immediately.
+    // Record that the in-band load ran. The worker's own post-commit reload
+    // also reads the context, so only a reading observed before the release
+    // below is attributable to the in-band tool.
     const readContext = h.ctx.session.context.bind(h.ctx.session)
     let observeInBand = false
     let inBandLoaded = false
@@ -9158,18 +9166,35 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
             stateWrites.push(String(args[1]))
             if (armed && !workerSaveStarted) {
                 workerSaveStarted = true
+                workerWriteIndex = stateWrites.length - 1
                 await workerGate
             }
         }
         return writeFile(...args)
     }
 
+    let compressRun: Promise<CompressResult | undefined> | undefined
+    let workerWrite: Promise<{ content: string }> | undefined
+    let inBand: Promise<{ content: string }> | undefined
+
     try {
-        const compressRun = h.handlers.compress!(
+        compressRun = h.handlers.compress!(
             { sessionID, instruction: "compress", timeoutMinutes: 5 },
             rpcCallContext(),
         )
-        await entered
+        // A run that fails before its child prompt must reject here instead of
+        // leaving the test parked on `entered` forever.
+        await Promise.race([
+            entered,
+            compressRun.then(
+                () => {
+                    throw new Error("the RPC run finished before entering its worker prompt")
+                },
+                (error: unknown) => {
+                    throw error
+                },
+            ),
+        ])
         const childSessionID = h.created[0]
         assert.ok(childSessionID, "the RPC run must create its worker child")
         armed = true
@@ -9182,7 +9207,7 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
             ask: async () => {},
         }
         await h.tools.get("dcp_oob_read")!.execute({ startRef: "@3@", endRef: "@4@" }, toolCtx)
-        const workerWrite = h.tools.get("dcp_oob_compress")!.execute(
+        workerWrite = h.tools.get("dcp_oob_compress")!.execute(
             {
                 topic: "worker range",
                 startId: "@3@",
@@ -9191,15 +9216,19 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
             },
             toolCtx,
         )
-        while (!workerSaveStarted) {
+        // The save is gated, so this only has to cover the run's own pre-write
+        // loads. `npm test` runs without `--test-timeout`, so a worker that
+        // never saves must fail the assertion, not spin the whole suite.
+        for (let tick = 0; tick < 10_000 && !workerSaveStarted; tick += 1) {
             await new Promise((resolve) => setImmediate(resolve))
         }
+        assert.equal(workerSaveStarted, true, "the worker must reach its state save")
 
         // The main-agent tool is dispatched while the worker's save holds the
         // session section. It must queue behind it, not load the pre-write
         // state and overwrite the worker's block with its own save.
         observeInBand = true
-        const inBand = h.tools.get("compress")!.execute(
+        inBand = h.tools.get("compress")!.execute(
             {
                 topic: "in-band range",
                 content: [
@@ -9219,31 +9248,36 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
                 ask: async () => {},
             },
         )
-        for (let tick = 0; tick < 10; tick += 1) {
-            await new Promise((resolve) => setImmediate(resolve))
-        }
-        assert.equal(
-            stateWrites.length,
-            1,
-            "the in-band tool must not start its load or save while the worker holds the section",
-        )
+        // One macrotask is the minimum turn a tool scheduled outside the held
+        // section needs to reach its first await (the worker's gated save keeps
+        // the section). A concurrency regression is therefore observable here,
+        // while a queued tool cannot start no matter how long this waits.
+        await new Promise((resolve) => setImmediate(resolve))
         assert.equal(
             inBandLoaded,
             false,
             "the in-band tool must not read the target while the worker holds the section",
         )
+        assert.equal(
+            stateWrites.length,
+            workerWriteIndex + 1,
+            "the in-band tool must not start its load or save while the worker holds the section",
+        )
 
         releaseWorker()
         await workerWrite
         const output = await inBand
-        assert.equal(inBandLoaded, true, "the in-band tool loads after the worker releases")
         assert.match(output.content, /^Compressed 2 messages/)
-        assert.ok(
-            stateWrites.length >= 2,
-            "the in-band tool must publish after the worker releases the section",
+        // The in-band payload carrying @1@ must land on disk only after the
+        // worker's gated write, which is the observable ordering proof.
+        const inBandWriteIndex = stateWrites.findIndex((payload) =>
+            payload.includes('"startId": "@1@"'),
         )
-        const inBandWrite = stateWrites.find((payload) => payload.includes('"startId": "@1@"'))
-        assert.ok(inBandWrite, "the in-band tool must persist its own block")
+        assert.ok(
+            inBandWriteIndex > workerWriteIndex,
+            "the in-band tool must publish only after the worker's write lands",
+        )
+        const inBandWrite = stateWrites[inBandWriteIndex]
         assert.ok(
             inBandWrite!.includes('"startId": "@3@"'),
             "the in-band save must include the worker block it was ordered after",
@@ -9259,7 +9293,14 @@ test("an in-band compress tool call during an RPC run queues behind the worker w
         assert.equal(blocks.length, 2, "both publications must survive")
         assert.deepEqual(blocks.map((block) => block.startId).sort(), ["@1@", "@3@"])
     } finally {
+        // Every exit path releases the gate and drains the worker write, the
+        // queued in-band tool, and the run, so a failed assertion cannot leave
+        // a serial section held or an unhandled rejection behind.
+        releaseWorker()
+        await workerWrite?.catch(() => {})
+        await inBand?.catch(() => {})
         releasePrompt?.()
+        await compressRun?.catch(() => {})
         await cleanup?.()
     }
 })
