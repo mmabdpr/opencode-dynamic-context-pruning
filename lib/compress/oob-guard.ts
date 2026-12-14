@@ -99,9 +99,7 @@ export function isCompressionCommand(name: string, text: string): boolean {
 
 export type AgentOutOfBandMode = "off" | "ask" | "allow" | "always"
 
-export type AgentOutOfBandDecision =
-    | { kind: "run" }
-    | { kind: "refuse"; message: string }
+export type AgentOutOfBandDecision = { kind: "run" } | { kind: "refuse"; message: string }
 
 export interface AgentOutOfBandGateInput {
     /** The config opt-in that controls whether the tool is registered. */
@@ -122,9 +120,7 @@ export interface AgentOutOfBandGateInput {
  * `deny`, but the effective per-session permission and OOB mode are resolved
  * at call time, so `ask`/`off` must refuse with an actionable message.
  */
-export function resolveAgentOutOfBandTool(
-    input: AgentOutOfBandGateInput,
-): AgentOutOfBandDecision {
+export function resolveAgentOutOfBandTool(input: AgentOutOfBandGateInput): AgentOutOfBandDecision {
     if (!input.enabled) {
         return {
             kind: "refuse",

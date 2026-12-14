@@ -1118,6 +1118,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         removeChild: removeOobChild,
         onChildSessionCreated: rememberOobChild,
         onChildSessionRemoved: forgetOobChild,
+        admissionLeaseExpired,
+        renewAdmissionLease,
         run: runOutOfBandAgent,
     })
 

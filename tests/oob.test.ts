@@ -39,6 +39,7 @@ import {
     type OutOfBandAgentInput,
     type OutOfBandResult,
     type OutOfBandToolHost,
+    type OobLockHandle,
     type OobRun,
     type OobRunOwnership,
 } from "../lib/compress/oob"
@@ -6714,6 +6715,8 @@ function agentToolHarness(
         run?: (input: OutOfBandAgentInput) => Promise<OutOfBandResult>
         lock?: OobSessionLock
         serialize?: OobSerialize
+        admissionLeaseExpired?: (handle: OobLockHandle) => boolean
+        renewAdmissionLease?: (handle: OobLockHandle) => boolean | Promise<boolean>
     } = {},
 ) {
     const sessionID = "ses_agent_oob"
@@ -6726,6 +6729,8 @@ function agentToolHarness(
     assignMessageRefs(state, messages)
     let serialCalls = 0
     let loadCalls = 0
+    let admissionChecks = 0
+    let renewCalls = 0
     const loadOptionsSeen: Array<Record<string, unknown> | undefined> = []
     const host: AgentOutOfBandToolHost = {
         config: config({ outOfBandTool: true, ...options.overrides }),
@@ -6746,6 +6751,14 @@ function agentToolHarness(
             }),
         session: {} as any,
         directory: "/tmp/project",
+        admissionLeaseExpired: (handle) => {
+            admissionChecks += 1
+            return options.admissionLeaseExpired?.(handle) ?? false
+        },
+        renewAdmissionLease: async (handle) => {
+            renewCalls += 1
+            return (await options.renewAdmissionLease?.(handle)) ?? true
+        },
         run: options.run ?? (async () => completedOob()),
     }
     return {
@@ -6753,7 +6766,12 @@ function agentToolHarness(
         state,
         messages,
         sessionID,
-        stats: { serialCalls: () => serialCalls, loadCalls: () => loadCalls },
+        stats: {
+            serialCalls: () => serialCalls,
+            loadCalls: () => loadCalls,
+            admissionChecks: () => admissionChecks,
+            renewCalls: () => renewCalls,
+        },
         loadOptionsSeen,
     }
 }
@@ -6774,10 +6792,9 @@ test("the agent OOB gate allows only an allowed, enabled run", () => {
 
     assert.deepEqual(resolveAgentOutOfBandTool(base), { kind: "run" })
     assert.deepEqual(resolveAgentOutOfBandTool({ ...base, mode: "always" }), { kind: "run" })
-    assert.deepEqual(
-        resolveAgentOutOfBandTool({ ...base, subAgent: true, allowSubAgents: true }),
-        { kind: "run" },
-    )
+    assert.deepEqual(resolveAgentOutOfBandTool({ ...base, subAgent: true, allowSubAgents: true }), {
+        kind: "run",
+    })
 
     assert.match(refusal({ ...base, enabled: false }), /disabled by configuration/)
     assert.match(refusal({ ...base, permission: "deny" }), /denied by configuration/)
@@ -6785,10 +6802,7 @@ test("the agent OOB gate allows only an allowed, enabled run", () => {
     assert.match(refusal({ ...base, permission: undefined }), /explicit permission/)
     assert.match(refusal({ ...base, mode: "off" }), /turned off/)
     assert.match(refusal({ ...base, mode: "ask" }), /requires user approval/)
-    assert.match(
-        refusal({ ...base, subAgent: true, allowSubAgents: false }),
-        /subagent sessions/,
-    )
+    assert.match(refusal({ ...base, subAgent: true, allowSubAgents: false }), /subagent sessions/)
 })
 
 test("outOfBandTool config validates as a boolean and merges over the default", () => {
@@ -6863,7 +6877,6 @@ test("compress_oob passes an explicit instruction verbatim and hides secrets fro
     )
     assert.match(result.output, /runId: run-tool/)
     assert.match(result.output, /chunks: 2/)
-    assert.match(result.output, /blocksBefore: 0/)
     assert.doesNotMatch(result.output, /SECRET-WORKER-REPORT|child-secret|focus on auth/)
 })
 
@@ -6873,7 +6886,7 @@ test("compress_oob defaults the instruction and passes no override when omitted"
         run: async (input) => {
             captured = input
             await input.lockHandle!.release()
-            return completedOob({ blocksBefore: undefined })
+            return completedOob()
         },
     })
     const tool = createAgentOutOfBandTool(h.host)
@@ -6881,8 +6894,101 @@ test("compress_oob defaults the instruction and passes no override when omitted"
         output: string
     }
     assert.equal(captured?.instruction, undefined)
-    assert.doesNotMatch(result.output, /blocksBefore/)
     assert.match(result.output, /stopped: completed/)
+})
+
+test("compress_oob fails closed when the admission lease expires during the serial wait", async () => {
+    const lock = statefulToolLock()
+    let serialWaits = 0
+    let expired = false
+    let runs = 0
+    const h = agentToolHarness({
+        lock: lock.lock,
+        admissionLeaseExpired: () => expired,
+        serialize: async (_sessionID, operation) => {
+            serialWaits += 1
+            // The second section is the write-capable load: the queue wait
+            // outlives the lease before that section can start.
+            if (serialWaits === 2) {
+                expired = true
+            }
+            return operation()
+        },
+        run: async () => {
+            runs += 1
+            return completedOob()
+        },
+    })
+    await assert.rejects(
+        createAgentOutOfBandTool(h.host).execute({}, agentToolContext(h.sessionID)),
+        /already active for this session/,
+    )
+    assert.equal(runs, 0)
+    assert.equal(h.stats.loadCalls(), 1, "the write-capable load must not run")
+    assert.equal(lock.stats.releases, 1)
+    assert.equal(lock.isHeld(), false)
+})
+
+test("compress_oob renews the admission lease before the load and before the runner", async () => {
+    const h = agentToolHarness()
+    const result = (await createAgentOutOfBandTool(h.host).execute(
+        {},
+        agentToolContext(h.sessionID),
+    )) as { output: string }
+    assert.match(result.output, /runId: run-tool/)
+    // One expiry probe after acquisition and one inside the queue, then the
+    // strict renewal after the write-capable reload, immediately before the
+    // runner starts.
+    assert.equal(h.stats.admissionChecks(), 2)
+    assert.equal(h.stats.renewCalls(), 3)
+})
+
+test("compress_oob releases the lock and starts no run when renewal fails", async () => {
+    let runs = 0
+    const initial = statefulToolLock()
+    const initialHost = agentToolHarness({
+        lock: initial.lock,
+        renewAdmissionLease: () => false,
+        run: async () => {
+            runs += 1
+            return completedOob()
+        },
+    })
+    await assert.rejects(
+        createAgentOutOfBandTool(initialHost.host).execute(
+            {},
+            agentToolContext(initialHost.sessionID),
+        ),
+        /already active for this session/,
+    )
+    assert.equal(initialHost.stats.renewCalls(), 1)
+    assert.equal(initialHost.stats.loadCalls(), 1)
+    assert.equal(initial.stats.releases, 1)
+    assert.equal(initial.isHeld(), false)
+
+    let renews = 0
+    const late = statefulToolLock()
+    const lateHost = agentToolHarness({
+        lock: late.lock,
+        renewAdmissionLease: () => {
+            renews += 1
+            // The post-load renewal is the third one and fails: another
+            // process may have taken over while the reload ran.
+            return renews < 3
+        },
+        run: async () => {
+            runs += 1
+            return completedOob()
+        },
+    })
+    await assert.rejects(
+        createAgentOutOfBandTool(lateHost.host).execute({}, agentToolContext(lateHost.sessionID)),
+        /already active for this session/,
+    )
+    assert.equal(runs, 0)
+    assert.equal(lateHost.stats.loadCalls(), 2, "the reload happens before the final probe")
+    assert.equal(late.stats.releases, 1)
+    assert.equal(late.isHeld(), false)
 })
 
 test("compress_oob refuses ask, off, denied, and subagent calls without running", async () => {
@@ -6898,10 +7004,9 @@ test("compress_oob refuses ask, off, denied, and subagent calls without running"
             },
         })
         const output = (
-            (await createAgentOutOfBandTool(h.host).execute(
-                {},
-                agentToolContext(h.sessionID),
-            )) as { output: string }
+            (await createAgentOutOfBandTool(h.host).execute({}, agentToolContext(h.sessionID))) as {
+                output: string
+            }
         ).output
         assert.match(output, /\/dcp-compress --oob/)
         assert.equal(ran, 0, `${mode} must not run`)
@@ -6966,7 +7071,10 @@ test("compress_oob fails closed while another run holds the session lock", async
     broken.failWith(boom)
     const brokenHost = agentToolHarness({ lock: broken.lock })
     await assert.rejects(
-        createAgentOutOfBandTool(brokenHost.host).execute({}, agentToolContext(brokenHost.sessionID)),
+        createAgentOutOfBandTool(brokenHost.host).execute(
+            {},
+            agentToolContext(brokenHost.sessionID),
+        ),
         (error: unknown) => error === boom,
     )
 })
@@ -7036,6 +7144,7 @@ test("formatAgentOutOfBandResult reports runId and counts but no worker text", (
     assert.match(output, /before: 1000/)
     assert.match(output, /after: 100/)
     assert.match(output, /blocks: 1/)
+    assert.doesNotMatch(output, /blocksBefore/)
     assert.doesNotMatch(output, /secret report|child-secret/)
 
     const unknown = formatAgentOutOfBandResult(completedOob({ runId: undefined }))

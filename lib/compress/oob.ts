@@ -12,10 +12,7 @@ import { analyzeContextTokens } from "../commands/context"
 import { history } from "../v2/messages"
 import type { CompressRangeToolArgs } from "./types"
 import type { ToolDescriptor, ToolExecutionContext } from "./tool-spec"
-import {
-    COMPRESS_OUT_OF_BAND_TOOL_NAME,
-    createCompressOutOfBandInputSchema,
-} from "./tool-spec"
+import { COMPRESS_OUT_OF_BAND_TOOL_NAME, createCompressOutOfBandInputSchema } from "./tool-spec"
 import { resolveAgentOutOfBandTool } from "./oob-guard"
 import {
     allocateBlockId,
@@ -1926,6 +1923,14 @@ export interface AgentOutOfBandToolHost extends OutOfBandToolHost {
     /** Child-session adapter forwarded to the runner. */
     session: OutOfBandSessionApi
     directory: string
+    /**
+     * Strict admission seams shared with the command path. A lock can be
+     * acquired and already be stale, or lose its lease while the call waits
+     * for the serial queue, so the tool must renew and re-check before any
+     * write-capable work.
+     */
+    admissionLeaseExpired: (handle: OobLockHandle) => boolean
+    renewAdmissionLease: (handle: OobLockHandle) => Promise<boolean>
     /** The real runner; unit tests inject a fake. */
     run: (input: OutOfBandAgentInput) => Promise<OutOfBandResult>
     removeChild?: RemoveChild
@@ -1934,8 +1939,10 @@ export interface AgentOutOfBandToolHost extends OutOfBandToolHost {
 }
 
 /** Descriptor shape accepted by the V2 tool registry. */
-export interface AgentOutOfBandToolDefinition
-    extends ToolDescriptor<Record<string, unknown>, Record<string, unknown>> {
+export interface AgentOutOfBandToolDefinition extends ToolDescriptor<
+    Record<string, unknown>,
+    Record<string, unknown>
+> {
     readonly output: Record<string, unknown>
 }
 
@@ -1954,11 +1961,10 @@ export function formatAgentOutOfBandResult(result: OutOfBandResult): string {
         `after: ${result.after}`,
         `blocks: ${result.blocks}`,
     ]
-    if (result.blocksBefore !== undefined) {
-        lines.push(`blocksBefore: ${result.blocksBefore}`)
-    }
     return lines.join("\n")
 }
+
+const AGENT_OOB_ALREADY_ACTIVE = "An out-of-band compression is already active for this session."
 
 /**
  * Model-callable out-of-band compression. The tool is registered only when
@@ -1978,8 +1984,7 @@ export function createAgentOutOfBandTool(
         output: { type: "string" },
         async execute(input, toolCtx) {
             const args = (input ?? {}) as { instruction?: unknown }
-            const instruction =
-                typeof args.instruction === "string" ? args.instruction : undefined
+            const instruction = typeof args.instruction === "string" ? args.instruction : undefined
             // A read-only plan decides eligibility without acquiring the lock
             // or writing state; refusal must leave no trace.
             const plan = await host.serialize(toolCtx.sessionID, () =>
@@ -2001,21 +2006,44 @@ export function createAgentOutOfBandTool(
                 lockHandle = await host.lock.tryAcquire(toolCtx.sessionID)
             } catch (error) {
                 if (isOobLockedError(error)) {
-                    throw new Error(
-                        "An out-of-band compression is already active for this session.",
-                    )
+                    throw new Error(AGENT_OOB_ALREADY_ACTIVE)
                 }
                 throw error
             }
 
             try {
-                // Mirror the command admission: load the write-capable record
-                // inside the same serial section only after the lock is held.
+                // Mirror the command admission: a lock can be acquired and
+                // already be stale, and it can lose its lease while this call
+                // waits for the serial queue. Renew and re-check through the
+                // same seams the command path uses before any write-capable
+                // work; a lost lease means another process may already run.
+                const admissionHeld = async (): Promise<boolean> => {
+                    if (host.admissionLeaseExpired(lockHandle)) {
+                        return false
+                    }
+                    return host.renewAdmissionLease(lockHandle)
+                }
+                if (!(await admissionHeld())) {
+                    throw new Error(AGENT_OOB_ALREADY_ACTIVE)
+                }
                 // The runner preserves this record's manual-mode setting in
                 // its final save, so a read-only projection must not be used.
-                const prepared = await host.serialize(toolCtx.sessionID, () =>
-                    host.loadTarget(toolCtx.sessionID, { alreadySerialized: true }),
-                )
+                const prepared = await host.serialize(toolCtx.sessionID, async () => {
+                    // The outer admission can go stale while the callback waits
+                    // for the queue; re-probe immediately before the load.
+                    if (!(await admissionHeld())) {
+                        return undefined
+                    }
+                    return host.loadTarget(toolCtx.sessionID, { alreadySerialized: true })
+                })
+                if (!prepared) {
+                    throw new Error(AGENT_OOB_ALREADY_ACTIVE)
+                }
+                // The strict renewal is the last await before the runner; no
+                // awaited work may sit between it and the runner start.
+                if (!(await host.renewAdmissionLease(lockHandle))) {
+                    throw new Error(AGENT_OOB_ALREADY_ACTIVE)
+                }
                 const result = await host.run({
                     session: host.session,
                     host,
