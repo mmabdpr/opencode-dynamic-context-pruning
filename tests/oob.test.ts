@@ -43,9 +43,13 @@ import {
     type OobRunOwnership,
 } from "../lib/compress/oob"
 import {
+    COMPRESSION_ALREADY_ACTIVE_MESSAGE,
+    CompressionInProgressError,
+    createCompressionAdmissionGuard,
     createOobSessionLock,
     OOB_ALREADY_RUNNING_NOTICE,
     OobLockedError,
+    type CompressionAdmissionGuard,
     type OobLockFileHandle,
     type OobLockHandle,
     type OobLockFileStat,
@@ -6715,6 +6719,7 @@ function agentToolHarness(
         run?: (input: OutOfBandAgentInput) => Promise<OutOfBandResult>
         lock?: OobSessionLock
         serialize?: OobSerialize
+        admission?: CompressionAdmissionGuard
         admissionLeaseExpired?: (handle: OobLockHandle) => boolean
         renewAdmissionLease?: (handle: OobLockHandle) => boolean | Promise<boolean>
     } = {},
@@ -6751,6 +6756,7 @@ function agentToolHarness(
             }),
         session: {} as any,
         directory: "/tmp/project",
+        admission: options.admission,
         admissionLeaseExpired: (handle) => {
             admissionChecks += 1
             return options.admissionLeaseExpired?.(handle) ?? false
@@ -7149,4 +7155,67 @@ test("formatAgentOutOfBandResult reports runId and counts but no worker text", (
 
     const unknown = formatAgentOutOfBandResult(completedOob({ runId: undefined }))
     assert.match(unknown, /runId: unknown/)
+})
+
+test("compression admission guard rejects only the active session until idempotent release", () => {
+    const guard = createCompressionAdmissionGuard()
+    const first = guard.tryEnter("ses_admission_a")
+    assert.ok(first)
+    assert.equal(first.sessionID, "ses_admission_a")
+    assert.equal(guard.tryEnter("ses_admission_a"), undefined, "the same session is discarded")
+    const other = guard.tryEnter("ses_admission_b")
+    assert.ok(other, "a different session remains independent")
+
+    first.release()
+    const again = guard.tryEnter("ses_admission_a")
+    assert.ok(again, "release must admit the next compression")
+    first.release()
+    assert.equal(
+        guard.tryEnter("ses_admission_a"),
+        undefined,
+        "a stale idempotent release must not free a later holder's admission",
+    )
+    again.release()
+
+    const beforeClear = guard.tryEnter("ses_admission_c")
+    assert.ok(beforeClear)
+    guard.clear()
+    const afterClear = guard.tryEnter("ses_admission_c")
+    assert.ok(afterClear, "clear must drop every in-process admission")
+    other.release()
+    afterClear.release()
+})
+
+test("compress_oob rejects immediately when the shared admission is held", async () => {
+    const guard = createCompressionAdmissionGuard()
+    const held = guard.tryEnter("ses_agent_oob")
+    assert.ok(held)
+    const lock = statefulToolLock()
+    let runs = 0
+    const h = agentToolHarness({
+        lock: lock.lock,
+        admission: guard,
+        run: async () => {
+            runs += 1
+            return completedOob()
+        },
+    })
+    const tool = createAgentOutOfBandTool(h.host)
+    await assert.rejects(tool.execute({}, agentToolContext(h.sessionID)), (error: unknown) => {
+        assert.ok(error instanceof CompressionInProgressError)
+        assert.equal(error.code, "COMPRESSION_IN_PROGRESS")
+        assert.equal(error.sessionID, h.sessionID)
+        assert.equal(error.message, COMPRESSION_ALREADY_ACTIVE_MESSAGE)
+        return true
+    })
+    assert.equal(runs, 0, "the discarded request must not run")
+    assert.equal(h.stats.serialCalls(), 0, "the discarded request must not queue on serial")
+    assert.equal(h.stats.loadCalls(), 0, "the discarded request must not load")
+    assert.equal(lock.stats.acquires, 0, "the discarded request must not touch the lock")
+
+    held.release()
+    const result = (await tool.execute({}, agentToolContext(h.sessionID))) as { output: string }
+    assert.match(result.output, /runId: run-tool/)
+    assert.equal(runs, 1, "a release must admit the next compression")
+    assert.equal(lock.stats.acquires, 1)
 })

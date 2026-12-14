@@ -64,10 +64,13 @@ import {
 } from "../compress/oob"
 import { createOobGate, isCompressionCommand, type OobGateEntry } from "../compress/oob-guard"
 import {
+    CompressionInProgressError,
     OOB_LOCK_HEARTBEAT_MS,
     OOB_LOCK_LEASE_MS,
+    createCompressionAdmissionGuard,
     createOobSessionLock,
     notifyIfOobLocked,
+    type CompressionAdmission,
     type OobLockHandle,
     type OobNoticeSession,
     type OobSessionLock,
@@ -354,6 +357,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     const queues = new Map<string, Promise<unknown>>()
     const limits = new Map<string, number>()
     const compressionGate = createOobGate()
+    // One in-process compression at a time per session, shared by every entry
+    // point (in-band tool, compress_oob, command paths, RPC) so a contender is
+    // discarded immediately instead of queueing on serial(sessionID) and
+    // running back-to-back once the active compression finishes.
+    const compressionAdmission = createCompressionAdmissionGuard()
     const oobSessions = new Set<string>()
     const activeContextIds = new Map<string | null, Set<string>>()
     const fullContext = new Map<string, WithParts[]>()
@@ -1149,6 +1157,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         onChildSessionRemoved: forgetOobChild,
         admissionLeaseExpired,
         renewAdmissionLease,
+        admission: compressionAdmission,
         run: runOutOfBandAgent,
     })
 
@@ -1176,6 +1185,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         state: SessionState
         messages: WithParts[]
         entry: OobGateAdmission
+        admission: CompressionAdmission
         /** A no-op-release view; the admission owner releases the real handle. */
         lockHandle?: OobLockHandle
     }): Promise<OutOfBandResult | undefined> {
@@ -1197,7 +1207,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 }),
             session: oobSessionApi,
             sessionID: input.sessionID,
-            onSettled: (completed) => input.entry.release(completed),
+            onSettled: (completed) => {
+                input.entry.release(completed)
+                input.admission.release()
+            },
         })
     }
 
@@ -1209,7 +1222,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 description: definition.description,
                 input: compressInputSchema(config.compress.mode),
                 options: { codemode: false, permission: "compress" },
-                execute: (input, context) => {
+                execute: async (input, context) => {
+                    const admission = compressionAdmission.tryEnter(context.sessionID)
+                    if (!admission) {
+                        throw new CompressionInProgressError(context.sessionID)
+                    }
                     const runTool = withAutomaticSaves(async (saves) => {
                         const { state } = await load(
                             context.sessionID,
@@ -1257,7 +1274,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         await saveSessionState(state, logger, undefined, options.storage)
                         return result
                     })
-                    return serial(context.sessionID, runTool)
+                    try {
+                        return await serial(context.sessionID, runTool)
+                    } finally {
+                        admission.release()
+                    }
                 },
             })
         }
@@ -1302,10 +1323,17 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         runOutOfBand: async ({ sessionID, instruction }) => {
             // Fail-fast admission before entering the per-target serial queue:
             // a second request must never wait behind a run it can never start
-            // (one out-of-band run per session). The gate and the cross-process
-            // lock are both claimed here, then the run itself stays serialized.
+            // (one compression per session). The shared in-process admission,
+            // gate, and cross-process lock are all claimed here, then the run
+            // itself stays serialized.
+            const admission = compressionAdmission.tryEnter(sessionID)
+            if (!admission) {
+                await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
+                return
+            }
             const entry = compressionGate.enterOob(sessionID, instruction)
             if (!entry.ok) {
+                admission.release()
                 await announceOobGateRejection(sessionID, entry)
                 return
             }
@@ -1314,6 +1342,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 lockHandle = await oobLock.tryAcquire(sessionID)
             } catch (error) {
                 entry.release(false)
+                admission.release()
                 if (await notifyIfOobLocked(error, oobSessionApi, sessionID, DCP_NOTICE_PREFIX)) {
                     return
                 }
@@ -1390,13 +1419,15 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     state: prepared.state,
                     messages: prepared.messages,
                     entry,
+                    admission,
                     lockHandle: runnerHandle,
                 })
             } finally {
-                // The gate release is idempotent: when the admitted command
-                // already settled it is a no-op; a load failure still frees the
-                // admission here.
+                // Both releases are idempotent: when the admitted command
+                // already settled they are no-ops; a load failure still frees
+                // the admissions here.
                 entry.release(false)
+                admission.release()
                 await lockHandle.release()
             }
         },
@@ -1417,16 +1448,28 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                             let admitted:
                                 | {
                                       entry: OobGateAdmission
+                                      admission: CompressionAdmission
                                       lockHandle: OobLockHandle
                                   }
                                 | undefined
                             let realLock: OobLockHandle | undefined
                             if (isCompression) {
+                                const admission = compressionAdmission.tryEnter(
+                                    invocation.sessionID,
+                                )
+                                if (!admission) {
+                                    await announceOobGateRejection(invocation.sessionID, {
+                                        ok: false,
+                                        reason: "active",
+                                    })
+                                    return
+                                }
                                 const entry = compressionGate.enterOob(
                                     invocation.sessionID,
                                     invocation.prompt.text,
                                 )
                                 if (!entry.ok) {
+                                    admission.release()
                                     await announceOobGateRejection(invocation.sessionID, entry)
                                     return
                                 }
@@ -1439,6 +1482,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     // the handle must never be stranded.
                                     admitted = {
                                         entry,
+                                        admission,
                                         lockHandle: {
                                             ...handle,
                                             release: async () => {},
@@ -1446,6 +1490,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     }
                                 } catch (error) {
                                     entry.release(false)
+                                    admission.release()
                                     if (
                                         await notifyIfOobLocked(
                                             error,
@@ -1638,6 +1683,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                         state: deferredRun.state,
                                         messages: deferredRun.messages,
                                         entry: admitted.entry,
+                                        admission: admitted.admission,
                                         lockHandle: admitted.lockHandle,
                                     })
                                 }
@@ -1648,10 +1694,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                         delivery: invocation.delivery,
                                     })
                             } finally {
-                                // The gate release is idempotent: a settled run
-                                // already released it. The lock is released
+                                // Both releases are idempotent: a settled run
+                                // already released them. The lock is released
                                 // exactly once after every queued save settles.
-                                if (admitted) admitted.entry.release(false)
+                                if (admitted) {
+                                    admitted.entry.release(false)
+                                    admitted.admission.release()
+                                }
                                 if (realLock) await realLock.release()
                             }
                         } catch (error: any) {
@@ -1715,6 +1764,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         },
         loadPlan,
         lock: oobLock,
+        admission: compressionAdmission,
         emit: (name, data) => emitCompressEvent(name, data),
         onChildSessionCreated: rememberOobChild,
         onChildSessionRemoved: forgetOobChild,
@@ -1790,6 +1840,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         fullContext.clear()
         partialContextWarned.clear()
         compressionGate.clear()
+        compressionAdmission.clear()
         oobRuntime.runs.clear()
         oobSessions.clear()
         disposeCommandHost()

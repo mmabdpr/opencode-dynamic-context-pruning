@@ -19,8 +19,10 @@ import {
     type RemoveChild,
 } from "../compress/oob"
 import {
+    createCompressionAdmissionGuard,
     isOobLockedError,
     OOB_LOCK_HEARTBEAT_MS,
+    type CompressionAdmissionGuard,
     type OobLockHandle,
     type OobSessionLock,
 } from "../compress/oob-lock"
@@ -237,6 +239,12 @@ export interface CompressRpcDeps {
     lock: OobSessionLock
     run: (input: CompressRunInput) => Promise<OutOfBandResult>
     emit: CompressEmit
+    /**
+     * Shared in-process compression admission. Every entry point in one plugin
+     * setup shares this guard; a handler constructed alone gets its own so
+     * concurrent requests on the same handler still fail fast.
+     */
+    admission?: CompressionAdmissionGuard
     /** Monotonic clock for the single request deadline (injected in tests). */
     now?: () => number
     /** Bound for awaiting the real lock release in the finally (tests). */
@@ -346,7 +354,9 @@ function reportFailure<Failure>(
 }
 
 export function createCompressRpcHandler(deps: CompressRpcDeps) {
-    return async function compress<Failure>(
+    const admission = deps.admission ?? createCompressionAdmissionGuard()
+
+    async function compressAdmitted<Failure>(
         input: CompressInput,
         fail: CompressFail<Failure>,
     ): Promise<CompressResult | Failure> {
@@ -864,6 +874,28 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 Promise.resolve().then(() => held.release()),
                 Math.max(1, deps.releaseTimeoutMs ?? OOB_CLEANUP_TIMEOUT_MS),
             )
+        }
+    }
+
+    return async function compress<Failure>(
+        input: CompressInput,
+        fail: CompressFail<Failure>,
+    ): Promise<CompressResult | Failure> {
+        const granted = admission.tryEnter(input.sessionID)
+        if (!granted) {
+            return reportFailure(
+                deps.emit,
+                fail,
+                input.sessionID,
+                "already-running",
+                `An out-of-band compression is already running for session ${input.sessionID}.`,
+                "alreadyRunning",
+            )
+        }
+        try {
+            return await compressAdmitted(input, fail)
+        } finally {
+            granted.release()
         }
     }
 }
