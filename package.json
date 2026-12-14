@@ -27,7 +27,7 @@
     },
     "scripts": {
         "clean": "rm -rf dist",
-        "build": "npm run clean && tsup && tsc --emitDeclarationOnly && chmod +x dist/cli/main.js",
+        "build": "npm run clean && tsup && chmod +x dist/cli/main.js",
         "verify:package": "node scripts/verify-package.mjs",
         "verify:cold-install": "node scripts/cold-install.mjs",
         "check:package": "npm run build && npm run verify:package",

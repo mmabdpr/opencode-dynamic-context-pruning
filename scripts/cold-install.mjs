@@ -4,12 +4,23 @@
  *
  * Packs the repository, installs the tarball into a fresh project with npm,
  * then resolves and loads the plugin and TUI exports and runs the CLI from the
- * installed package. Unlike `verify-package.mjs`, nothing is symlinked from the
- * repository: this is the dependency graph an npm consumer receives.
+ * installed package. Nothing is symlinked from the repository except the
+ * `@opencode/plugin` peer, which the host supplies in production: the tarball
+ * install resolves the package's own dependencies from npm, while the peer
+ * comes from the lock-pinned repository install instead of floating to
+ * whatever version the registry currently serves.
  */
 
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import process from "node:process"
@@ -17,6 +28,12 @@ import { fileURLToPath } from "node:url"
 
 const PACKAGE_NAME = "@mmabdpr/opencode-dcp"
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+
+// Declarations ship for the three public entries only. Any other `.d.ts` path
+// with a directory component is a mirror of the internal source tree (for
+// example `dist/lib/**`) leaking back into the package.
+const publicDeclarationPaths = new Set(["dist/index.d.ts", "dist/tui.d.ts", "dist/cli/main.d.ts"])
+const internalDeclarationPattern = /^dist\/(?!cli\/main\.d\.ts$)[^/]+\/.+\.d\.ts$/
 
 function fail(message) {
     console.error(`cold-install smoke failed: ${message}`)
@@ -42,9 +59,21 @@ function runNode(args, options) {
 const tmpRoot = mkdtempSync(path.join(tmpdir(), "dcp-cold-install-"))
 try {
     const packOutput = npm(["pack", "--json", "--pack-destination", tmpRoot], { cwd: root })
-    const [packed] = Object.values(JSON.parse(packOutput))
+    const packed = Object.values(JSON.parse(packOutput))[0]
     if (!packed?.filename) {
         fail("npm pack --json did not report a tarball filename")
+    }
+    const packedPaths = (packed.files ?? []).map((file) => file.path)
+    for (const required of publicDeclarationPaths) {
+        if (!packedPaths.includes(required)) {
+            fail(`packed tarball is missing the public declaration ${required}`)
+        }
+    }
+    const leakedDeclaration = packedPaths.find((filePath) =>
+        internalDeclarationPattern.test(filePath),
+    )
+    if (leakedDeclaration) {
+        fail(`packed tarball ships an internal declaration tree entry: ${leakedDeclaration}`)
     }
     const tarballPath = path.join(tmpRoot, packed.filename)
 
@@ -64,10 +93,39 @@ try {
         )}\n`,
     )
 
+    // `--legacy-peer-deps` skips peer auto-install, so npm never resolves the
+    // `@opencode/plugin` peer from the registry: the version is whatever the
+    // host supplies, the same policy the repository install uses. Below, the
+    // peer is provided from the repository's lock-pinned install instead.
     npm(
-        ["install", tarballPath, "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"],
+        [
+            "install",
+            tarballPath,
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--prefer-offline",
+            "--legacy-peer-deps",
+        ],
         { cwd: appDir },
     )
+
+    const peerDir = path.join(appDir, "node_modules", "@opencode", "plugin")
+    if (existsSync(peerDir)) {
+        fail(
+            "cold install auto-resolved the @opencode/plugin peer from the registry; the smoke must not depend on the peer floating",
+        )
+    }
+
+    // The plugin host supplies the peer in production. Provide the exact copy
+    // the repository lockfile installed so the smoke is deterministic and
+    // needs no registry access for the peer.
+    const peerSource = path.join(root, "node_modules", "@opencode", "plugin")
+    if (!existsSync(peerSource)) {
+        fail(`repository peer install is missing: ${peerSource}`)
+    }
+    mkdirSync(path.dirname(peerDir), { recursive: true })
+    symlinkSync(peerSource, peerDir, "dir")
 
     const installedDir = path.join(appDir, "node_modules", ...PACKAGE_NAME.split("/"))
     const installedManifestPath = path.join(installedDir, "package.json")
