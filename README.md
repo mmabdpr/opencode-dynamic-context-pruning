@@ -39,8 +39,7 @@ npm ci --legacy-peer-deps
 npm run build
 ```
 
-`--legacy-peer-deps` is required to install against the OpenTUI peer versions used by the
-V2 host. The build produces `dist/index.js` (the V2 plugin entry), `dist/tui.js` (the TUI
+The build produces `dist/index.js` (the V2 plugin entry), `dist/tui.js` (the TUI
 entry), and `dist/cli/main.js` (the `dcp-compress` executable), together with their
 declaration files.
 
@@ -87,9 +86,9 @@ installed production dependencies in `node_modules/`. The build externalizes the
 runtime dependencies (`zod`, `@opentui/core`, `@opentui/solid`, `solid-js`,
 `@anthropic-ai/tokenizer`, `@opencode-ai/sdk`, and `jsonc-parser`), so
 `npm install --omit=dev --legacy-peer-deps` must be run in the directory that contains
-`package.json`. `--omit=dev` skips dev tooling, and `--legacy-peer-deps` avoids resolving
-the `@opencode/plugin` peer dependency because OpenCode supplies that peer itself; do not
-install `@opencode/plugin` manually.
+`package.json`. `--omit=dev` installs production dependencies, and `--legacy-peer-deps`
+prevents npm from resolving the host-supplied `@opencode/plugin` peer; do not install
+`@opencode/plugin` manually.
 
 ### Install from a GitHub release
 
@@ -107,11 +106,10 @@ npm install --omit=dev --legacy-peer-deps
 
 The tarball stores `package.json`, `dist/`, `README.md`, and `LICENSE` under a top-level
 `package/` directory, so `--strip-components=1` places them directly inside the plugin
-directory. As with the checkout route, `npm install --omit=dev --legacy-peer-deps` installs
-the plugin's runtime dependencies while leaving the host-supplied `@opencode/plugin` peer
-to OpenCode.
+directory.
 
-Restart OpenCode after installing or changing configuration. Try `/dcp` to open the panel.
+Configuration changes apply live; use `/reload` to force a reload, including after
+installing or updating the plugin. Try `/dcp` to open the panel.
 
 ## Configuration
 
@@ -129,7 +127,8 @@ Later layers override earlier ones. Scalar values override, `protectedTools` and
 `protectedFilePatterns` arrays are combined with earlier layers, and
 `modelMaxLimits`/`modelMinLimits` maps replace the earlier map when provided. On first run, DCP creates
 `~/.config/opencode/dcp.jsonc` with a `$schema` reference. Unknown keys and type errors
-are reported with a warning toast. Restart OpenCode after editing config files.
+are reported with a warning toast. Configuration changes apply live; use `/reload` to
+force a reload.
 
 ### Top-level options
 
