@@ -352,7 +352,10 @@ test("getConfig creates the default global config and then loads it", () => {
     assert.equal(state.dirs.has("/xdg/opencode"), true)
     assert.equal(state.writes.length, 1)
     assert.equal(state.writes[0]!.path, "/xdg/opencode/dcp.jsonc")
-    assert.match(state.writes[0]!.content, /"\$schema"/)
+    assert.deepEqual(JSON.parse(state.writes[0]!.content), {
+        $schema:
+            "https://raw.githubusercontent.com/mmabdpr/opencode-dynamic-context-pruning/main/dcp.schema.json",
+    })
 
     const second = getConfig(context, buildOptions(state))
     assert.equal(second.enabled, true)

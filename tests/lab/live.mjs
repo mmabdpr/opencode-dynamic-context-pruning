@@ -1,11 +1,15 @@
 import assert from "node:assert/strict"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { inspect } from "./inspect.mjs"
 import { run } from "./process.mjs"
 import { restoreAuth } from "/sandbox/auth.mjs"
 
+const dcpTarball = (await readdir("/artifacts")).find((name) =>
+    /^mmabdpr-opencode-dcp-.*\.tgz$/.test(name),
+)
+assert.ok(dcpTarball, "npm pack did not place an mmabdpr-opencode-dcp tarball in /artifacts")
 await run("npm", [
     "install",
     "--prefix",
@@ -13,7 +17,7 @@ await run("npm", [
     "--omit=dev",
     "--ignore-scripts",
     "/artifacts/opencode-request-logger-0.1.0.tgz",
-    "/artifacts/mmabdpr-opencode-dcp-3.1.15.tgz",
+    `/artifacts/${dcpTarball}`,
 ])
 const logger = "/lab/plugins/node_modules/opencode-request-logger"
 const dcp = "/lab/plugins/node_modules/@mmabdpr/opencode-dcp"
