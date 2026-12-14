@@ -75,11 +75,10 @@ never shipped.
 ## Compatibility
 
 DCP targets the OpenCode V2 `@opencode/plugin` API only. The legacy V1 host is no
-longer supported: V1 hooks have been removed from the shipped plugin, and the
-`./server` subpath resolves to the same V2 entry. A V1 host that calls the
-`.server` hook fails closed by design, and the retained `createServer`
-compatibility factory is not given a V2 command host. V1 code paths must only
-shrink and must not be extended.
+longer supported: V1 hooks, the V1 `plugin` entry, and the V1 `./server` subpath
+have been removed from the shipped plugin, so the package exposes only the V2 `.`
+and `./tui` entries. A V1 host has no entry point to call and fails closed. V1
+code paths must not be reintroduced.
 
 Use [package.json](package.json) for dependency requirements and
 [the lab Dockerfile](tests/lab/Dockerfile) for pinned integration-test versions.
