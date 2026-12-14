@@ -107,18 +107,15 @@ that cannot be selected. Custom prompt overrides must describe this V2 ID format
 ## Local Installation
 
 DCP is distributed as source checkouts and GitHub release assets, not through the npm
-registry. After building, add this checkout's absolute path to your OpenCode V2
-configuration in `opencode.json`:
+registry. Build from your checkout:
 
-```jsonc
-{
-    "plugins": [{ "package": "/absolute/path/to/opencode-dynamic-context-pruning" }],
-    "permissions": [{ "action": "compress", "resource": "*", "effect": "allow" }],
-}
+```sh
+npm ci --legacy-peer-deps
+npm run build
 ```
 
-OpenCode V2 also auto-discovers plugins in `~/.config/opencode/plugins/`. To install
-this checkout into the global plugin directory:
+Then install the built plugin into the global plugin directory that OpenCode V2
+auto-discovers:
 
 ```sh
 mkdir -p ~/.config/opencode/plugins/opencode-dcp
@@ -127,6 +124,11 @@ cp -R dist ~/.config/opencode/plugins/opencode-dcp/
 cd ~/.config/opencode/plugins/opencode-dcp
 npm install --omit=dev --legacy-peer-deps
 ```
+
+OpenCode auto-discovers plugins installed in `~/.config/opencode/plugins/`, so no
+configuration entry is required. If you use an explicit `plugins` array in your
+OpenCode V2 configuration, point it at the installed directory
+(`~/.config/opencode/plugins/opencode-dcp`), not at the repository checkout.
 
 Each GitHub release provides a `mmabdpr-opencode-dcp-<version>.tgz` tarball asset. To
 install that tarball into the same plugin directory:
@@ -141,8 +143,8 @@ npm install --omit=dev --legacy-peer-deps
 
 `--omit=dev` installs only production dependencies, and `--legacy-peer-deps` avoids
 resolving the `@opencode/plugin` peer dependency because OpenCode supplies that peer
-itself; do not install `@opencode/plugin` manually. Restart OpenCode after installing
-or changing the configuration.
+itself; do not install `@opencode/plugin` manually. OpenCode applies config and plugin
+changes live; run `/reload` to force a reload after installing or changing the plugin.
 
 The legacy V1 `plugin` entry and `tui.json` installation are removed; V1 hosts are
 not supported.
