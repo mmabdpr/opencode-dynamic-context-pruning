@@ -42,7 +42,7 @@ Run the checks relevant to your changes before submitting a pull request:
 npm test                  # DCP and request-logger tests
 npm run typecheck         # Source and test TypeScript validation
 npm run typecheck:tests   # Test-only TypeScript validation
-npm run check:package     # Build and validate the npm package
+npm run check:package     # Build and validate the package tarball
 npm run format:check      # Formatting
 ```
 
@@ -106,8 +106,9 @@ that cannot be selected. Custom prompt overrides must describe this V2 ID format
 
 ## Local Installation
 
-After building, add this checkout's absolute path to your OpenCode V2 configuration
-in `opencode.json`:
+DCP is distributed as source checkouts and GitHub release assets, not through the npm
+registry. After building, add this checkout's absolute path to your OpenCode V2
+configuration in `opencode.json`:
 
 ```jsonc
 {
@@ -115,6 +116,33 @@ in `opencode.json`:
     "permissions": [{ "action": "compress", "resource": "*", "effect": "allow" }],
 }
 ```
+
+OpenCode V2 also auto-discovers plugins in `~/.config/opencode/plugins/`. To install
+this checkout into the global plugin directory:
+
+```sh
+mkdir -p ~/.config/opencode/plugins/opencode-dcp
+cp package.json README.md LICENSE ~/.config/opencode/plugins/opencode-dcp/
+cp -R dist ~/.config/opencode/plugins/opencode-dcp/
+cd ~/.config/opencode/plugins/opencode-dcp
+npm install --omit=dev --legacy-peer-deps
+```
+
+Each GitHub release provides a `mmabdpr-opencode-dcp-<version>.tgz` tarball asset. To
+install that tarball into the same plugin directory:
+
+```sh
+mkdir -p ~/.config/opencode/plugins/opencode-dcp
+tar -xzf mmabdpr-opencode-dcp-<version>.tgz \
+    -C ~/.config/opencode/plugins/opencode-dcp --strip-components=1
+cd ~/.config/opencode/plugins/opencode-dcp
+npm install --omit=dev --legacy-peer-deps
+```
+
+`--omit=dev` installs only production dependencies, and `--legacy-peer-deps` avoids
+resolving the `@opencode/plugin` peer dependency because OpenCode supplies that peer
+itself; do not install `@opencode/plugin` manually. Restart OpenCode after installing
+or changing the configuration.
 
 The legacy V1 `plugin` entry and `tui.json` installation are removed; V1 hosts are
 not supported.
@@ -152,8 +180,6 @@ npm run sandbox -- --logs                  # Latest log paths and capture counts
 npm run sandbox -- --path                  # Current profile's host directory
 npm run sandbox -- -- --continue           # Resume a session
 npm run sandbox -- --opencode VERSION      # Use an exact release for this launch
-npm run sandbox -- --dcp latest --fresh    # Test the published npm DCP in a new profile
-npm run sandbox -- --dcp 3.2.0             # Test a specific npm DCP release
 npm run sandbox -- --transport http        # Select V2's transport
 npm run sandbox -- --model PROVIDER/MODEL   # Select a model available to your account
 ```
@@ -161,13 +187,11 @@ npm run sandbox -- --model PROVIDER/MODEL   # Select a model available to your a
 Replace `VERSION`, `PROVIDER`, and `MODEL` with the release and model you want to test.
 Without a saved model choice, OpenCode selects its default. A transport override
 applies to the selected model.
-Model and transport choices persist. An exact version override applies only to that
-launch; otherwise the latest stable release is selected. `--fresh` selects a new
-profile for subsequent launches.
-`--dcp VERSION` uses `@mmabdpr/opencode-dcp@VERSION` through OpenCode's npm plugin
-loader instead of building local DCP. It accepts npm versions, tags, and ranges.
-The test logger is still built locally. The DCP choice applies only to that launch;
-omit it or use `--dcp local` to return to the checkout.
+Model and transport choices persist. An exact OpenCode version override applies only to
+that launch; otherwise the latest stable release is selected. `--fresh` selects a new
+profile for subsequent launches. Each launch rebuilds DCP from the local checkout. To
+test a GitHub release, install its tarball into the global plugin directory as described
+in [Local Installation](#local-installation).
 You can edit `dcp.jsonc` and CLI preferences; `opencode.json` is launcher-managed.
 Set `DCP_SANDBOX_DIR` to choose another state directory.
 
@@ -181,8 +205,8 @@ dcp-sandbox
 
 ### Request Logs
 
-The logger is development-only tooling and is excluded from DCP's published npm
-package. Each launch has `raw/` and `readable/` directories under its timestamped log folder.
+The logger is development-only tooling and is excluded from the DCP release
+tarball. Each launch has `raw/` and `readable/` directories under its timestamped log folder.
 The launcher manages the WebSocket relay and readable-log watcher. Requests appear
 as they are sent; assembled responses appear when they finish, while the session
 stays open. `--logs` only shows paths and capture counts.
