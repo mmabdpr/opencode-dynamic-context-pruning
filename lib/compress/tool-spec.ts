@@ -5,8 +5,7 @@ import type { Tool } from "@opencode/schema/tool"
  * Neutral tool descriptor shared by the compression runtime and its hosts.
  *
  * The descriptor never depends on the legacy V1 `tool()` helper. Hosts adapt
- * it at their edge: the V2 registry consumes the schema and executor directly,
- * and the V1 entry converts it in `lib/tools/legacy-adapter.ts`.
+ * it at their edge: the V2 registry consumes the schema and executor directly.
  */
 export interface ToolDescriptor<
     Input extends Tool.ValueSchema = Tool.ValueSchema,

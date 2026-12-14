@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { PluginConfig } from "../lib/config"
 import { analyzeContextTokens } from "../lib/commands/context"
-import { cacheSystemPromptTokens } from "../lib/ui/utils"
 import { isContextOverLimits } from "../lib/messages/inject/utils"
 import { wrapCompressedSummary } from "../lib/compress/state"
 import { createSessionState, type WithParts } from "../lib/state"
@@ -624,47 +623,6 @@ test("does not double count an injected DCP summary", () => {
 
     assert.equal(breakdown.summaries, countTokens("injected summary"))
     assert.equal(breakdown.user, countTokens("hello"))
-})
-
-test("cacheSystemPromptTokens preserves an authoritative value and ignores invalid history", () => {
-    const messages: WithParts[] = [
-        {
-            info: {
-                id: "msg-user",
-                role: "user",
-                sessionID: "ses_cache_system",
-                agent: "assistant",
-                time: { created: 1 },
-            } as WithParts["info"],
-            parts: [textPart("msg-user", "ses_cache_system", "first", "hello")],
-        },
-        {
-            info: {
-                id: "msg-assistant",
-                role: "assistant",
-                sessionID: "ses_cache_system",
-                agent: "assistant",
-                time: { created: 2 },
-                tokens: {
-                    input: 5_000,
-                    output: 100,
-                    reasoning: 0,
-                    cache: { read: 0, write: 0 },
-                },
-            } as WithParts["info"],
-            parts: [textPart("msg-assistant", "ses_cache_system", "reply", "world")],
-        },
-    ]
-
-    const measured = createSessionState()
-    measured.systemPromptTokens = 14_000
-    cacheSystemPromptTokens(measured, messages)
-    assert.equal(measured.systemPromptTokens, 14_000)
-
-    const compacted = createSessionState()
-    compacted.lastCompaction = 1
-    cacheSystemPromptTokens(compacted, messages)
-    assert.equal(compacted.systemPromptTokens, undefined)
 })
 
 test("getCurrentParams tolerates user messages without model metadata", () => {

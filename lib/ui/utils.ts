@@ -1,5 +1,4 @@
-import { SessionState, ToolParameterEntry, WithParts } from "../state"
-import { resolveSystemPromptTokens } from "../system-prompt"
+import { ToolParameterEntry } from "../state"
 
 export function extractParameterKey(tool: string, parameters: any): string {
     if (!parameters) return ""
@@ -187,16 +186,6 @@ export function formatProgressBar(
     }
 
     return `│${bar.join("")}│`
-}
-
-export function cacheSystemPromptTokens(state: SessionState, messages: WithParts[]): void {
-    if (typeof state.systemPromptTokens === "number") {
-        return
-    }
-    const resolution = resolveSystemPromptTokens(state, messages)
-    if (resolution.source === "first-request") {
-        state.systemPromptTokens = resolution.tokens
-    }
 }
 
 export function shortenPath(input: string, workingDirectory?: string): string {

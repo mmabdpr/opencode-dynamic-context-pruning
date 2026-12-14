@@ -8,10 +8,13 @@ import ts from "typescript"
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 
 /**
- * Modules every V2 consumer shares. Their transitive relative import graph must
- * never reach the legacy `@opencode-ai/plugin` package through the adapter.
+ * Shipped production entries. Their transitive relative import graph must never
+ * reach the removed legacy `@opencode-ai/plugin` package.
  */
 const ENTRIES = [
+    "index.ts",
+    "tui.tsx",
+    "lib/hooks.ts",
     "lib/compress/tool-spec.ts",
     "lib/compress/message.ts",
     "lib/compress/range.ts",
@@ -76,12 +79,6 @@ test("shared descriptor modules never import the legacy plugin package", () => {
     }
 
     assert.deepEqual(violations, [])
-    // Direct proof that the V1-only adapter is outside the shared graph.
-    assert.equal(
-        visited.has(resolve(repoRoot, "lib/tools/legacy-adapter.ts")),
-        false,
-        "the legacy adapter must stay behind the V1 registration boundary",
-    )
     for (const entry of ENTRIES) {
         assert.ok(visited.has(resolve(repoRoot, entry)), `entry ${entry} was not scanned`)
     }

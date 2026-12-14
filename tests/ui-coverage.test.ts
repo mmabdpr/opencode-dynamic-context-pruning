@@ -3,7 +3,7 @@ import test from "node:test"
 import type { PluginConfig } from "../lib/config"
 import type { Logger } from "../lib/logger"
 import { createSessionState } from "../lib/state"
-import type { CompressionBlock, ToolParameterEntry, WithParts } from "../lib/state"
+import type { CompressionBlock, ToolParameterEntry } from "../lib/state"
 import {
     PRUNE_REASON_LABELS,
     buildCompressionSummary,
@@ -19,7 +19,6 @@ import {
     truncateToastSummary,
 } from "../lib/ui/notification"
 import {
-    cacheSystemPromptTokens,
     extractParameterKey,
     formatPrunedItemsList,
     formatProgressBar,
@@ -113,41 +112,6 @@ function compressionBlock(
         createdAt: blockId,
         summary: `Summary ${blockId}`,
         ...overrides,
-    }
-}
-
-function userMessage(id: string, text: string): WithParts {
-    return {
-        info: {
-            id,
-            role: "user",
-            sessionID: "ses_ui",
-            agent: "assistant",
-            time: { created: 1 },
-        },
-        parts: [
-            {
-                id: `${id}-part`,
-                sessionID: "ses_ui",
-                messageID: id,
-                type: "text",
-                text,
-            },
-        ],
-    }
-}
-
-function assistantMessage(id: string, input: number): WithParts {
-    return {
-        info: {
-            id,
-            role: "assistant",
-            sessionID: "ses_ui",
-            agent: "assistant",
-            time: { created: 2 },
-            tokens: { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-        },
-        parts: [],
     }
 }
 
@@ -324,23 +288,6 @@ test("pruned item lists and tool results describe known and unknown metadata", (
         formatPruningResultForTool([], metadata),
         "Context pruning complete. Pruned 0 tool outputs.",
     )
-})
-
-test("cacheSystemPromptTokens records only a measured first request", () => {
-    const measured = createSessionState()
-    measured.systemPromptTokens = 42
-    cacheSystemPromptTokens(measured, [])
-    assert.equal(measured.systemPromptTokens, 42)
-
-    const fresh = createSessionState()
-    cacheSystemPromptTokens(fresh, [userMessage("u1", "hello"), assistantMessage("a1", 100)])
-    assert.equal(typeof fresh.systemPromptTokens, "number")
-    assert.ok((fresh.systemPromptTokens ?? 0) > 0)
-
-    const compacted = createSessionState()
-    compacted.lastCompaction = 1
-    cacheSystemPromptTokens(compacted, [userMessage("u1", "hello"), assistantMessage("a1", 100)])
-    assert.equal(compacted.systemPromptTokens, undefined)
 })
 
 test("minimal and detailed notification builders cover reasons and metadata", () => {
