@@ -247,6 +247,11 @@
                     "type": "boolean",
                     "default": false,
                     "description": "When enabled, your messages are never lost during compression"
+                },
+                "outOfBandTool": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Expose the model-callable `compress_oob` tool. It runs only when `compress.permission` is `allow` and `compress.outOfBand` is `allow` or `always`; with `ask` it returns instructions to approve via `/dcp-compress --oob`, and with `off` it refuses. When false, no tool is registered."
                 }
             },
             "default": {
@@ -261,7 +266,8 @@
                 "nudgeForce": "soft",
                 "protectedTools": [],
                 "protectTags": false,
-                "protectUserMessages": false
+                "protectUserMessages": false,
+                "outOfBandTool": false
             }
         },
         "strategies": {

@@ -12,6 +12,8 @@ import { analyzeContextTokens } from "../commands/context"
 import { history } from "../v2/messages"
 import type { CompressRangeToolArgs } from "./types"
 import type { ToolDescriptor, ToolExecutionContext } from "./tool-spec"
+import { COMPRESS_OUT_OF_BAND_TOOL_NAME, createCompressOutOfBandInputSchema } from "./tool-spec"
+import { resolveAgentOutOfBandTool } from "./oob-guard"
 import {
     allocateBlockId,
     allocateRunId,
@@ -20,6 +22,7 @@ import {
 } from "./state"
 import {
     createOobSessionLock,
+    isOobLockedError,
     OOB_LOCK_HEARTBEAT_MS,
     type OobLockHandle,
     type OobLockOptions,
@@ -1905,6 +1908,171 @@ export function createOutOfBandTools(host: OutOfBandToolHost): OutOfBandToolDefi
     }
 
     return [overview, read, compress]
+}
+
+/**
+ * Host seam for the opt-in model-callable OOB tool. Unlike the worker tools,
+ * this entry point starts a run, so every effect—target load, lock, runner,
+ * serialization—is injected.
+ */
+export interface AgentOutOfBandToolHost extends OutOfBandToolHost {
+    /** Shared per-session cross-process lock (R-0003). */
+    lock: OobSessionLock
+    /** The plugin's per-session serial queue, reused for the target load. */
+    serialize: OobSerialize
+    /** Child-session adapter forwarded to the runner. */
+    session: OutOfBandSessionApi
+    directory: string
+    /**
+     * Strict admission seams shared with the command path. A lock can be
+     * acquired and already be stale, or lose its lease while the call waits
+     * for the serial queue, so the tool must renew and re-check before any
+     * write-capable work.
+     */
+    admissionLeaseExpired: (handle: OobLockHandle) => boolean
+    renewAdmissionLease: (handle: OobLockHandle) => Promise<boolean>
+    /** The real runner; unit tests inject a fake. */
+    run: (input: OutOfBandAgentInput) => Promise<OutOfBandResult>
+    removeChild?: RemoveChild
+    onChildSessionCreated?: (childSessionID: string) => void
+    onChildSessionRemoved?: (childSessionID: string) => void
+}
+
+/** Descriptor shape accepted by the V2 tool registry. */
+export interface AgentOutOfBandToolDefinition extends ToolDescriptor<
+    Record<string, unknown>,
+    Record<string, unknown>
+> {
+    readonly output: Record<string, unknown>
+}
+
+/**
+ * Public, secret-free summary of a completed OOB run. Worker reports, child
+ * session IDs, and the instruction stay internal.
+ */
+export function formatAgentOutOfBandResult(result: OutOfBandResult): string {
+    const lines = [
+        "Out-of-band compression finished.",
+        `runId: ${result.runId ?? "unknown"}`,
+        `stopped: ${result.stopped}`,
+        `rounds: ${result.rounds}`,
+        `chunks: ${result.chunks}`,
+        `before: ${result.before}`,
+        `after: ${result.after}`,
+        `blocks: ${result.blocks}`,
+    ]
+    return lines.join("\n")
+}
+
+const AGENT_OOB_ALREADY_ACTIVE = "An out-of-band compression is already active for this session."
+
+/**
+ * Model-callable out-of-band compression. The tool is registered only when
+ * `compress.outOfBandTool` is enabled, and refuses at call time when the
+ * effective permission or mode forbids a run. It joins the setup's serial
+ * queue for the target load and the same fail-closed per-session lock as every
+ * other OOB entry point; a second call rejects instead of queueing.
+ */
+export function createAgentOutOfBandTool(
+    host: AgentOutOfBandToolHost,
+): AgentOutOfBandToolDefinition {
+    return {
+        name: COMPRESS_OUT_OF_BAND_TOOL_NAME,
+        description:
+            "Run out-of-band compression in fresh child sessions so the target session's oversized context is never sent to the model. Omit instruction to use the plugin's standard instruction.",
+        input: createCompressOutOfBandInputSchema(),
+        output: { type: "string" },
+        async execute(input, toolCtx) {
+            const args = (input ?? {}) as { instruction?: unknown }
+            const instruction = typeof args.instruction === "string" ? args.instruction : undefined
+            // A read-only plan decides eligibility without acquiring the lock
+            // or writing state; refusal must leave no trace.
+            const plan = await host.serialize(toolCtx.sessionID, () =>
+                host.loadTarget(toolCtx.sessionID, { readOnly: true }),
+            )
+            const decision = resolveAgentOutOfBandTool({
+                enabled: host.config.compress.outOfBandTool,
+                permission: plan.state.compressPermission,
+                mode: host.config.compress.outOfBand,
+                subAgent: plan.state.isSubAgent,
+                allowSubAgents: host.config.experimental?.allowSubAgents === true,
+            })
+            if (decision.kind === "refuse") {
+                return { output: decision.message }
+            }
+
+            let lockHandle: OobLockHandle
+            try {
+                lockHandle = await host.lock.tryAcquire(toolCtx.sessionID)
+            } catch (error) {
+                if (isOobLockedError(error)) {
+                    throw new Error(AGENT_OOB_ALREADY_ACTIVE)
+                }
+                throw error
+            }
+
+            try {
+                // Mirror the command admission: a lock can be acquired and
+                // already be stale, and it can lose its lease while this call
+                // waits for the serial queue. Renew and re-check through the
+                // same seams the command path uses before any write-capable
+                // work; a lost lease means another process may already run.
+                const admissionHeld = async (): Promise<boolean> => {
+                    if (host.admissionLeaseExpired(lockHandle)) {
+                        return false
+                    }
+                    return host.renewAdmissionLease(lockHandle)
+                }
+                if (!(await admissionHeld())) {
+                    throw new Error(AGENT_OOB_ALREADY_ACTIVE)
+                }
+                // The runner preserves this record's manual-mode setting in
+                // its final save, so a read-only projection must not be used.
+                const prepared = await host.serialize(toolCtx.sessionID, async () => {
+                    // The outer admission can go stale while the callback waits
+                    // for the queue; re-probe immediately before the load.
+                    if (!(await admissionHeld())) {
+                        return undefined
+                    }
+                    return host.loadTarget(toolCtx.sessionID, { alreadySerialized: true })
+                })
+                if (!prepared) {
+                    throw new Error(AGENT_OOB_ALREADY_ACTIVE)
+                }
+                // The strict renewal is the last await before the runner; no
+                // awaited work may sit between it and the runner start.
+                if (!(await host.renewAdmissionLease(lockHandle))) {
+                    throw new Error(AGENT_OOB_ALREADY_ACTIVE)
+                }
+                const result = await host.run({
+                    session: host.session,
+                    host,
+                    state: prepared.state,
+                    messages: prepared.messages,
+                    sessionID: toolCtx.sessionID,
+                    directory: host.directory,
+                    instruction,
+                    removeChild: host.removeChild,
+                    onChildSessionCreated: host.onChildSessionCreated,
+                    onChildSessionRemoved: host.onChildSessionRemoved,
+                    suppressSyntheticNotice: true,
+                    storage: host.storage,
+                    lock: host.lock,
+                    serialize: host.serialize,
+                    lockHandle: {
+                        ...lockHandle,
+                        // The runner releases its handle in its own finally; the
+                        // tool owns the real release so a runner failure cannot
+                        // double-release the cross-process lock.
+                        release: async () => {},
+                    },
+                })
+                return { output: formatAgentOutOfBandResult(result) }
+            } finally {
+                await lockHandle.release()
+            }
+        },
+    }
 }
 
 export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<OutOfBandResult> {

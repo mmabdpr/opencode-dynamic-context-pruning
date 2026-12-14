@@ -8,10 +8,12 @@ import {
     assertRunOwnership,
     buildOutOfBandAgentPrompt,
     buildTranscript,
+    createAgentOutOfBandTool,
     createOutOfBandRuntime,
     createOutOfBandTools,
     extractAssistantText,
     extractProtectedTail,
+    formatAgentOutOfBandResult,
     isolateOutOfBandTools,
     isDcpNoticeMessage,
     liveContextTokens,
@@ -32,7 +34,12 @@ import {
     OobPersistenceError,
     OobPublicationBlockedError,
     OobWriteRevokedError,
+    type AgentOutOfBandToolHost,
+    type OobSerialize,
+    type OutOfBandAgentInput,
+    type OutOfBandResult,
     type OutOfBandToolHost,
+    type OobLockHandle,
     type OobRun,
     type OobRunOwnership,
 } from "../lib/compress/oob"
@@ -47,6 +54,8 @@ import {
 } from "../lib/compress/oob-lock"
 import { runOobCommandWithLockNotice, setup } from "../lib/v2/index"
 import { createCommandExecuteHandler } from "../lib/hooks"
+import { resolveAgentOutOfBandTool } from "../lib/compress/oob-guard"
+import { getConfig, validateConfigTypes } from "../lib/config"
 import { assignMessageRefs } from "../lib/message-ids"
 import { createSessionState, type StorageOptions } from "../lib/state"
 import { loadSessionState, saveSessionState } from "../lib/state/persistence"
@@ -6625,4 +6634,519 @@ test("a non-error verification failure reports a failed partial", async () => {
         suppressSyntheticNotice: true,
     })
     assert.equal(result.stopped, "failed")
+})
+
+function completedOob(overrides: Partial<OutOfBandResult> = {}): OutOfBandResult {
+    return {
+        chunks: 2,
+        rounds: 1,
+        before: 1000,
+        after: 100,
+        stopped: "completed",
+        blocks: 1,
+        runId: "run-tool",
+        blocksBefore: 0,
+        ...overrides,
+    }
+}
+
+function agentToolContext(sessionID: string): any {
+    return {
+        sessionID,
+        agent: "build",
+        messageID: "msg-agent-oob",
+        progress: async () => {},
+        ask: async () => {},
+    }
+}
+
+function statefulToolLock() {
+    let held = false
+    let forced: unknown
+    const stats = { acquires: 0, releases: 0 }
+    const lock: OobSessionLock = {
+        directory: "/locks",
+        async tryAcquire(sessionID) {
+            stats.acquires += 1
+            if (forced) {
+                throw forced
+            }
+            if (held) {
+                throw new OobLockedError("held", sessionID, `/locks/${sessionID}.lock`)
+            }
+            held = true
+            return {
+                sessionID,
+                lockPath: `/locks/${sessionID}.lock`,
+                metadata: {
+                    sessionID,
+                    runId: "run-agent-tool",
+                    pid: 1,
+                    hostname: "host",
+                    startedAt: 1,
+                    heartbeatAt: 1,
+                },
+                isHeld: () => held,
+                freshFor: () => true,
+                leaseRemainingMs: () => 1_000,
+                heartbeat: async () => true,
+                renew: async () => true,
+                release: async () => {
+                    stats.releases += 1
+                    held = false
+                },
+            }
+        },
+    }
+    return {
+        lock,
+        stats,
+        failWith(error: unknown) {
+            forced = error
+        },
+        isHeld: () => held,
+    }
+}
+
+function agentToolHarness(
+    options: {
+        overrides?: Record<string, any>
+        state?: Record<string, any>
+        run?: (input: OutOfBandAgentInput) => Promise<OutOfBandResult>
+        lock?: OobSessionLock
+        serialize?: OobSerialize
+        admissionLeaseExpired?: (handle: OobLockHandle) => boolean
+        renewAdmissionLease?: (handle: OobLockHandle) => boolean | Promise<boolean>
+    } = {},
+) {
+    const sessionID = "ses_agent_oob"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    state.modelContextLimit = 100_000
+    Object.assign(state, options.state)
+    const messages = [message("m1", "user", 1, "hello"), message("m2", "assistant", 2, "done")]
+    assignMessageRefs(state, messages)
+    let serialCalls = 0
+    let loadCalls = 0
+    let admissionChecks = 0
+    let renewCalls = 0
+    const loadOptionsSeen: Array<Record<string, unknown> | undefined> = []
+    const host: AgentOutOfBandToolHost = {
+        config: config({ outOfBandTool: true, ...options.overrides }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async (_sessionID, loadOptions) => {
+            loadCalls += 1
+            loadOptionsSeen.push(loadOptions)
+            return { state, messages }
+        },
+        legacyFor: () => ({ execute: async () => "" }),
+        lock: options.lock ?? scriptedLock(async () => true),
+        serialize:
+            options.serialize ??
+            (async (_sessionID, operation) => {
+                serialCalls += 1
+                return operation()
+            }),
+        session: {} as any,
+        directory: "/tmp/project",
+        admissionLeaseExpired: (handle) => {
+            admissionChecks += 1
+            return options.admissionLeaseExpired?.(handle) ?? false
+        },
+        renewAdmissionLease: async (handle) => {
+            renewCalls += 1
+            return (await options.renewAdmissionLease?.(handle)) ?? true
+        },
+        run: options.run ?? (async () => completedOob()),
+    }
+    return {
+        host,
+        state,
+        messages,
+        sessionID,
+        stats: {
+            serialCalls: () => serialCalls,
+            loadCalls: () => loadCalls,
+            admissionChecks: () => admissionChecks,
+            renewCalls: () => renewCalls,
+        },
+        loadOptionsSeen,
+    }
+}
+
+test("the agent OOB gate allows only an allowed, enabled run", () => {
+    const base = {
+        enabled: true,
+        permission: "allow" as const,
+        mode: "allow" as const,
+        subAgent: false,
+        allowSubAgents: false,
+    }
+    function refusal(input: Parameters<typeof resolveAgentOutOfBandTool>[0]): string {
+        const decision = resolveAgentOutOfBandTool(input)
+        assert.equal(decision.kind, "refuse")
+        return decision.kind === "refuse" ? decision.message : ""
+    }
+
+    assert.deepEqual(resolveAgentOutOfBandTool(base), { kind: "run" })
+    assert.deepEqual(resolveAgentOutOfBandTool({ ...base, mode: "always" }), { kind: "run" })
+    assert.deepEqual(resolveAgentOutOfBandTool({ ...base, subAgent: true, allowSubAgents: true }), {
+        kind: "run",
+    })
+
+    assert.match(refusal({ ...base, enabled: false }), /disabled by configuration/)
+    assert.match(refusal({ ...base, permission: "deny" }), /denied by configuration/)
+    assert.match(refusal({ ...base, permission: "ask" }), /explicit permission/)
+    assert.match(refusal({ ...base, permission: undefined }), /explicit permission/)
+    assert.match(refusal({ ...base, mode: "off" }), /turned off/)
+    assert.match(refusal({ ...base, mode: "ask" }), /requires user approval/)
+    assert.match(refusal({ ...base, subAgent: true, allowSubAgents: false }), /subagent sessions/)
+})
+
+test("outOfBandTool config validates as a boolean and merges over the default", () => {
+    assert.deepEqual(validateConfigTypes({ compress: { outOfBandTool: true } }), [])
+    assert.deepEqual(validateConfigTypes({ compress: { outOfBandTool: false } }), [])
+    const errors = validateConfigTypes({ compress: { outOfBandTool: "yes" } })
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0].key, "compress.outOfBandTool")
+    assert.equal(errors[0].expected, "boolean")
+
+    const globalPath = join("/mem/home", ".config", "opencode", "dcp.json")
+    const files = new Map<string, string>([
+        [globalPath, JSON.stringify({ compress: { outOfBandTool: true } })],
+    ])
+    const options = {
+        env: {},
+        homeDir: "/mem/home",
+        exists: (path: string) => files.has(path),
+        stat: () => ({ isDirectory: () => true }),
+        readFile: (path: string) => {
+            const content = files.get(path)
+            if (content === undefined) throw new Error(`ENOENT: ${path}`)
+            return content
+        },
+        writeFile: () => {},
+        mkdir: () => {},
+        schedule: () => {},
+        parseJson: (text: string) => JSON.parse(text),
+    }
+    const ctx = { directory: "/mem/project", client: { tui: { showToast: () => {} } } }
+    assert.equal(getConfig(ctx, options).compress.outOfBandTool, true)
+
+    files.clear()
+    assert.equal(getConfig(ctx, options).compress.outOfBandTool, false)
+})
+
+test("compress_oob passes an explicit instruction verbatim and hides secrets from its result", async () => {
+    let captured: OutOfBandAgentInput | undefined
+    const h = agentToolHarness({
+        run: async (input) => {
+            captured = input
+            // Mirrors the runner's own finally: the no-op handle is invoked
+            // while the tool keeps the real release.
+            await input.lockHandle!.release()
+            return completedOob({
+                report: "SECRET-WORKER-REPORT",
+                childSessionID: "child-secret",
+            })
+        },
+    })
+    h.host.config.experimental = { allowSubAgents: true }
+    const tool = createAgentOutOfBandTool(h.host)
+    const result = (await tool.execute(
+        { instruction: "  focus on auth  " },
+        agentToolContext(h.sessionID),
+    )) as { output: string }
+
+    assert.equal(captured?.instruction, "  focus on auth  ")
+    assert.equal(captured?.sessionID, h.sessionID)
+    assert.equal(captured?.directory, "/tmp/project")
+    assert.equal(captured?.suppressSyntheticNotice, true)
+    assert.equal(captured?.serialize, h.host.serialize)
+    assert.equal(captured?.lock, h.host.lock)
+    assert.equal(captured?.lockHandle?.sessionID, h.sessionID)
+    assert.equal(h.stats.serialCalls(), 2)
+    assert.equal(h.stats.loadCalls(), 2)
+    assert.equal(h.loadOptionsSeen[0]?.readOnly, true)
+    assert.equal(
+        h.loadOptionsSeen[1]?.alreadySerialized,
+        true,
+        "the write-capable load must run inside the caller's serial section",
+    )
+    assert.match(result.output, /runId: run-tool/)
+    assert.match(result.output, /chunks: 2/)
+    assert.doesNotMatch(result.output, /SECRET-WORKER-REPORT|child-secret|focus on auth/)
+})
+
+test("compress_oob defaults the instruction and passes no override when omitted", async () => {
+    let captured: OutOfBandAgentInput | undefined
+    const h = agentToolHarness({
+        run: async (input) => {
+            captured = input
+            await input.lockHandle!.release()
+            return completedOob()
+        },
+    })
+    const tool = createAgentOutOfBandTool(h.host)
+    const result = (await tool.execute(null, agentToolContext(h.sessionID))) as {
+        output: string
+    }
+    assert.equal(captured?.instruction, undefined)
+    assert.match(result.output, /stopped: completed/)
+})
+
+test("compress_oob fails closed when the admission lease expires during the serial wait", async () => {
+    const lock = statefulToolLock()
+    let serialWaits = 0
+    let expired = false
+    let runs = 0
+    const h = agentToolHarness({
+        lock: lock.lock,
+        admissionLeaseExpired: () => expired,
+        serialize: async (_sessionID, operation) => {
+            serialWaits += 1
+            // The second section is the write-capable load: the queue wait
+            // outlives the lease before that section can start.
+            if (serialWaits === 2) {
+                expired = true
+            }
+            return operation()
+        },
+        run: async () => {
+            runs += 1
+            return completedOob()
+        },
+    })
+    await assert.rejects(
+        createAgentOutOfBandTool(h.host).execute({}, agentToolContext(h.sessionID)),
+        /already active for this session/,
+    )
+    assert.equal(runs, 0)
+    assert.equal(h.stats.loadCalls(), 1, "the write-capable load must not run")
+    assert.equal(lock.stats.releases, 1)
+    assert.equal(lock.isHeld(), false)
+})
+
+test("compress_oob renews the admission lease before the load and before the runner", async () => {
+    const h = agentToolHarness()
+    const result = (await createAgentOutOfBandTool(h.host).execute(
+        {},
+        agentToolContext(h.sessionID),
+    )) as { output: string }
+    assert.match(result.output, /runId: run-tool/)
+    // One expiry probe after acquisition and one inside the queue, then the
+    // strict renewal after the write-capable reload, immediately before the
+    // runner starts.
+    assert.equal(h.stats.admissionChecks(), 2)
+    assert.equal(h.stats.renewCalls(), 3)
+})
+
+test("compress_oob releases the lock and starts no run when renewal fails", async () => {
+    let runs = 0
+    const initial = statefulToolLock()
+    const initialHost = agentToolHarness({
+        lock: initial.lock,
+        renewAdmissionLease: () => false,
+        run: async () => {
+            runs += 1
+            return completedOob()
+        },
+    })
+    await assert.rejects(
+        createAgentOutOfBandTool(initialHost.host).execute(
+            {},
+            agentToolContext(initialHost.sessionID),
+        ),
+        /already active for this session/,
+    )
+    assert.equal(initialHost.stats.renewCalls(), 1)
+    assert.equal(initialHost.stats.loadCalls(), 1)
+    assert.equal(initial.stats.releases, 1)
+    assert.equal(initial.isHeld(), false)
+
+    let renews = 0
+    const late = statefulToolLock()
+    const lateHost = agentToolHarness({
+        lock: late.lock,
+        renewAdmissionLease: () => {
+            renews += 1
+            // The post-load renewal is the third one and fails: another
+            // process may have taken over while the reload ran.
+            return renews < 3
+        },
+        run: async () => {
+            runs += 1
+            return completedOob()
+        },
+    })
+    await assert.rejects(
+        createAgentOutOfBandTool(lateHost.host).execute({}, agentToolContext(lateHost.sessionID)),
+        /already active for this session/,
+    )
+    assert.equal(runs, 0)
+    assert.equal(lateHost.stats.loadCalls(), 2, "the reload happens before the final probe")
+    assert.equal(late.stats.releases, 1)
+    assert.equal(late.isHeld(), false)
+})
+
+test("compress_oob refuses ask, off, denied, and subagent calls without running", async () => {
+    for (const mode of ["ask", "off"]) {
+        let ran = 0
+        const lock = statefulToolLock()
+        const h = agentToolHarness({
+            overrides: { outOfBand: mode },
+            lock: lock.lock,
+            run: async () => {
+                ran += 1
+                return completedOob()
+            },
+        })
+        const output = (
+            (await createAgentOutOfBandTool(h.host).execute({}, agentToolContext(h.sessionID))) as {
+                output: string
+            }
+        ).output
+        assert.match(output, /\/dcp-compress --oob/)
+        assert.equal(ran, 0, `${mode} must not run`)
+        assert.equal(lock.stats.acquires, 0)
+        assert.equal(h.stats.loadCalls(), 1, `${mode} must stop at the read-only plan`)
+    }
+
+    let ran = 0
+    const permissionLock = statefulToolLock()
+    const busy = agentToolHarness({
+        state: { compressPermission: "ask" },
+        lock: permissionLock.lock,
+        run: async () => {
+            ran += 1
+            return completedOob()
+        },
+    })
+    const denied = (await createAgentOutOfBandTool(busy.host).execute(
+        {},
+        agentToolContext(busy.sessionID),
+    )) as { output: string }
+    assert.match(denied.output, /explicit permission/)
+    assert.equal(ran, 0)
+    assert.equal(permissionLock.stats.acquires, 0)
+
+    const denyLock = statefulToolLock()
+    const deniedHost = agentToolHarness({
+        state: { compressPermission: "deny" },
+        lock: denyLock.lock,
+    })
+    const denyOutput = (await createAgentOutOfBandTool(deniedHost.host).execute(
+        {},
+        agentToolContext(deniedHost.sessionID),
+    )) as { output: string }
+    assert.match(denyOutput.output, /denied by configuration/)
+
+    const subagentLock = statefulToolLock()
+    const subagent = agentToolHarness({
+        state: { isSubAgent: true },
+        lock: subagentLock.lock,
+    })
+    const subagentOutput = (await createAgentOutOfBandTool(subagent.host).execute(
+        {},
+        agentToolContext(subagent.sessionID),
+    )) as { output: string }
+    assert.match(subagentOutput.output, /subagent sessions/)
+    assert.equal(subagentLock.stats.acquires, 0)
+})
+
+test("compress_oob fails closed while another run holds the session lock", async () => {
+    const lock = statefulToolLock()
+    const first = await lock.lock.tryAcquire("ses_agent_oob")
+    const h = agentToolHarness({ lock: lock.lock })
+    await assert.rejects(
+        createAgentOutOfBandTool(h.host).execute({}, agentToolContext(h.sessionID)),
+        /already active for this session/,
+    )
+    await first.release()
+
+    const boom = new Error("lock probe failed")
+    const broken = statefulToolLock()
+    broken.failWith(boom)
+    const brokenHost = agentToolHarness({ lock: broken.lock })
+    await assert.rejects(
+        createAgentOutOfBandTool(brokenHost.host).execute(
+            {},
+            agentToolContext(brokenHost.sessionID),
+        ),
+        (error: unknown) => error === boom,
+    )
+})
+
+test("a concurrent compress_oob call is refused while the first run completes", async () => {
+    const lock = statefulToolLock()
+    let runs = 0
+    let started: () => void = () => {}
+    const startedPromise = new Promise<void>((resolve) => {
+        started = resolve
+    })
+    let finish: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+        finish = resolve
+    })
+    const h = agentToolHarness({
+        lock: lock.lock,
+        run: async (input) => {
+            runs += 1
+            started()
+            await gate
+            await input.lockHandle!.release()
+            return completedOob()
+        },
+    })
+    const tool = createAgentOutOfBandTool(h.host)
+    const first = tool.execute({ instruction: "first" }, agentToolContext(h.sessionID))
+    await startedPromise
+
+    await assert.rejects(
+        tool.execute({ instruction: "second" }, agentToolContext(h.sessionID)),
+        /already active for this session/,
+    )
+    assert.equal(runs, 1)
+    finish()
+    const result = (await first) as { output: string }
+    assert.match(result.output, /runId: run-tool/)
+    assert.equal(lock.stats.releases, 1)
+    assert.equal(lock.isHeld(), false)
+})
+
+test("a failed compress_oob runner still releases the shared lock", async () => {
+    const lock = statefulToolLock()
+    const h = agentToolHarness({
+        lock: lock.lock,
+        run: async (input) => {
+            await input.lockHandle!.release()
+            throw new Error("runner failed")
+        },
+    })
+    await assert.rejects(
+        createAgentOutOfBandTool(h.host).execute({}, agentToolContext(h.sessionID)),
+        /runner failed/,
+    )
+    assert.equal(lock.stats.releases, 1)
+    assert.equal(lock.isHeld(), false)
+})
+
+test("formatAgentOutOfBandResult reports runId and counts but no worker text", () => {
+    const output = formatAgentOutOfBandResult(
+        completedOob({ report: "secret report", childSessionID: "child-secret" }),
+    )
+    assert.match(output, /runId: run-tool/)
+    assert.match(output, /stopped: completed/)
+    assert.match(output, /rounds: 1/)
+    assert.match(output, /chunks: 2/)
+    assert.match(output, /before: 1000/)
+    assert.match(output, /after: 100/)
+    assert.match(output, /blocks: 1/)
+    assert.doesNotMatch(output, /blocksBefore/)
+    assert.doesNotMatch(output, /secret report|child-secret/)
+
+    const unknown = formatAgentOutOfBandResult(completedOob({ runId: undefined }))
+    assert.match(unknown, /runId: unknown/)
 })
