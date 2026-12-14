@@ -37,6 +37,7 @@ import {
     checkSession,
     createSessionState,
     ensureSessionInitialized,
+    type PublicationGuardOwner,
     type SessionState,
     type StorageIo,
     type StorageOptions,
@@ -59,7 +60,13 @@ import {
 } from "../lib/v2/compress-rpc"
 import { rpc, type CompressInput, type CompressResult } from "../lib/v2/rpc"
 import { getV2CommandHost } from "../lib/v2/command-host"
-import { persistStagedSessionState, publishStagedSessionState, setup } from "../lib/v2/index"
+import {
+    createStagedPublicationFence,
+    persistStagedSessionState,
+    publishStagedSessionState,
+    setup,
+    stagedPublicationFenceBrand,
+} from "../lib/v2/index"
 
 const SESSION_ID = "ses_rpc_compress"
 /** Fixed fixture path: every registration dependency is injected. */
@@ -1477,6 +1484,135 @@ function memoryStorage(): {
     return { storage: { baseDir: "/mem/dcp", io }, files, writes, reads }
 }
 
+interface AtomicMemoryStorage {
+    storage: StorageOptions
+    files: Map<string, string>
+    writes: string[]
+    renames: Array<{ from: string; to: string }>
+    reads: string[]
+    /** Reads served while this adapter's publication guard was held. */
+    guardedReads: string[]
+    /** Absolute path of the current guard holder, or null when free. */
+    guardHolder: () => string | null
+    /** Commit through the same guard/stage/rename path another process uses. */
+    commitExternally: (path: string, content: string) => Promise<void>
+}
+
+/**
+ * In-memory adapter that models the production atomic publication surface: a
+ * publication guard is an exclusive section, a commit stages a temp file and
+ * atomically renames it, and a discarded stage is unlinked. The migration
+ * concurrency tests use it so the guarded `mutatePersistedStateUnderGuard`
+ * branch runs instead of the legacy partial-adapter fallback.
+ */
+function atomicMemoryStorage(): AtomicMemoryStorage {
+    const files = new Map<string, string>()
+    const dirs = new Set<string>()
+    const writes: string[] = []
+    const renames: Array<{ from: string; to: string }> = []
+    const reads: string[] = []
+    const guardedReads: string[] = []
+    const waiters: Array<{
+        guardPath: string
+        grant: (owner: PublicationGuardOwner) => void
+    }> = []
+    let guard: PublicationGuardOwner | null = null
+    let nextGuardIno = 1
+    let externalNonce = 0
+
+    function grant(guardPath: string): PublicationGuardOwner {
+        const owner = { path: guardPath, dev: 1, ino: nextGuardIno++ }
+        guard = owner
+        return owner
+    }
+
+    function acquire(guardPath: string): Promise<PublicationGuardOwner> {
+        if (!guard) {
+            return Promise.resolve(grant(guardPath))
+        }
+        return new Promise((resolve) => {
+            waiters.push({ guardPath, grant: resolve })
+        })
+    }
+
+    function release(owner: PublicationGuardOwner): void {
+        if (!guard || guard.ino !== owner.ino) {
+            throw new Error(`release without ownership: ${owner.path}`)
+        }
+        guard = null
+        const waiter = waiters.shift()
+        if (waiter) {
+            waiter.grant(grant(waiter.guardPath))
+        }
+    }
+
+    function renameSync(from: string, to: string): void {
+        renames.push({ from, to })
+        const content = files.get(from)
+        if (content === undefined) {
+            throw new Error(`ENOENT: ${from}`)
+        }
+        files.delete(from)
+        files.set(to, content)
+    }
+
+    const io: StorageIo = {
+        existsSync: (path) => files.has(path) || dirs.has(path),
+        mkdir: async (path) => {
+            dirs.add(path)
+        },
+        readFile: async (path) => {
+            const content = files.get(path)
+            if (content === undefined) {
+                throw new Error(`ENOENT: ${path}`)
+            }
+            reads.push(path)
+            if (guard) {
+                guardedReads.push(path)
+            }
+            return content
+        },
+        writeFile: async (path, content) => {
+            writes.push(path)
+            files.set(path, content)
+        },
+        readdir: async (path) =>
+            [...files.keys()]
+                .filter((file) => file.startsWith(`${path}/`))
+                .map((file) => file.slice(path.length + 1)),
+        renameSync,
+        unlink: async (path) => {
+            if (!files.delete(path)) {
+                throw new Error(`ENOENT: ${path}`)
+            }
+        },
+        acquirePublicationGuard: (guardPath) => acquire(guardPath),
+        releasePublicationGuard: async (owner) => release(owner),
+    }
+
+    return {
+        storage: { baseDir: "/mem/dcp", io },
+        files,
+        writes,
+        renames,
+        reads,
+        guardedReads,
+        guardHolder: () => guard?.path ?? null,
+        commitExternally: async (path, content) => {
+            const guardPath = `${path}.publish-guard`
+            const owner = await acquire(guardPath)
+            try {
+                const tempPath = `${path}.tmp-external-${externalNonce++}`
+                writes.push(tempPath)
+                files.set(tempPath, content)
+                renameSync(tempPath, path)
+            } finally {
+                release(owner)
+            }
+        },
+    }
+}
+
 interface MemoryConfig {
     options: ConfigOptions
     files: Map<string, string>
@@ -2597,7 +2733,7 @@ test("a staged migration refuses to overwrite a baseline committed while it awai
     const directory = FIXED_RPC_PROJECT
     const sessionID = "ses_rpc_migration_stale"
     const parentID = "ses_rpc_migration_stale_parent"
-    const memory = memoryStorage()
+    const memory = atomicMemoryStorage()
     const stateFile = join("/mem/dcp", `${sessionID}.json`)
     const parentStateFile = join("/mem/dcp", `${parentID}.json`)
     const persisted = (
@@ -2717,14 +2853,17 @@ test("a staged migration refuses to overwrite a baseline committed while it awai
         }
 
         // Another process commits in-band state (toggling manual mode on)
-        // while the migration awaits the parent. Its record must survive, and
-        // the stale migration must be refused instead of overwriting it.
+        // through the same atomic adapter while the migration awaits the
+        // parent. Its record must survive, and the stale migration must be
+        // refused instead of overwriting it.
         const committed = JSON.stringify({
             ...JSON.parse(persisted(777, { "in-band-tool": 1 })),
             manualMode: true,
         })
-        memory.files.set(stateFile, committed)
+        await memory.commitExternally(stateFile, committed)
         const writesBefore = memory.writes.length
+        const renamesBefore = memory.renames.length
+        const guardedReadsBefore = memory.guardedReads.length
         releaseLoad()
 
         const output = (await run) as CompressResult
@@ -2736,7 +2875,22 @@ test("a staged migration refuses to overwrite a baseline committed while it awai
             true,
             "the concurrent manual-mode toggle must not be replaced by the staged projection",
         )
-        assert.equal(memory.writes.length, writesBefore, "the stale migration must not write")
+        assert.equal(
+            memory.guardedReads.length,
+            guardedReadsBefore + 1,
+            "the save must re-read the persisted record under the guard",
+        )
+        assert.ok(
+            memory.guardedReads.includes(stateFile),
+            "the guarded re-read must inspect the target record",
+        )
+        assert.equal(
+            memory.writes.length,
+            writesBefore,
+            "the stale migration must not stage a write",
+        )
+        assert.equal(memory.renames.length, renamesBefore, "the stale migration must not rename")
+        assert.equal(memory.guardHolder(), null, "the refused save must release the guard")
     } finally {
         await cleanup()
     }
@@ -2746,7 +2900,7 @@ test("the shared loader revalidates its fork-migration baseline under the guard"
     const sessionID = "ses_shared_migration_guard"
     const parentID = "ses_shared_migration_guard_parent"
     const stateFile = join("/mem/dcp", `${sessionID}.json`)
-    const memory = memoryStorage()
+    const memory = atomicMemoryStorage()
     const persisted = (
         totalPruneTokens: number,
         tools: Record<string, number>,
@@ -2796,7 +2950,8 @@ test("the shared loader revalidates its fork-migration baseline under the guard"
         { info: { id: "a-1", role: "assistant", time: { created: 2 }, sessionID }, parts: [] },
     ] as WithParts[]
     // A concurrent non-OOB process toggles manual mode on while the migration
-    // is still resolving the parent prefix, after the baseline read.
+    // is still resolving the parent prefix, after the baseline read. It commits
+    // through the same atomic adapter the save will later guard.
     const committed = persisted(777, { "in-band-tool": 1 }, {}, true)
     const client = {
         session: {
@@ -2807,7 +2962,7 @@ test("the shared loader revalidates its fork-migration baseline under the guard"
                         : { id: parentID },
             }),
             messages: async () => {
-                memory.files.set(stateFile, committed)
+                await memory.commitExternally(stateFile, committed)
                 return { data: messages }
             },
         },
@@ -2827,7 +2982,13 @@ test("the shared loader revalidates its fork-migration baseline under the guard"
     // The migration still populates the in-memory projection ...
     assert.equal(state.prune.tools.get("parent-tool"), 1)
     // ... but the guarded save sees the concurrent commit and refuses it.
-    assert.equal(memory.writes.length, 0, "a stale migration must not write")
+    assert.equal(memory.writes.length, 1, "only the concurrent commit may stage a write")
+    assert.equal(memory.renames.length, 1, "only the concurrent commit may rename")
+    assert.ok(
+        memory.guardedReads.includes(stateFile),
+        "the save must re-read the persisted record under the guard",
+    )
+    assert.equal(memory.guardHolder(), null, "the refused save must release the guard")
     assert.equal(memory.files.get(stateFile), committed, "the concurrent commit must survive")
     assert.equal(
         (JSON.parse(memory.files.get(stateFile)!) as { manualMode?: boolean }).manualMode,
@@ -2880,7 +3041,13 @@ test("publishStagedSessionState revokes a loader whose token expired", () => {
     const expired = new AbortController()
     expired.abort()
     assert.throws(
-        () => publishStagedSessionState(sessions, sessionID, staged, { signal: expired.signal }),
+        () =>
+            publishStagedSessionState(
+                sessions,
+                sessionID,
+                staged,
+                createStagedPublicationFence({ signal: expired.signal }),
+            ),
         OobWriteRevokedError,
     )
     assert.equal(sessions.get(sessionID), cached, "a revoked loader may not mutate the cache")
@@ -2888,12 +3055,17 @@ test("publishStagedSessionState revokes a loader whose token expired", () => {
     let checked = 0
     assert.throws(
         () =>
-            publishStagedSessionState(sessions, sessionID, staged, {
-                assertOwnership: () => {
-                    checked += 1
-                    throw new OobWriteRevokedError()
-                },
-            }),
+            publishStagedSessionState(
+                sessions,
+                sessionID,
+                staged,
+                createStagedPublicationFence({
+                    assertOwnership: () => {
+                        checked += 1
+                        throw new OobWriteRevokedError()
+                    },
+                }),
+            ),
         OobWriteRevokedError,
     )
     assert.equal(checked, 1)
@@ -2901,7 +3073,13 @@ test("publishStagedSessionState revokes a loader whose token expired", () => {
 
     // A newer cached projection must win over the stale staged snapshot.
     assert.throws(
-        () => publishStagedSessionState(sessions, sessionID, staged, {}),
+        () =>
+            publishStagedSessionState(
+                sessions,
+                sessionID,
+                staged,
+                createStagedPublicationFence({}),
+            ),
         OobWriteRevokedError,
     )
     assert.equal(sessions.get(sessionID), cached)
@@ -2913,7 +3091,13 @@ test("publishStagedSessionState revokes a loader whose token expired", () => {
     behind.lastCompaction = 50
     cached.prune.messages.nextBlockId = 3
     assert.throws(
-        () => publishStagedSessionState(sessions, sessionID, behind, {}),
+        () =>
+            publishStagedSessionState(
+                sessions,
+                sessionID,
+                behind,
+                createStagedPublicationFence({}),
+            ),
         OobWriteRevokedError,
     )
     assert.equal(sessions.get(sessionID), cached)
@@ -2923,15 +3107,43 @@ test("publishStagedSessionState revokes a loader whose token expired", () => {
     const compacted = createSessionState("compact")
     compacted.sessionId = sessionID
     compacted.lastCompaction = 75
-    publishStagedSessionState(sessions, sessionID, compacted, {})
+    publishStagedSessionState(sessions, sessionID, compacted, createStagedPublicationFence({}))
     assert.equal(sessions.get(sessionID), compacted)
 
     // The current owner publishes an equally fresh projection.
     const fresh = createSessionState("compact")
     fresh.sessionId = sessionID
     fresh.lastCompaction = 75
-    publishStagedSessionState(sessions, sessionID, fresh, {})
+    publishStagedSessionState(sessions, sessionID, fresh, createStagedPublicationFence({}))
     assert.equal(sessions.get(sessionID), fresh)
+})
+
+test("a staged publication fence carries its factory brand", () => {
+    const fence = createStagedPublicationFence({})
+    assert.equal(fence[stagedPublicationFenceBrand], true)
+    assert.equal(fence.signal, undefined)
+    assert.equal(fence.assertOwnership, undefined)
+})
+
+test("the atomic storage fake serializes publication guard ownership", async () => {
+    const memory = atomicMemoryStorage()
+    const io = memory.storage.io!
+    const guardPath = "/mem/dcp/ses_guard.json.publish-guard"
+    const first = await io.acquirePublicationGuard!(guardPath, "first")
+    let secondAcquired = false
+    const second = io.acquirePublicationGuard!(guardPath, "second").then((owner) => {
+        secondAcquired = true
+        return owner
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(secondAcquired, false, "a second writer must wait for the guard")
+    assert.equal(memory.guardHolder(), guardPath)
+    await io.releasePublicationGuard!(first)
+    const owner = await second
+    assert.equal(secondAcquired, true, "releasing the guard admits the next writer")
+    assert.equal(owner.path, guardPath)
+    await io.releasePublicationGuard!(owner)
+    assert.equal(memory.guardHolder(), null)
 })
 
 test("persistStagedSessionState writes nothing when the fence revokes", async () => {
@@ -2956,7 +3168,7 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
             sessions,
             sessionID,
             { state: staged, baselineToken: null, needsSave: true },
-            { signal: expired.signal },
+            createStagedPublicationFence({ signal: expired.signal }),
             persist,
         ),
         OobWriteRevokedError,
@@ -2968,11 +3180,11 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
             sessions,
             sessionID,
             { state: staged, baselineToken: null, needsSave: true },
-            {
+            createStagedPublicationFence({
                 assertOwnership: () => {
                     throw new OobWriteRevokedError()
                 },
-            },
+            }),
             persist,
         ),
         OobWriteRevokedError,
@@ -2986,7 +3198,7 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
             sessions,
             sessionID,
             { state: staged, baselineToken: null, needsSave: true },
-            {},
+            createStagedPublicationFence({}),
             persist,
         ),
         OobWriteRevokedError,
@@ -3001,7 +3213,7 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
         sessions,
         sessionID,
         { state: fresh, baselineToken: null, needsSave: false },
-        {},
+        createStagedPublicationFence({}),
         persist,
     )
     assert.deepEqual(writes, [])
@@ -3011,7 +3223,7 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
         sessions,
         sessionID,
         { state: fresh, baselineToken: null, needsSave: true },
-        {},
+        createStagedPublicationFence({}),
         persist,
     )
     assert.deepEqual(writes, [sessionID])
@@ -3293,7 +3505,7 @@ test("a staged load persists its fork migration once before publishing", async (
     const sessionID = "ses_rpc_staged_migration"
     const parentID = "ses_rpc_staged_migration_parent"
     const stateFile = join("/mem/dcp", `${sessionID}.json`)
-    const memory = memoryStorage()
+    const memory = atomicMemoryStorage()
     const persisted = (
         totalPruneTokens: number,
         tools: Record<string, number>,
@@ -3387,16 +3599,17 @@ test("a staged load persists its fork migration once before publishing", async (
         logger: h.logger,
     })
     try {
-        // Count the workers that exist when the staged load persists its
-        // migration: the write must belong to the load, before any run starts.
-        const writeWorkers: number[] = []
+        // Count the workers that exist when the staged load publishes its
+        // migration: the atomic rename must belong to the load, before any run
+        // starts.
+        const renameWorkers: number[] = []
         const io = memory.storage.io!
-        const write = io.writeFile.bind(io)
-        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
-            if (args[0] === stateFile) {
-                writeWorkers.push(h.created.length)
+        const rename = io.renameSync!
+        io.renameSync = (from, to) => {
+            if (to === stateFile) {
+                renameWorkers.push(h.created.length)
             }
-            return write(...args)
+            rename(from, to)
         }
         h.ctx.session.wait = async () => {}
         const output = (await h.handlers.compress!(
@@ -3407,10 +3620,21 @@ test("a staged load persists its fork migration once before publishing", async (
         assert.equal(failureType(output), undefined, JSON.stringify(output))
         assert.equal(output.stopped, "completed")
         assert.ok(
-            writeWorkers.length >= 1,
-            "the staged load must persist the migrated baseline it published",
+            renameWorkers.length >= 1,
+            "the staged load must publish the migrated baseline it persisted",
         )
-        assert.equal(writeWorkers[0], 0, "the migration must be written before the run starts")
+        assert.equal(renameWorkers[0], 0, "the migration must be written before the run starts")
+        assert.equal(
+            memory.renames.some((rename) => rename.to === stateFile),
+            true,
+            "the migrated record must land through an atomic rename",
+        )
+        assert.equal(memory.guardHolder(), null, "the successful save must release the guard")
+        assert.equal(
+            [...memory.files.keys()].some((path) => path.includes(".tmp-")),
+            false,
+            "a committed publication must not leave a staged temp behind",
+        )
         const stored = JSON.parse(memory.files.get(stateFile)!) as {
             stats: { totalPruneTokens: number }
         }

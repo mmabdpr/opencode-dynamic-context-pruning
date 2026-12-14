@@ -210,11 +210,40 @@ export interface SetupOptions {
     now?: () => number
 }
 
+/**
+ * Nominal brand for a staged publication fence. It is exported so declaration
+ * emit can name it, but a fence value must still come from the factory: the
+ * compiler rejects an ad-hoc `{}` where a fence is required.
+ */
+export const stagedPublicationFenceBrand: unique symbol = Symbol("dcp.stagedPublicationFence")
+
 export interface StagedPublicationFence {
+    /** Type-level proof that this value came from the fence factory. */
+    readonly [stagedPublicationFenceBrand]: true
     /** Revoked when the run times out or exits before the load publishes. */
     signal?: AbortSignal
     /** Re-checks the lock, lease, and deadline at publication time. */
     assertOwnership?: () => void
+}
+
+/** The runtime parts of a fence, before it is branded. */
+export interface StagedPublicationFenceOptions {
+    /** Revoked when the run times out or exits before the load publishes. */
+    signal?: AbortSignal
+    /** Re-checks the lock, lease, and deadline at publication time. */
+    assertOwnership?: () => void
+}
+
+/**
+ * Produce the only value accepted where a publication fence is required. The
+ * brand carries no runtime behavior; it stops an unbranded literal or a
+ * caller-supplied overlay from silently weakening the ownership token that
+ * gates a staged save and its cache publication.
+ */
+export function createStagedPublicationFence(
+    fence: StagedPublicationFenceOptions,
+): StagedPublicationFence {
+    return { ...fence, [stagedPublicationFenceBrand]: true }
 }
 
 /**
@@ -1052,10 +1081,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     undefined,
                     false,
                     options.storage,
-                    {
+                    createStagedPublicationFence({
                         signal: loadOptions?.signal,
                         assertOwnership: loadOptions?.assertOwnership,
-                    },
+                    }),
                     {
                         permission: "allow",
                         allowSubAgents: config.experimental.allowSubAgents,
@@ -1667,10 +1696,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     undefined,
                     true,
                     options.storage,
-                    {
+                    createStagedPublicationFence({
                         signal: loadOptions.signal,
                         assertOwnership: loadOptions.assertOwnership,
-                    },
+                    }),
                     {
                         permission: loadOptions.expectedPermission,
                         allowSubAgents: config.experimental.allowSubAgents,
