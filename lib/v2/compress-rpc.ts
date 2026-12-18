@@ -19,10 +19,12 @@ import {
     type RemoveChild,
 } from "../compress/oob"
 import {
+    activeOobRunError,
     createCompressionAdmissionGuard,
     isOobLockedError,
     OOB_LOCK_HEARTBEAT_MS,
     type CompressionAdmissionGuard,
+    type OobActiveRunRegistry,
     type OobLockHandle,
     type OobSessionLock,
 } from "../compress/oob-lock"
@@ -237,6 +239,12 @@ export interface CompressRpcDeps {
     /** Read-only loader used by a dry run; must not persist migrated state. */
     loadPlan: (sessionID: string) => Promise<{ state: SessionState; messages: WithParts[] }>
     lock: OobSessionLock
+    /**
+     * Persisted per-target active run registry. A record from an earlier
+     * plugin process (including a resumed orphaned child) rejects immediately
+     * with the same failure as an active in-process admission.
+     */
+    activeRuns?: OobActiveRunRegistry
     run: (input: CompressRunInput) => Promise<OutOfBandResult>
     emit: CompressEmit
     /**
@@ -881,6 +889,16 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         input: CompressInput,
         fail: CompressFail<Failure>,
     ): Promise<CompressResult | Failure> {
+        // A persisted record means the previous run (possibly an orphaned
+        // dcpOob child resumed after a server restart) still owns this target.
+        // Reject before admission, lock, load, or child creation; the message
+        // names the record path for the documented manual reclaim.
+        const activeRunError = await activeOobRunError(deps.activeRuns, input.sessionID)
+        if (activeRunError) {
+            return fail("alreadyRunning", activeRunError.message, {
+                sessionID: input.sessionID,
+            })
+        }
         const granted = admission.tryEnter(input.sessionID)
         if (!granted) {
             // The caller learns immediately that this session is busy; a

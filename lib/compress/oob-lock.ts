@@ -123,12 +123,23 @@ export function isOobLockedError(error: unknown): error is OobLockedError {
 export const COMPRESSION_ALREADY_ACTIVE_MESSAGE =
     "A compression is already active for this session."
 
+function activeRunBlockedMessage(sessionID: string, activeRunPath: string): string {
+    return `${COMPRESSION_ALREADY_ACTIVE_MESSAGE} Session ${sessionID} still has an unreleased active run record at ${activeRunPath}. Confirm that no out-of-band child is still running for this session, then remove that record and the session lock file and retry.`
+}
+
 /** A compression request arrived while this session's compression was active. */
 export class CompressionInProgressError extends Error {
     readonly code = "COMPRESSION_IN_PROGRESS"
 
-    constructor(readonly sessionID: string) {
-        super(COMPRESSION_ALREADY_ACTIVE_MESSAGE)
+    constructor(
+        readonly sessionID: string,
+        readonly activeRunPath?: string,
+    ) {
+        super(
+            activeRunPath === undefined
+                ? COMPRESSION_ALREADY_ACTIVE_MESSAGE
+                : activeRunBlockedMessage(sessionID, activeRunPath),
+        )
         this.name = "CompressionInProgressError"
     }
 }
@@ -668,4 +679,216 @@ export function createOobSessionLock(options: OobLockOptions = {}): OobSessionLo
             }
         },
     }
+}
+
+/**
+ * Plugin-owned registry of the active out-of-band agent run for each target
+ * session. Unlike the in-process runtime map, this record is persisted next
+ * to the per-session lock files, so it survives a server restart: a resumed
+ * `dcpOob` child from a previous process keeps the target busy until the
+ * owning run releases its record. Every entry point checks this fail-closed
+ * before admission, lock acquisition, loading state, or spawning a child.
+ */
+export interface OobActiveRunRecord {
+    sessionID: string
+    runId: string
+    childSessionID?: string
+}
+
+export interface OobActiveRunRegistry {
+    readonly directory: string
+    /** Persisted active record for this target, or undefined when absent. */
+    read(sessionID: string): Promise<OobActiveRunRecord | undefined>
+    /** Persist the active child/run identity for its target session. */
+    write(record: OobActiveRunRecord): Promise<void>
+    /** Remove the record only while it still names this exact run. */
+    release(sessionID: string, runId: string): Promise<void>
+}
+
+/** Minimal filesystem surface for the registry; tests inject a fake. */
+export interface OobActiveRunRegistryFileSystem {
+    mkdir(path: string, options?: { recursive?: boolean }): Promise<unknown>
+    readFile(path: string, encoding: "utf8"): Promise<string>
+    writeFile(path: string, data: string, encoding: "utf8"): Promise<unknown>
+    unlink(path: string): Promise<void>
+}
+
+/** Node filesystem surface consumed by the default registry adapter. */
+export interface OobActiveRunRegistryNodeFileSystem {
+    mkdir(path: string, options?: { recursive?: boolean }): Promise<unknown>
+    readFile(path: string, encoding: "utf8"): Promise<string>
+    writeFile(path: string, data: string, encoding: "utf8"): Promise<unknown>
+    unlink(path: string): Promise<void>
+}
+
+/**
+ * Adapt the node:fs/promises shape to the minimal registry filesystem. The
+ * node surface is injected so the adapter stays unit-testable without disk.
+ */
+export function createNodeOobActiveRunRegistryFileSystem(
+    io: OobActiveRunRegistryNodeFileSystem = fsPromises,
+): OobActiveRunRegistryFileSystem {
+    return {
+        mkdir: (path, options) => io.mkdir(path, options),
+        readFile: (path, encoding) => io.readFile(path, encoding),
+        writeFile: (path, data, encoding) => io.writeFile(path, data, encoding),
+        unlink: (path) => io.unlink(path),
+    }
+}
+
+const defaultActiveRunFileSystem: OobActiveRunRegistryFileSystem =
+    createNodeOobActiveRunRegistryFileSystem()
+
+export interface OobActiveRunRegistryOptions {
+    directory: string
+    fileSystem?: OobActiveRunRegistryFileSystem
+}
+
+export class OobActiveRunRegistryError extends Error {
+    constructor(readonly path: string) {
+        super(`Out-of-band active run record ${path} is invalid.`)
+        this.name = "OobActiveRunRegistryError"
+    }
+}
+
+/** Path of the persisted active-run record for one target session. */
+export function activeRunRecordPath(directory: string, sessionID: string): string {
+    return join(directory, `${encodeURIComponent(sessionID)}.active.json`)
+}
+
+function toActiveRunRecord(value: unknown, sessionID: string): OobActiveRunRecord | undefined {
+    if (typeof value !== "object" || value === null) {
+        return undefined
+    }
+    const record = value as Record<string, unknown>
+    if (typeof record.sessionID !== "string" || record.sessionID !== sessionID) {
+        return undefined
+    }
+    if (typeof record.runId !== "string") {
+        return undefined
+    }
+    if (record.childSessionID !== undefined && typeof record.childSessionID !== "string") {
+        return undefined
+    }
+    return record.childSessionID === undefined
+        ? { sessionID, runId: record.runId }
+        : { sessionID, runId: record.runId, childSessionID: record.childSessionID }
+}
+
+export function createOobActiveRunRegistry(
+    options: OobActiveRunRegistryOptions,
+): OobActiveRunRegistry {
+    const directory = options.directory
+    const fileSystem = options.fileSystem ?? defaultActiveRunFileSystem
+
+    const read = async (sessionID: string): Promise<OobActiveRunRecord | undefined> => {
+        const path = activeRunRecordPath(directory, sessionID)
+        let raw: string
+        try {
+            raw = await fileSystem.readFile(path, "utf8")
+        } catch (error) {
+            if (errorCode(error) === "ENOENT") {
+                return undefined
+            }
+            throw error
+        }
+        const record = toActiveRunRecord(parseJson(raw), sessionID)
+        if (!record) {
+            throw new OobActiveRunRegistryError(path)
+        }
+        return record
+    }
+
+    return {
+        directory,
+        read,
+        write: async (record) => {
+            await fileSystem.mkdir(directory, { recursive: true })
+            await fileSystem.writeFile(
+                activeRunRecordPath(directory, record.sessionID),
+                JSON.stringify(record),
+                "utf8",
+            )
+        },
+        release: async (sessionID, runId) => {
+            const current = await read(sessionID)
+            if (!current || current.runId !== runId) {
+                return
+            }
+            try {
+                await fileSystem.unlink(activeRunRecordPath(directory, sessionID))
+            } catch (error) {
+                if (errorCode(error) !== "ENOENT") {
+                    throw error
+                }
+            }
+        },
+    }
+}
+
+/**
+ * In-memory active-run registry paired with an injected test lock adapter.
+ * It keeps the same fail-closed shape and directory without touching disk.
+ */
+export function createMemoryOobActiveRunRegistry(options: {
+    directory: string
+}): OobActiveRunRegistry {
+    const directory = options.directory
+    const records = new Map<string, OobActiveRunRecord>()
+    return {
+        directory,
+        read: async (sessionID) => {
+            const record = records.get(sessionID)
+            return record === undefined ? undefined : { ...record }
+        },
+        write: async (record) => {
+            records.set(record.sessionID, { ...record })
+        },
+        release: async (sessionID, runId) => {
+            const current = records.get(sessionID)
+            if (current && current.runId === runId) {
+                records.delete(sessionID)
+            }
+        },
+    }
+}
+
+/**
+ * Fail-closed duplicate-run probe shared by every entry point. Any persisted
+ * record, including one that cannot be parsed or read, means another process
+ * may still own a `dcpOob` child for this target, so no new run may start.
+ */
+export async function hasActiveOobRun(
+    registry: OobActiveRunRegistry | undefined,
+    sessionID: string,
+): Promise<boolean> {
+    if (!registry) {
+        return false
+    }
+    try {
+        return (await registry.read(sessionID)) !== undefined
+    } catch {
+        return true
+    }
+}
+
+/**
+ * Build the fail-closed rejection for a persisted active-run record, naming
+ * the record path so an operator can follow the documented reclaim steps when
+ * a crashed or undisposed run left it behind.
+ */
+export async function activeOobRunError(
+    registry: OobActiveRunRegistry | undefined,
+    sessionID: string,
+): Promise<CompressionInProgressError | undefined> {
+    if (!registry) {
+        return undefined
+    }
+    if (!(await hasActiveOobRun(registry, sessionID))) {
+        return undefined
+    }
+    return new CompressionInProgressError(
+        sessionID,
+        activeRunRecordPath(registry.directory, sessionID),
+    )
 }

@@ -45,11 +45,22 @@ import {
 import {
     COMPRESSION_ALREADY_ACTIVE_MESSAGE,
     CompressionInProgressError,
+    activeOobRunError,
+    activeRunRecordPath,
     createCompressionAdmissionGuard,
+    createMemoryOobActiveRunRegistry,
+    createNodeOobActiveRunRegistryFileSystem,
+    createOobActiveRunRegistry,
     createOobSessionLock,
+    hasActiveOobRun,
     OOB_ALREADY_RUNNING_NOTICE,
+    OobActiveRunRegistryError,
     OobLockedError,
     type CompressionAdmissionGuard,
+    type OobActiveRunRecord,
+    type OobActiveRunRegistry,
+    type OobActiveRunRegistryFileSystem,
+    type OobActiveRunRegistryNodeFileSystem,
     type OobLockFileHandle,
     type OobLockHandle,
     type OobLockFileStat,
@@ -2978,6 +2989,7 @@ test("an unresolved child creation at the cleanup bound blocks publication", asy
         },
     })
 
+    let registryReleases = 0
     const result = await runOutOfBandAgent({
         session: session as any,
         host,
@@ -2993,12 +3005,21 @@ test("an unresolved child creation at the cleanup bound blocks publication", asy
         timeoutMs: 50,
         cleanupTimeoutMs: 10,
         lock: scriptedLock(async () => true),
+        activeRuns: {
+            directory: "/mem/runs",
+            read: async () => undefined,
+            write: async () => {},
+            release: async () => {
+                registryReleases += 1
+            },
+        },
         storage: storage.storage,
         suppressSyntheticNotice: true,
     })
 
     assert.equal(result.stopped, "timeout")
     assert.equal(storage.writes.length, 0, "an unconfirmed child must block publication")
+    assert.equal(registryReleases, 0, "an unconfirmed child retains the active record")
 })
 
 test("a child created after the deadline is disposed", async () => {
@@ -6718,6 +6739,7 @@ function agentToolHarness(
         state?: Record<string, any>
         run?: (input: OutOfBandAgentInput) => Promise<OutOfBandResult>
         lock?: OobSessionLock
+        activeRuns?: OobActiveRunRegistry
         serialize?: OobSerialize
         admission?: CompressionAdmissionGuard
         admissionLeaseExpired?: (handle: OobLockHandle) => boolean
@@ -6748,6 +6770,7 @@ function agentToolHarness(
         },
         legacyFor: () => ({ execute: async () => "" }),
         lock: options.lock ?? scriptedLock(async () => true),
+        activeRuns: options.activeRuns,
         serialize:
             options.serialize ??
             (async (_sessionID, operation) => {
@@ -7273,4 +7296,477 @@ test("compress_oob rejects immediately when the shared admission is held", async
     assert.match(result.output, /runId: run-tool/)
     assert.equal(runs, 1, "a release must admit the next compression")
     assert.equal(lock.stats.acquires, 1)
+})
+
+function activeRunRegistryHarness(initial: Map<string, string> = new Map()) {
+    const files = initial
+    const dirs = new Set<string>()
+    const calls = { mkdir: 0, read: 0, write: 0, unlink: 0 }
+    let failRead: unknown
+    let failUnlink: unknown
+    const fileSystem: OobActiveRunRegistryFileSystem = {
+        mkdir: async (path, options) => {
+            calls.mkdir += 1
+            if (options?.recursive) dirs.add(path)
+        },
+        readFile: async (path) => {
+            calls.read += 1
+            if (failRead !== undefined) throw failRead
+            const content = files.get(path)
+            if (content === undefined) {
+                const error = new Error(`ENOENT: ${path}`) as Error & { code?: string }
+                error.code = "ENOENT"
+                throw error
+            }
+            return content
+        },
+        writeFile: async (path, data) => {
+            calls.write += 1
+            files.set(path, data)
+        },
+        unlink: async (path) => {
+            calls.unlink += 1
+            if (failUnlink !== undefined) throw failUnlink
+            if (!files.has(path)) {
+                const error = new Error(`ENOENT: ${path}`) as Error & { code?: string }
+                error.code = "ENOENT"
+                throw error
+            }
+            files.delete(path)
+        },
+    }
+    const registry = createOobActiveRunRegistry({ directory: "/mem/runs", fileSystem })
+    return {
+        registry,
+        files,
+        dirs,
+        calls,
+        setFailRead(error: unknown) {
+            failRead = error
+        },
+        setFailUnlink(error: unknown) {
+            failUnlink = error
+        },
+    }
+}
+
+test("active run registry persists encoded records, validates them, and releases only its own run", async () => {
+    const harness = activeRunRegistryHarness()
+    const target = "ses/oob active"
+    assert.equal(await harness.registry.read(target), undefined, "absent record is not active")
+    assert.equal(harness.calls.read, 1)
+
+    await harness.registry.write({
+        sessionID: target,
+        runId: "run-1",
+        childSessionID: "child-1",
+    })
+    assert.equal(harness.calls.mkdir, 1)
+    assert.equal(harness.dirs.has("/mem/runs"), true)
+    const path = "/mem/runs/ses%2Foob%20active.active.json"
+    assert.equal(
+        harness.files.get(path),
+        JSON.stringify({ sessionID: target, runId: "run-1", childSessionID: "child-1" }),
+    )
+    assert.deepEqual(await harness.registry.read(target), {
+        sessionID: target,
+        runId: "run-1",
+        childSessionID: "child-1",
+    })
+
+    await harness.registry.write({ sessionID: target, runId: "run-2" })
+    assert.deepEqual(await harness.registry.read(target), {
+        sessionID: target,
+        runId: "run-2",
+    })
+
+    await harness.registry.release(target, "run-1")
+    assert.equal(harness.calls.unlink, 0, "a mismatched run must not remove another record")
+    await harness.registry.release(target, "run-2")
+    assert.equal(harness.calls.unlink, 1)
+    assert.equal(harness.files.has(path), false)
+    await harness.registry.release(target, "run-2")
+
+    await harness.registry.write({ sessionID: target, runId: "run-3" })
+    const enoent = Object.assign(new Error("missing"), { code: "ENOENT" })
+    harness.setFailUnlink(enoent)
+    await harness.registry.release(target, "run-3")
+    harness.setFailUnlink(new Error("unlink denied"))
+    await assert.rejects(harness.registry.release(target, "run-3"), /unlink denied/)
+})
+
+test("active run registry treats invalid records and read failures as fail-closed activity", async () => {
+    const target = "ses_invalid_record"
+    const path = "/mem/runs/ses_invalid_record.active.json"
+    const invalidPayloads = [
+        "not json",
+        "null",
+        "[]",
+        "{}",
+        JSON.stringify({ sessionID: "other", runId: "run-1" }),
+        JSON.stringify({ sessionID: target, runId: 1 }),
+        JSON.stringify({ sessionID: target, runId: "run-1", childSessionID: 1 }),
+        JSON.stringify({ sessionID: target, runId: "run-1", childSessionID: null }),
+    ]
+    for (const payload of invalidPayloads) {
+        const harness = activeRunRegistryHarness(new Map([[path, payload]]))
+        await assert.rejects(
+            harness.registry.read(target),
+            (error: unknown) => error instanceof OobActiveRunRegistryError,
+        )
+        assert.equal(await hasActiveOobRun(harness.registry, target), true)
+    }
+
+    const failing = activeRunRegistryHarness()
+    failing.setFailRead(new Error("EACCES"))
+    await assert.rejects(failing.registry.read(target), /EACCES/)
+    assert.equal(await hasActiveOobRun(failing.registry, target), true)
+
+    const valid = activeRunRegistryHarness(
+        new Map([[path, JSON.stringify({ sessionID: target, runId: "run-1" })]]),
+    )
+    assert.equal(await hasActiveOobRun(valid.registry, target), true)
+    assert.equal(await hasActiveOobRun(undefined, target), false)
+    assert.equal(await hasActiveOobRun(valid.registry, "ses_absent"), false)
+})
+
+test("node active run registry file system adapter forwards every operation", async () => {
+    const calls: Array<{ name: string; args: unknown[] }> = []
+    const nodeIo: OobActiveRunRegistryNodeFileSystem = {
+        mkdir: async (...args) => {
+            calls.push({ name: "mkdir", args })
+        },
+        readFile: async (...args) => {
+            calls.push({ name: "readFile", args })
+            return "content"
+        },
+        writeFile: async (...args) => {
+            calls.push({ name: "writeFile", args })
+        },
+        unlink: async (...args) => {
+            calls.push({ name: "unlink", args })
+        },
+    }
+    const adapter = createNodeOobActiveRunRegistryFileSystem(nodeIo)
+    await adapter.mkdir("/mem/runs", { recursive: true })
+    assert.equal(await adapter.readFile("/mem/runs/a", "utf8"), "content")
+    await adapter.writeFile("/mem/runs/a", "data", "utf8")
+    await adapter.unlink("/mem/runs/a")
+    assert.deepEqual(calls, [
+        { name: "mkdir", args: ["/mem/runs", { recursive: true }] },
+        { name: "readFile", args: ["/mem/runs/a", "utf8"] },
+        { name: "writeFile", args: ["/mem/runs/a", "data", "utf8"] },
+        { name: "unlink", args: ["/mem/runs/a"] },
+    ])
+})
+
+test("memory active run registry keeps records in memory and releases only its own run", async () => {
+    const registry = createMemoryOobActiveRunRegistry({ directory: "/mem/memory-runs" })
+    assert.equal(registry.directory, "/mem/memory-runs")
+    const target = "ses_memory_run"
+    assert.equal(await registry.read(target), undefined)
+    await registry.write({ sessionID: target, runId: "run-1" })
+    assert.deepEqual(await registry.read(target), { sessionID: target, runId: "run-1" })
+    const snapshot = await registry.read(target)
+    snapshot!.runId = "mutated"
+    assert.equal((await registry.read(target))?.runId, "run-1", "reads must return copies")
+    await registry.write({ sessionID: target, runId: "run-1", childSessionID: "child-1" })
+    assert.deepEqual(await registry.read(target), {
+        sessionID: target,
+        runId: "run-1",
+        childSessionID: "child-1",
+    })
+    await registry.release(target, "other-run")
+    assert.equal((await registry.read(target))?.runId, "run-1")
+    await registry.release(target, "run-1")
+    assert.equal(await registry.read(target), undefined)
+    await registry.release(target, "run-1")
+})
+
+test("activeOobRunError names the persisted record path for manual reclaim", async () => {
+    const sessionID = "ses/blocked active"
+    const recordPath = activeRunRecordPath("/mem/runs", sessionID)
+    assert.equal(recordPath, "/mem/runs/ses%2Fblocked%20active.active.json")
+    assert.equal(await activeOobRunError(undefined, sessionID), undefined)
+    const harness = activeRunRegistryHarness()
+    assert.equal(await activeOobRunError(harness.registry, sessionID), undefined)
+    await harness.registry.write({
+        sessionID,
+        runId: "orphan-run",
+        childSessionID: "orphan-child",
+    })
+    const error = await activeOobRunError(harness.registry, sessionID)
+    assert.ok(error instanceof CompressionInProgressError)
+    assert.equal(error.activeRunPath, recordPath)
+    assert.ok(error.message.includes(recordPath))
+    assert.match(error.message, /still has an unreleased active run record/)
+    assert.match(error.message, /remove that record and the session lock file/)
+})
+
+test("compress_oob rejects a persisted active record before admission, load, or lock", async () => {
+    const registry = activeRunRegistryHarness()
+    const h = agentToolHarness()
+    const sessionID = h.sessionID
+    await registry.registry.write({
+        sessionID,
+        runId: "orphan-run",
+        childSessionID: "orphan-child",
+    })
+    const lock = statefulToolLock()
+    let runs = 0
+    const toolHost = agentToolHarness({
+        lock: lock.lock,
+        activeRuns: registry.registry,
+        run: async () => {
+            runs += 1
+            return completedOob()
+        },
+    })
+    const tool = createAgentOutOfBandTool(toolHost.host)
+    await assert.rejects(
+        tool.execute({}, agentToolContext(toolHost.sessionID)),
+        (error: unknown) => {
+            assert.ok(error instanceof CompressionInProgressError)
+            assert.equal(error.activeRunPath, activeRunRecordPath("/mem/runs", sessionID))
+            assert.ok(error.message.includes("/mem/runs/"))
+            return true
+        },
+    )
+    assert.equal(toolHost.stats.serialCalls(), 0)
+    assert.equal(toolHost.stats.loadCalls(), 0)
+    assert.equal(lock.stats.acquires, 0)
+    assert.equal(runs, 0)
+})
+
+test("runOutOfBandAgent rejects a persisted orphan record before lock, load, or child", async () => {
+    const sessionID = "ses_oob_restart_orphan"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    const registry = activeRunRegistryHarness()
+    await registry.registry.write({
+        sessionID,
+        runId: "orphan-run",
+        childSessionID: "orphan-child",
+    })
+    const calls = { loads: 0, creates: 0, interrupts: 0 }
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => {
+            calls.loads += 1
+            return { state, messages: [] }
+        },
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        async create() {
+            calls.creates += 1
+            return { id: "child-new" }
+        },
+        async interrupt() {
+            calls.interrupts += 1
+        },
+    })
+    const lock = scriptedLock(
+        async () => true,
+        () => {
+            throw new Error("lock must not be released")
+        },
+    )
+    let acquired = 0
+    const countingLock: OobSessionLock = {
+        directory: lock.directory,
+        tryAcquire: async (id) => {
+            acquired += 1
+            return lock.tryAcquire(id)
+        },
+    }
+    await assert.rejects(
+        runOutOfBandAgent({
+            session: session as any,
+            host,
+            state,
+            messages: [],
+            sessionID,
+            directory: "/tmp/project",
+            instruction: "compress",
+            lock: countingLock,
+            activeRuns: registry.registry,
+            storage: memoryStorage().storage,
+            suppressSyntheticNotice: true,
+        }),
+        (error: unknown) => {
+            assert.ok(error instanceof CompressionInProgressError)
+            assert.equal(error.activeRunPath, activeRunRecordPath("/mem/runs", sessionID))
+            assert.ok(error.message.includes(activeRunRecordPath("/mem/runs", sessionID)))
+            return true
+        },
+    )
+    assert.equal(acquired, 0)
+    assert.equal(calls.loads, 0)
+    assert.equal(calls.creates, 0)
+    assert.equal(calls.interrupts, 0)
+})
+
+test("runOutOfBandAgent re-checks the registry after loading before child creation", async () => {
+    const sessionID = "ses_oob_registry_race"
+    const state = createSessionState("compact")
+    state.sessionId = sessionID
+    state.compressPermission = "allow"
+    let reads = 0
+    const registry: OobActiveRunRegistry = {
+        directory: "/mem/runs",
+        read: async () => {
+            reads += 1
+            if (reads === 1) return undefined
+            return { sessionID, runId: "raced-run", childSessionID: "raced-child" }
+        },
+        write: async () => {},
+        release: async () => {},
+    }
+    let creates = 0
+    const host: OutOfBandToolHost = {
+        config: config({ outOfBandMaxChunks: 1 }),
+        logger: logger(),
+        runtime: createOutOfBandRuntime(),
+        loadTarget: async () => ({ state, messages: [] }),
+        legacyFor: () => ({ execute: async () => "" }),
+    }
+    const session = stalledSession({
+        async create() {
+            creates += 1
+            return { id: "child-new" }
+        },
+    })
+    const result = await runOutOfBandAgent({
+        session: session as any,
+        host,
+        state,
+        messages: [],
+        sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        activeRuns: registry,
+        storage: memoryStorage().storage,
+        suppressSyntheticNotice: true,
+    })
+    assert.equal(result.stopped, "failed")
+    assert.equal(reads, 2)
+    assert.equal(creates, 0)
+})
+
+test("runOutOfBandAgent persists the active run and child identity, then releases it", async () => {
+    const harness = agentLockTarget()
+    const writes: OobActiveRunRecord[] = []
+    const releases: Array<{ sessionID: string; runId: string }> = []
+    let reads = 0
+    const registry: OobActiveRunRegistry = {
+        directory: "/mem/runs",
+        read: async () => {
+            reads += 1
+            return undefined
+        },
+        write: async (record) => {
+            writes.push(record)
+        },
+        release: async (sessionID, runId) => {
+            releases.push({ sessionID, runId })
+        },
+    }
+    harness.host.activeRuns = registry
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: harness.storage,
+        suppressSyntheticNotice: true,
+    })
+    await harness.firstPrompt
+    assert.equal(writes.length, 2, "the record must exist before the child is prompted")
+    assert.equal(writes[0].sessionID, harness.sessionID)
+    assert.equal(writes[0].childSessionID, undefined)
+    assert.equal(writes[1].childSessionID, "child-lock-1")
+    assert.match(writes[0].runId, /^oob-/)
+    harness.resolveWait()
+    const result = await run
+    assert.equal(result.stopped, "completed")
+    assert.equal(reads, 2)
+    assert.equal(writes[0].runId, writes[1].runId)
+    assert.deepEqual(releases, [{ sessionID: harness.sessionID, runId: writes[0].runId }])
+})
+
+test("runOutOfBandAgent logs a registry release failure without changing the result", async () => {
+    const harness = agentLockTarget()
+    const warnings: string[] = []
+    harness.host.logger = {
+        ...logger(),
+        warn: (message: string) => {
+            warnings.push(message)
+        },
+    }
+    harness.host.activeRuns = {
+        directory: "/mem/runs",
+        read: async () => undefined,
+        write: async () => {},
+        release: async () => {
+            throw new Error("release boom")
+        },
+    }
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: harness.storage,
+        suppressSyntheticNotice: true,
+    })
+    await harness.firstPrompt
+    harness.resolveWait()
+    const result = await run
+    assert.equal(result.stopped, "completed")
+    assert.ok(warnings.includes("Failed to release the out-of-band active run record"))
+})
+
+test("runOutOfBandAgent retains the registry record when child disposal fails", async () => {
+    const harness = agentLockTarget()
+    let releases = 0
+    harness.host.activeRuns = {
+        directory: "/mem/runs",
+        read: async () => undefined,
+        write: async () => {},
+        release: async () => {
+            releases += 1
+        },
+    }
+    ;(harness.session as any).interrupt = async () => {
+        throw new Error("interrupt failed")
+    }
+    const run = runOutOfBandAgent({
+        session: harness.session as any,
+        host: harness.host,
+        state: harness.state,
+        messages: harness.messages,
+        sessionID: harness.sessionID,
+        directory: "/tmp/project",
+        instruction: "compress",
+        lock: scriptedLock(async () => true),
+        storage: harness.storage,
+        suppressSyntheticNotice: true,
+    })
+    await harness.firstPrompt
+    harness.resolveWait()
+    await assert.rejects(run, (error: unknown) => error instanceof OobChildDisposalError)
+    assert.equal(releases, 0, "an undisposed child must keep the target fail-closed")
 })

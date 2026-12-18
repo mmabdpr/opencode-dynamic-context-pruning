@@ -5,12 +5,13 @@ import type { ConfigOptions } from "../lib/config"
 import {
     OOB_LOCK_HEARTBEAT_MS,
     OOB_LOCK_LEASE_MS,
+    createMemoryOobActiveRunRegistry,
     type OobSessionLock,
 } from "../lib/compress/oob-lock"
 import type { LoggerDependencies } from "../lib/logger"
 import type { PromptStoreOptions } from "../lib/prompts/store"
 import type { StorageIo, StorageOptions } from "../lib/state"
-import { setup } from "../lib/v2"
+import { resolveOobRunRegistry, setup } from "../lib/v2"
 import { getV2CommandHost, registerV2CommandHost } from "../lib/v2/command-host"
 
 /**
@@ -303,6 +304,52 @@ test("setup registers commands, tools, hooks, and RPC handlers through V2 domain
 
     await cleanup?.()
     assert.equal(getV2CommandHost(DIRECTORY), undefined)
+})
+
+test("run registry resolution never constructs the filesystem adapter for injected locks", async () => {
+    const lock = lockSeam().lock
+    const explicit = createMemoryOobActiveRunRegistry({ directory: "/mem/explicit" })
+    assert.equal(
+        resolveOobRunRegistry({ runRegistry: explicit, lock }, lock, () => {
+            throw new Error("explicit registry must win over the default factory")
+        }),
+        explicit,
+    )
+
+    const rejectedDefault = () => {
+        throw new Error("an injected lock must pair with the in-memory registry")
+    }
+    const fromLock = resolveOobRunRegistry({ lock }, lock, rejectedDefault)
+    assert.equal(fromLock.directory, "/mem/locks")
+    await fromLock.write({
+        sessionID: "ses_runtime_memory",
+        runId: "run-memory",
+        childSessionID: "child-memory",
+    })
+    assert.deepEqual(await fromLock.read("ses_runtime_memory"), {
+        sessionID: "ses_runtime_memory",
+        runId: "run-memory",
+        childSessionID: "child-memory",
+    })
+    await fromLock.release("ses_runtime_memory", "run-memory")
+    assert.equal(await fromLock.read("ses_runtime_memory"), undefined)
+
+    const fromFactory = resolveOobRunRegistry({ createLock: () => lock }, lock, rejectedDefault)
+    assert.equal(fromFactory.directory, "/mem/locks")
+    assert.notEqual(fromFactory, fromLock, "each injected setup gets its own in-memory registry")
+
+    const returned = createMemoryOobActiveRunRegistry({ directory: "/mem/default-registry" })
+    let builtFor: string | undefined
+    const defaulted = resolveOobRunRegistry({}, lock, (directory) => {
+        builtFor = directory
+        return returned
+    })
+    assert.equal(builtFor, "/mem/locks")
+    assert.equal(defaulted, returned)
+
+    // The production default builds the filesystem-backed registry without
+    // performing any I/O during construction.
+    assert.equal(resolveOobRunRegistry({}, lock).directory, "/mem/locks")
 })
 
 test("the V2 command domain executes /dcp context and /dcp-compress", async () => {

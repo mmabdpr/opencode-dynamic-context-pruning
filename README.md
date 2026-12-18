@@ -396,13 +396,21 @@ prints `dcp: missing session ID` plus the usage banner as plain text and exits `
 ### One run per session
 
 At most one out-of-band compression may be active for a session. The plugin holds a
-per-session, cross-process lock for the whole run, and the CLI never creates a second lock
-or queues a request. A second invocation returns exit code `5` immediately with a generic
-already-running message. The lock is owner-only: if a lock file already exists, the plugin
-fails closed instead of taking it over, so a crashed run can leave one behind. Recovery is
-manual: confirm that no compression is running for that session, then delete
-`$XDG_DATA_HOME/opencode/storage/plugin/dcp/locks/<encoded-session-id>.lock` (default:
-`~/.local/share/opencode/storage/plugin/dcp/locks/<encoded-session-id>.lock`) and retry.
+per-session, cross-process lock for the whole run, records the active run identity in a
+persisted `<encoded-session-id>.active.json` file beside the lock, and the CLI never
+creates a second lock or queues a request. A second invocation returns exit code `5`
+immediately with a generic already-running message. The lock and active-run record are
+fail-closed: if either already exists, the plugin refuses to take it over, so a crashed
+run or an undisposed `dcpOob` child can leave them behind. A persisted active-run record
+rejects with an error naming its `<encoded-session-id>.active.json` path. Recovery is
+manual: confirm that no compression or `dcpOob` child is running for that session, then
+delete both
+`$XDG_DATA_HOME/opencode/storage/plugin/dcp/locks/<encoded-session-id>.lock` and
+`$XDG_DATA_HOME/opencode/storage/plugin/dcp/locks/<encoded-session-id>.active.json` when
+present (default:
+`~/.local/share/opencode/storage/plugin/dcp/locks/<encoded-session-id>.lock` and
+`~/.local/share/opencode/storage/plugin/dcp/locks/<encoded-session-id>.active.json`) and
+retry.
 
 ## Plugin RPC
 
