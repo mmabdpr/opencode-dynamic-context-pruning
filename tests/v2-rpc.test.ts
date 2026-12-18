@@ -11504,6 +11504,19 @@ test("a server-restart orphan blocks every compress_oob entry point before lock,
                 toolRejected.error instanceof CompressionInProgressError,
             "compress_oob must reject the persisted orphan before admission",
         )
+        assert.equal(
+            toolRejected.kind === "error" &&
+                toolRejected.error instanceof CompressionInProgressError
+                ? toolRejected.error.activeRunPath
+                : undefined,
+            recordPath,
+            "the rejection must name the persisted active-run record path",
+        )
+        assert.ok(
+            toolRejected.kind === "error" &&
+                toolRejected.error instanceof Error &&
+                toolRejected.error.message.includes(recordPath),
+        )
 
         const rpcRejected = await immediateOutcome(
             h.handlers.compress!(
@@ -11516,12 +11529,17 @@ test("a server-restart orphan blocks every compress_oob entry point before lock,
             rpcRejected.kind === "value" ? failureType(rpcRejected.value) : undefined,
             "alreadyRunning",
         )
+        assert.ok(
+            rpcRejected.kind === "value" && String(rpcRejected.value!.message).includes(recordPath),
+            "the RPC rejection must name the persisted active-run record path",
+        )
 
         const host = getV2CommandHost(directory)
         assert.ok(host?.runOutOfBand)
         await assert.rejects(
             host.runOutOfBand({ sessionID, instruction: "after restart host" }),
-            (error: unknown) => error instanceof CompressionInProgressError,
+            (error: unknown) =>
+                error instanceof CompressionInProgressError && error.activeRunPath === recordPath,
         )
 
         const command = h.commands.get("dcp-compress")
@@ -11532,7 +11550,8 @@ test("a server-restart orphan blocks every compress_oob entry point before lock,
                 prompt: { text: "compress --oob" },
                 delivery: "prompt",
             }),
-            (error: unknown) => error instanceof CompressionInProgressError,
+            (error: unknown) =>
+                error instanceof CompressionInProgressError && error.activeRunPath === recordPath,
         )
 
         assert.equal(h.sessionGets(), 0, "no entry point may load the target or orphan")

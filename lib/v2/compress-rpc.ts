@@ -19,8 +19,8 @@ import {
     type RemoveChild,
 } from "../compress/oob"
 import {
+    activeOobRunError,
     createCompressionAdmissionGuard,
-    hasActiveOobRun,
     isOobLockedError,
     OOB_LOCK_HEARTBEAT_MS,
     type CompressionAdmissionGuard,
@@ -889,15 +889,15 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         input: CompressInput,
         fail: CompressFail<Failure>,
     ): Promise<CompressResult | Failure> {
-        if (await hasActiveOobRun(deps.activeRuns, input.sessionID)) {
-            // A persisted record means the previous run (possibly an orphaned
-            // dcpOob child resumed after a server restart) still owns this
-            // target. Reject before admission, lock, load, or child creation.
-            return fail(
-                "alreadyRunning",
-                `An out-of-band compression is already running for session ${input.sessionID}.`,
-                { sessionID: input.sessionID },
-            )
+        // A persisted record means the previous run (possibly an orphaned
+        // dcpOob child resumed after a server restart) still owns this target.
+        // Reject before admission, lock, load, or child creation; the message
+        // names the record path for the documented manual reclaim.
+        const activeRunError = await activeOobRunError(deps.activeRuns, input.sessionID)
+        if (activeRunError) {
+            return fail("alreadyRunning", activeRunError.message, {
+                sessionID: input.sessionID,
+            })
         }
         const granted = admission.tryEnter(input.sessionID)
         if (!granted) {

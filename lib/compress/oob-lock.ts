@@ -123,12 +123,23 @@ export function isOobLockedError(error: unknown): error is OobLockedError {
 export const COMPRESSION_ALREADY_ACTIVE_MESSAGE =
     "A compression is already active for this session."
 
+function activeRunBlockedMessage(sessionID: string, activeRunPath: string): string {
+    return `${COMPRESSION_ALREADY_ACTIVE_MESSAGE} Session ${sessionID} still has an unreleased active run record at ${activeRunPath}. Confirm that no out-of-band child is still running for this session, then remove that record and the session lock file and retry.`
+}
+
 /** A compression request arrived while this session's compression was active. */
 export class CompressionInProgressError extends Error {
     readonly code = "COMPRESSION_IN_PROGRESS"
 
-    constructor(readonly sessionID: string) {
-        super(COMPRESSION_ALREADY_ACTIVE_MESSAGE)
+    constructor(
+        readonly sessionID: string,
+        readonly activeRunPath?: string,
+    ) {
+        super(
+            activeRunPath === undefined
+                ? COMPRESSION_ALREADY_ACTIVE_MESSAGE
+                : activeRunBlockedMessage(sessionID, activeRunPath),
+        )
         this.name = "CompressionInProgressError"
     }
 }
@@ -740,7 +751,8 @@ export class OobActiveRunRegistryError extends Error {
     }
 }
 
-function activeRunPathFor(directory: string, sessionID: string): string {
+/** Path of the persisted active-run record for one target session. */
+export function activeRunRecordPath(directory: string, sessionID: string): string {
     return join(directory, `${encodeURIComponent(sessionID)}.active.json`)
 }
 
@@ -770,7 +782,7 @@ export function createOobActiveRunRegistry(
     const fileSystem = options.fileSystem ?? defaultActiveRunFileSystem
 
     const read = async (sessionID: string): Promise<OobActiveRunRecord | undefined> => {
-        const path = activeRunPathFor(directory, sessionID)
+        const path = activeRunRecordPath(directory, sessionID)
         let raw: string
         try {
             raw = await fileSystem.readFile(path, "utf8")
@@ -793,7 +805,7 @@ export function createOobActiveRunRegistry(
         write: async (record) => {
             await fileSystem.mkdir(directory, { recursive: true })
             await fileSystem.writeFile(
-                activeRunPathFor(directory, record.sessionID),
+                activeRunRecordPath(directory, record.sessionID),
                 JSON.stringify(record),
                 "utf8",
             )
@@ -804,11 +816,38 @@ export function createOobActiveRunRegistry(
                 return
             }
             try {
-                await fileSystem.unlink(activeRunPathFor(directory, sessionID))
+                await fileSystem.unlink(activeRunRecordPath(directory, sessionID))
             } catch (error) {
                 if (errorCode(error) !== "ENOENT") {
                     throw error
                 }
+            }
+        },
+    }
+}
+
+/**
+ * In-memory active-run registry paired with an injected test lock adapter.
+ * It keeps the same fail-closed shape and directory without touching disk.
+ */
+export function createMemoryOobActiveRunRegistry(options: {
+    directory: string
+}): OobActiveRunRegistry {
+    const directory = options.directory
+    const records = new Map<string, OobActiveRunRecord>()
+    return {
+        directory,
+        read: async (sessionID) => {
+            const record = records.get(sessionID)
+            return record === undefined ? undefined : { ...record }
+        },
+        write: async (record) => {
+            records.set(record.sessionID, { ...record })
+        },
+        release: async (sessionID, runId) => {
+            const current = records.get(sessionID)
+            if (current && current.runId === runId) {
+                records.delete(sessionID)
             }
         },
     }
@@ -831,4 +870,25 @@ export async function hasActiveOobRun(
     } catch {
         return true
     }
+}
+
+/**
+ * Build the fail-closed rejection for a persisted active-run record, naming
+ * the record path so an operator can follow the documented reclaim steps when
+ * a crashed or undisposed run left it behind.
+ */
+export async function activeOobRunError(
+    registry: OobActiveRunRegistry | undefined,
+    sessionID: string,
+): Promise<CompressionInProgressError | undefined> {
+    if (!registry) {
+        return undefined
+    }
+    if (!(await hasActiveOobRun(registry, sessionID))) {
+        return undefined
+    }
+    return new CompressionInProgressError(
+        sessionID,
+        activeRunRecordPath(registry.directory, sessionID),
+    )
 }

@@ -45,7 +45,10 @@ import {
 import {
     COMPRESSION_ALREADY_ACTIVE_MESSAGE,
     CompressionInProgressError,
+    activeOobRunError,
+    activeRunRecordPath,
     createCompressionAdmissionGuard,
+    createMemoryOobActiveRunRegistry,
     createNodeOobActiveRunRegistryFileSystem,
     createOobActiveRunRegistry,
     createOobSessionLock,
@@ -7457,6 +7460,49 @@ test("node active run registry file system adapter forwards every operation", as
     ])
 })
 
+test("memory active run registry keeps records in memory and releases only its own run", async () => {
+    const registry = createMemoryOobActiveRunRegistry({ directory: "/mem/memory-runs" })
+    assert.equal(registry.directory, "/mem/memory-runs")
+    const target = "ses_memory_run"
+    assert.equal(await registry.read(target), undefined)
+    await registry.write({ sessionID: target, runId: "run-1" })
+    assert.deepEqual(await registry.read(target), { sessionID: target, runId: "run-1" })
+    const snapshot = await registry.read(target)
+    snapshot!.runId = "mutated"
+    assert.equal((await registry.read(target))?.runId, "run-1", "reads must return copies")
+    await registry.write({ sessionID: target, runId: "run-1", childSessionID: "child-1" })
+    assert.deepEqual(await registry.read(target), {
+        sessionID: target,
+        runId: "run-1",
+        childSessionID: "child-1",
+    })
+    await registry.release(target, "other-run")
+    assert.equal((await registry.read(target))?.runId, "run-1")
+    await registry.release(target, "run-1")
+    assert.equal(await registry.read(target), undefined)
+    await registry.release(target, "run-1")
+})
+
+test("activeOobRunError names the persisted record path for manual reclaim", async () => {
+    const sessionID = "ses/blocked active"
+    const recordPath = activeRunRecordPath("/mem/runs", sessionID)
+    assert.equal(recordPath, "/mem/runs/ses%2Fblocked%20active.active.json")
+    assert.equal(await activeOobRunError(undefined, sessionID), undefined)
+    const harness = activeRunRegistryHarness()
+    assert.equal(await activeOobRunError(harness.registry, sessionID), undefined)
+    await harness.registry.write({
+        sessionID,
+        runId: "orphan-run",
+        childSessionID: "orphan-child",
+    })
+    const error = await activeOobRunError(harness.registry, sessionID)
+    assert.ok(error instanceof CompressionInProgressError)
+    assert.equal(error.activeRunPath, recordPath)
+    assert.ok(error.message.includes(recordPath))
+    assert.match(error.message, /still has an unreleased active run record/)
+    assert.match(error.message, /remove that record and the session lock file/)
+})
+
 test("compress_oob rejects a persisted active record before admission, load, or lock", async () => {
     const registry = activeRunRegistryHarness()
     const h = agentToolHarness()
@@ -7479,7 +7525,12 @@ test("compress_oob rejects a persisted active record before admission, load, or 
     const tool = createAgentOutOfBandTool(toolHost.host)
     await assert.rejects(
         tool.execute({}, agentToolContext(toolHost.sessionID)),
-        (error: unknown) => error instanceof CompressionInProgressError,
+        (error: unknown) => {
+            assert.ok(error instanceof CompressionInProgressError)
+            assert.equal(error.activeRunPath, activeRunRecordPath("/mem/runs", sessionID))
+            assert.ok(error.message.includes("/mem/runs/"))
+            return true
+        },
     )
     assert.equal(toolHost.stats.serialCalls(), 0)
     assert.equal(toolHost.stats.loadCalls(), 0)
@@ -7546,7 +7597,12 @@ test("runOutOfBandAgent rejects a persisted orphan record before lock, load, or 
             storage: memoryStorage().storage,
             suppressSyntheticNotice: true,
         }),
-        (error: unknown) => error instanceof CompressionInProgressError,
+        (error: unknown) => {
+            assert.ok(error instanceof CompressionInProgressError)
+            assert.equal(error.activeRunPath, activeRunRecordPath("/mem/runs", sessionID))
+            assert.ok(error.message.includes(activeRunRecordPath("/mem/runs", sessionID)))
+            return true
+        },
     )
     assert.equal(acquired, 0)
     assert.equal(calls.loads, 0)

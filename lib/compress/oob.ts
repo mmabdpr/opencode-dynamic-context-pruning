@@ -22,9 +22,9 @@ import {
 } from "./state"
 import {
     CompressionInProgressError,
+    activeOobRunError,
     createCompressionAdmissionGuard,
     createOobSessionLock,
-    hasActiveOobRun,
     isOobLockedError,
     OOB_LOCK_HEARTBEAT_MS,
     type CompressionAdmissionGuard,
@@ -2002,8 +2002,9 @@ export function createAgentOutOfBandTool(
         input: createCompressOutOfBandInputSchema(),
         output: { type: "string" },
         async execute(input, toolCtx) {
-            if (await hasActiveOobRun(host.activeRuns, toolCtx.sessionID)) {
-                throw new CompressionInProgressError(toolCtx.sessionID)
+            const activeRunError = await activeOobRunError(host.activeRuns, toolCtx.sessionID)
+            if (activeRunError) {
+                throw activeRunError
             }
             const admitted = admission.tryEnter(toolCtx.sessionID)
             if (!admitted) {
@@ -2224,15 +2225,16 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
 
     let activeChildID: string | undefined
     let activeRun: OobRun | undefined
-    let registryRecord: OobActiveRunRecord | undefined
+    let activeRunRecord: { registry: OobActiveRunRegistry; record: OobActiveRunRecord } | undefined
 
     const lock = input.lock ?? host.lock ?? createOobSessionLock(input.lockOptions)
     const runRegistry = input.activeRuns ?? host.activeRuns
     // Fail closed before the lock is acquired, the target is loaded, or any
     // child is created when another process (including a pre-restart one)
     // still owns the target's active run record.
-    if (await hasActiveOobRun(runRegistry, sessionID)) {
-        throw new CompressionInProgressError(sessionID)
+    const activeRunError = await activeOobRunError(runRegistry, sessionID)
+    if (activeRunError) {
+        throw activeRunError
     }
 
     // Resolve disposal capability before the lock or any child exists. The
@@ -2446,15 +2448,19 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
                 `An out-of-band compression run is already active for this target (${existingRun.runId}).`,
             )
         }
-        if (await hasActiveOobRun(runRegistry, sessionID)) {
-            throw new CompressionInProgressError(sessionID)
+        const racedRunError = await activeOobRunError(runRegistry, sessionID)
+        if (racedRunError) {
+            throw racedRunError
         }
         if (runRegistry) {
-            registryRecord = {
-                sessionID,
-                runId: `oob-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            activeRunRecord = {
+                registry: runRegistry,
+                record: {
+                    sessionID,
+                    runId: `oob-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+                },
             }
-            await runRegistry.write(registryRecord)
+            await runRegistry.write(activeRunRecord.record)
         }
 
         const params = getCurrentParams(loaded.state, loaded.messages, logger)
@@ -2689,9 +2695,9 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
             activeChildID = childSessionID
             input.onChildSessionCreated?.(childSessionID)
-            if (runRegistry && registryRecord) {
-                registryRecord = { ...registryRecord, childSessionID }
-                await runRegistry.write(registryRecord)
+            if (activeRunRecord) {
+                activeRunRecord.record = { ...activeRunRecord.record, childSessionID }
+                await activeRunRecord.registry.write(activeRunRecord.record)
             }
 
             const run: OobRun = {
@@ -3327,10 +3333,13 @@ export async function runOutOfBandAgent(input: OutOfBandAgentInput): Promise<Out
             }
             runAbort.abort()
             cleanupAbort.abort()
-            if (runRegistry && registryRecord) {
+            if (activeRunRecord) {
                 if (disposalFailure === undefined && !lateChildUnconfirmed) {
                     try {
-                        await runRegistry.release(sessionID, registryRecord.runId)
+                        await activeRunRecord.registry.release(
+                            sessionID,
+                            activeRunRecord.record.runId,
+                        )
                     } catch (error) {
                         logger.warn("Failed to release the out-of-band active run record", {
                             sessionID,
