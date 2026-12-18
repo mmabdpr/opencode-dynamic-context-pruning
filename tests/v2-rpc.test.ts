@@ -26,7 +26,10 @@ import {
     OOB_LOCK_HEARTBEAT_MS,
     OOB_LOCK_LEASE_MS,
     OobLockedError,
+    createOobActiveRunRegistry,
     createOobSessionLock,
+    type OobActiveRunRegistry,
+    type OobActiveRunRegistryFileSystem,
     type OobLockFileHandle,
     type OobLockFileStat,
     type OobLockFileSystem,
@@ -1452,6 +1455,42 @@ interface FakeSessionInfo {
     model?: { providerID: string; id: string; variant?: string }
     location?: { directory: string; workspaceID?: string }
     permissions?: Array<{ action: string; resource: string; effect: "allow" | "deny" | "ask" }>
+    metadata?: Record<string, unknown>
+}
+
+function memoryRunRegistry(sharedFiles?: Map<string, string>): {
+    registry: OobActiveRunRegistry
+    files: Map<string, string>
+    calls: { reads: number; writes: number; unlinks: number }
+} {
+    const files = sharedFiles ?? new Map<string, string>()
+    const calls = { reads: 0, writes: 0, unlinks: 0 }
+    const fileSystem: OobActiveRunRegistryFileSystem = {
+        mkdir: async () => {},
+        readFile: async (path) => {
+            const content = files.get(path)
+            if (content === undefined) {
+                const error = new Error(`ENOENT: ${path}`) as Error & { code?: string }
+                error.code = "ENOENT"
+                throw error
+            }
+            calls.reads += 1
+            return content
+        },
+        writeFile: async (path, data) => {
+            calls.writes += 1
+            files.set(path, data)
+        },
+        unlink: async (path) => {
+            calls.unlinks += 1
+            files.delete(path)
+        },
+    }
+    return {
+        registry: createOobActiveRunRegistry({ directory: "/mem/runs", fileSystem }),
+        files,
+        calls,
+    }
 }
 
 function memoryStorage(): {
@@ -1780,6 +1819,8 @@ function pluginHarness(options: {
     storage?: StorageOptions
     /** Injects the shared OOB lock; defaults to an in-memory adapter. */
     lock?: OobSessionLock
+    /** Injects the persisted active-run registry; defaults to an in-memory adapter. */
+    runRegistry?: OobActiveRunRegistry
     /** Injects configuration I/O; defaults to an in-memory config home. */
     config?: MemoryConfig
     /** Injects prompt-store I/O; defaults to an in-memory adapter. */
@@ -1817,6 +1858,7 @@ function pluginHarness(options: {
     let agentGets = 0
     const memory = memoryStorage()
     const lockCalls = { acquire: 0, release: 0, heartbeat: 0 }
+    const runRegistry = options.runRegistry ?? memoryRunRegistry().registry
     const lock: OobSessionLock = options.lock ?? {
         directory: "/mem/locks",
         tryAcquire: async (sessionID) => {
@@ -1994,6 +2036,7 @@ function pluginHarness(options: {
         memory,
         lock,
         lockCalls,
+        runRegistry,
         config: configIo,
         agentGets: () => agentGets,
         sessionGets: () => [...getAttempts.values()].reduce((total, count) => total + count, 0),
@@ -2103,6 +2146,7 @@ test("the registered compress handler runs end to end and keeps raw text off the
                 : sessions.get(id),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -2242,6 +2286,7 @@ test("a write-capable load whose record id differs from the request is rejected"
                 : sessions.get(id),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -2290,6 +2335,7 @@ test("worker tools register through the V2 JSON schema and typed executor", asyn
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -2338,6 +2384,7 @@ test("worker tools register through the V2 JSON schema and typed executor", asyn
         config: messageConfig,
     })
     const messageCleanup = await setup(mh.ctx as any, {
+        runRegistry: mh.runRegistry,
         storage: mh.storage,
         lock: mh.lock,
         config: mh.config.options,
@@ -2399,6 +2446,7 @@ test("the registered worker tools write through the injected storage", async () 
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -2494,6 +2542,7 @@ test("an overview, read, and write on a compacted target share one revision", as
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -2591,6 +2640,7 @@ test("a warm cache keeps read-only and write-path message refs identical", async
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -2765,6 +2815,7 @@ test("a write-capable loader that resolves after the run ends publishes nothing"
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -2914,6 +2965,7 @@ test("a staged migration refuses to overwrite a baseline committed while it awai
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -3503,6 +3555,7 @@ test("a staged load keeps the live manual-mode marker", async () => {
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -3612,6 +3665,7 @@ test("an unreadable state file fails the write load closed", async () => {
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -3750,6 +3804,7 @@ test("a staged load persists its fork migration once before publishing", async (
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -3876,6 +3931,7 @@ test("a fork migration from a missing baseline saves under a null token", async 
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -3962,6 +4018,7 @@ test("an unreadable staging read after the baseline read fails closed before any
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4098,6 +4155,7 @@ test("a failed migration save surfaces as a typed failure without starting a wor
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4185,6 +4243,7 @@ test("a worker write persistence failure is a typed RPC failure", async () => {
         storage: failingWrite,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: failingWrite,
         lock: h.lock,
         config: h.config.options,
@@ -4317,6 +4376,7 @@ test("the compression loader reloads persisted state under the acquired lock", a
         lock,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage,
         lock,
         config: h.config.options,
@@ -4376,6 +4436,7 @@ test("a target that moves before the runner reload fails without saving either s
         },
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4433,6 +4494,7 @@ test("a stalled runner target load returns a timeout partial and releases the lo
         },
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4553,6 +4615,7 @@ test("a target that moves after a worker round fails without saving either state
     const sessionID = "ses_rpc_after_round_move"
     const h = lateTargetHarness({ sessionID, movedAt: 7 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4585,6 +4648,7 @@ test("a target that moves during cleanup validation fails without saving", async
     const sessionID = "ses_rpc_cleanup_move"
     const h = lateTargetHarness({ sessionID, movedAt: 8 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4618,6 +4682,7 @@ test("a successful run does not reload the target after the lock is released", a
     const sessionID = "ses_rpc_no_post_release_projection"
     const h = lateTargetHarness({ sessionID })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4662,6 +4727,7 @@ test("cleanup verification failures fail closed without persisting", async () =>
     const sessionID = "ses_rpc_cleanup_transient_failure"
     const h = lateTargetHarness({ sessionID, failedAt: 8 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4694,6 +4760,7 @@ test("a registered cleanup validation timeout performs zero writes", async () =>
     // Attempt 8 is the runner's post-run cleanup validation.
     const h = lateTargetHarness({ sessionID, stallAt: 8 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4719,6 +4786,7 @@ test("a permission revocation on a runner reload performs zero writes", async ()
     const sessionID = "ses_rpc_runner_permission_revoked"
     const h = lateTargetHarness({ sessionID, denyAt: 7 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4747,6 +4815,7 @@ test("a denial on a runner reload stays terminal even when cleanup allows", asyn
     // never publish.
     const h = lateTargetHarness({ sessionID, denyOnlyAt: 7 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4780,6 +4849,7 @@ test("a transient parentID on a runner reload denies the registered run", async 
     // an eligible record and the denial must still be terminal.
     const h = lateTargetHarness({ sessionID, subagentOnlyAt: 7 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4814,6 +4884,7 @@ test("cleanup rejects a record whose id no longer matches the target", async () 
     // requested sessionID.
     const h = lateTargetHarness({ sessionID, mismatchAt: 8 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4840,6 +4911,7 @@ test("cleanup rejects a record that now carries a parentID", async () => {
     const sessionID = "ses_rpc_cleanup_became_subagent"
     const h = lateTargetHarness({ sessionID, subagentAt: 8 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4868,6 +4940,7 @@ test("cleanup rejects a record that revokes permission", async () => {
     // now denies compression, so nothing may be saved.
     const h = lateTargetHarness({ sessionID, denyAt: 8 })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4941,6 +5014,7 @@ test("a real run falls back to the assistant agent when the session has none", a
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -4978,6 +5052,7 @@ test("a target workspace ID is accepted when the plugin has none", async () => {
         entries: () => [],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         config: h.config.options,
         prompts: h.promptStore,
@@ -5014,6 +5089,7 @@ test("both missing workspace IDs are accepted for a local dry run", async () => 
         entries: () => [],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         config: h.config.options,
         prompts: h.promptStore,
@@ -5060,6 +5136,7 @@ test("a local live run succeeds when no workspace ID is present", async () => {
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -5100,6 +5177,7 @@ test("a genuine workspace mismatch is rejected before planning with zero writes"
         entries: () => [],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -5146,6 +5224,7 @@ test("a directory mismatch is rejected before planning with zero writes", async 
             entries: () => [],
         })
         const cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             lock: h.lock,
             config: h.config.options,
@@ -5191,6 +5270,7 @@ test("the /dcp-compress out-of-band path runs for a local session without worksp
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -5243,6 +5323,7 @@ test("a second command OOB request fails closed before it can queue behind an ac
         await waitGate
     }) as any
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -5324,6 +5405,7 @@ test("a command OOB request whose shared lock is held is ignored without a run",
         },
     }
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock,
         config: h.config.options,
@@ -5374,6 +5456,7 @@ test("an unexpected shared-lock failure propagates and starts no run", async () 
         },
     }
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock,
         config: h.config.options,
@@ -5416,6 +5499,7 @@ test("snapshot and manual keep working for a target outside this workspace", asy
         entries: () => [],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         config: h.config.options,
         lock: h.lock,
@@ -5465,6 +5549,7 @@ test("a subagent target is denied before any worker starts", async () => {
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         config: h.config.options,
         lock: h.lock,
@@ -5516,6 +5601,7 @@ test("a subagent is denied from the validated record without a second lookup", a
         },
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         config: h.config.options,
         lock: h.lock,
@@ -5572,6 +5658,7 @@ test("a failed production save reports the typed persistence failure", async () 
         storage,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage,
         lock: h.lock,
         config: h.config.options,
@@ -5627,6 +5714,7 @@ test("the dry-run planner covers agent and permission fallbacks", async () => {
         agentWithoutPermissions: true,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         config: h.config.options,
         lock: h.lock,
@@ -5654,6 +5742,7 @@ test("a target without a selected agent is rejected before planning", async () =
         entries: () => [],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         config: h.config.options,
         lock: h.lock,
@@ -5678,6 +5767,7 @@ test("a target without a location is rejected before planning", async () => {
         entries: () => [],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -5717,6 +5807,7 @@ test("the registered handler applies deny and ask compress rules to a dry-run pl
             permissionEffect: effect,
         })
         const cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             config: h.config.options,
             lock: h.lock,
@@ -5755,6 +5846,7 @@ test("a config-level deny is reflected in a dry-run plan", async () => {
         config: configIo,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         config: h.config.options,
         lock: h.lock,
@@ -5833,6 +5925,7 @@ test("a native command initializes its session through the injected storage adap
     let cleanup: Awaited<ReturnType<typeof setup>> | undefined
     try {
         cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: forwardedStorage,
             lock: h.lock,
             config: h.config.options,
@@ -5986,6 +6079,7 @@ test("a native command reads handler-time stats through the forwarded storage ad
     let cleanup: Awaited<ReturnType<typeof setup>> | undefined
     try {
         cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: forwardedStorage,
             lock: h.lock,
             config: h.config.options,
@@ -6075,6 +6169,7 @@ test("the registered command dispatch runs OOB through the same session adapter"
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6190,6 +6285,7 @@ test("a native command request fails closed while the shared lock is held", asyn
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6258,6 +6354,7 @@ test("a native compression command reports an unexpected lock failure", async ()
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6320,6 +6417,7 @@ test("two rapid native command requests cannot both queue a run", async () => {
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6406,6 +6504,7 @@ test("a non-compression native command does not take the shared OOB lock", async
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6454,6 +6553,7 @@ test("a native command releases its lock once when the queued body throws", asyn
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6519,6 +6619,7 @@ test("a normal compression command sends its manual trigger prompt", async () =>
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6577,6 +6678,7 @@ test("a native command waits for the deferred reset before starting its runner",
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6712,6 +6814,7 @@ test("a native command drops its admission when the queue outlives the lock leas
         now: () => clock,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6803,6 +6906,7 @@ test("a delegated command drops its admission when the queue outlives the lock l
         now: () => clock,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -6937,6 +7041,7 @@ test("a native command re-probes the mutex inside the serial queue before loadin
         now: () => clock,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: queuedLock,
         config: h.config.options,
@@ -7074,6 +7179,7 @@ test("a delegated command re-probes the mutex inside the serial queue before loa
         now: () => clock,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: queuedLock,
         config: h.config.options,
@@ -7210,6 +7316,7 @@ test("a native command fails closed when admission renewal cannot prove the leas
         now: () => clock,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -7351,6 +7458,7 @@ test("a native command admits a lease exactly at the boundary", async () => {
         now: () => clock,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -7441,6 +7549,7 @@ test("a native command rejects a busy reclaim mutex before any load or write", a
         now: () => 1_000,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -7535,6 +7644,7 @@ test("a delegated command rejects a busy reclaim mutex before any load or write"
         now: () => 1_000,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -7637,6 +7747,7 @@ test("a takeover during a blocked target load starts no runner and releases the 
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -7767,6 +7878,7 @@ test("a takeover during a blocked deferred reset starts no runner and releases t
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -7902,6 +8014,7 @@ test("an entry check measures the lease from the handle acquisition, not a post-
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -7993,6 +8106,7 @@ test("a throwing admission clock cannot strand the newly acquired lock", async (
     })
     let clockReads = 0
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -8095,6 +8209,7 @@ test("a takeover during the native executor read blocks the runner at the final 
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -8569,6 +8684,7 @@ test("permission revoked on the write-capable record performs zero writes", asyn
         getSession: (id, attempt) => (id === sessionID && attempt >= 3 ? deny : allow),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -8613,6 +8729,7 @@ test("a target that becomes a subagent on the write-capable record is denied bef
             id === sessionID && attempt >= 3 ? { ...allow, parentID: "ses_parent" } : allow,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -8656,6 +8773,7 @@ test("snapshot during a live RPC run reports the user's manual mode, not the byp
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -8708,6 +8826,7 @@ test("persistence during a run keeps a configured manual default of on", async (
         config: configIo,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -8803,6 +8922,7 @@ test("the context hook settles an automatic save inside its serial section", asy
         models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: memory.storage,
         lock: h.lock,
         config: h.config.options,
@@ -8929,6 +9049,7 @@ test("an RPC load joins the serial section before its automatic save can overwri
         models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: memory.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9041,6 +9162,7 @@ test("an RPC load aborted while queued behind an in-band section never starts", 
         models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: memory.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9112,6 +9234,7 @@ test("a failed final validation read is a typed failure with zero writes", async
             return read(...args)
         }
         const cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             lock: h.lock,
             config: h.config.options,
@@ -9150,6 +9273,7 @@ test("a failed final validation read is a typed failure with zero writes", async
     // A genuinely missing file is still a legitimate empty state.
     const h = lateTargetHarness({ sessionID: "ses_rpc_missing_final_state" })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9293,6 +9417,7 @@ test("a failed automatic save does not reject the context hook", async () => {
             models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
         })
         const cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage,
             lock: h.lock,
             config: h.config.options,
@@ -9357,6 +9482,7 @@ test("the in-band compress tool publishes only after its automatic saves settle"
         models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9510,6 +9636,7 @@ test("an in-band compress tool call during an RPC run is discarded immediately a
         models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9735,6 +9862,7 @@ test("the snapshot report reads all-time stats through the injected storage", as
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9765,6 +9893,7 @@ test("setup registers only the status method when config is disabled", async () 
         config,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9796,6 +9925,7 @@ test("config warnings reach the toast adapter through the scheduled callback", a
     let cleanup: (() => Promise<void>) | undefined
     try {
         cleanup = (await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             lock: h.lock,
             config: h.config.options,
@@ -9820,6 +9950,7 @@ test("wire cleaning hooks pass through empty, foreign, and response bodies", asy
         hooks,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9888,6 +10019,7 @@ test("out-of-band hooks isolate worker tools and cache the session classificatio
         hooks,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9930,6 +10062,7 @@ test("an unknown session falls through out-of-band classification and fails the 
         hooks,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -9980,6 +10113,7 @@ test("the context hook caches native tail messages for later projections", async
         hooks,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -10026,6 +10160,7 @@ test("the context hook drops the compress tool for a disallowed subagent", async
         hooks,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -10108,6 +10243,7 @@ async function withAskHarness(
 ) {
     const harness = askHarness(assertPermission)
     const cleanup = await setup(harness.h.ctx as any, {
+        runRegistry: harness.h.runRegistry,
         storage: harness.h.storage,
         lock: harness.h.lock,
         config: harness.h.config.options,
@@ -10194,6 +10330,7 @@ test("an over-limit compress command announces the out-of-band limits", async ()
         config,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -10228,6 +10365,7 @@ test("a failing command still reports when the synthetic channel fails", async (
         entries: () => [],
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -10292,6 +10430,7 @@ test("a toast notification reaches the V2 client shim", async () => {
         config,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -10332,6 +10471,7 @@ test("the context hook removes compress when the session denies it", async () =>
         hooks,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -10387,6 +10527,7 @@ async function withGuardHarness(
 ) {
     const harness = guardHarness(parentID, effect)
     const cleanup = await setup(harness.h.ctx as any, {
+        runRegistry: harness.h.runRegistry,
         storage: harness.h.storage,
         lock: harness.h.lock,
         config: harness.h.config.options,
@@ -10464,6 +10605,7 @@ test("the agent OOB tool is absent unless explicitly enabled and permitted", asy
             config: configIo,
         })
         const cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             lock: h.lock,
             config: h.config.options,
@@ -10524,6 +10666,7 @@ test("the enabled agent OOB tool registers in V2 and explains approval in ask mo
         config: configIo,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -10695,6 +10838,7 @@ test("an in-band compression discards concurrent command, RPC, and compress_oob 
         config: configIo,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -10957,6 +11101,7 @@ test("an active compress_oob discards concurrent compression entry points immedi
         config: configIo,
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -11151,6 +11296,7 @@ test("a replacement plugin setup rejects compress_oob immediately and never spaw
             config,
         })
         const dispose = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             lock: h.lock,
             config: h.config.options,
@@ -11259,6 +11405,163 @@ test("a replacement plugin setup rejects compress_oob immediately and never spaw
     }
 })
 
+test("a server-restart orphan blocks every compress_oob entry point before lock, load, or child creation", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_oob_restart_orphan_${Date.now()}`
+    const orphanChildID = `child-orphan-${Date.now()}`
+    const entries = [
+        { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+        {
+            id: "a1",
+            type: "assistant",
+            agent: "build",
+            time: { created: 2 },
+            content: [{ type: "text", text: "done" }],
+        },
+    ]
+    const sessions: Map<string, FakeSessionInfo> = new Map([
+        [
+            sessionID,
+            {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                location: { directory, workspaceID: "ws-1" },
+                permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+            },
+        ],
+        [
+            orphanChildID,
+            {
+                id: orphanChildID,
+                parentID: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                location: { directory, workspaceID: "ws-1" },
+                metadata: {
+                    dcpOob: true,
+                    dcpOobTarget: sessionID,
+                    dcpOobRunId: "orphan-run",
+                },
+            },
+        ],
+    ])
+    const shared = memoryRunRegistry()
+    const recordPath = `/mem/runs/${encodeURIComponent(sessionID)}.active.json`
+    shared.files.set(
+        recordPath,
+        JSON.stringify({
+            sessionID,
+            runId: "orphan-run",
+            childSessionID: orphanChildID,
+        }),
+    )
+    const config = memoryConfig()
+    config.files.set(
+        config.configPath,
+        JSON.stringify({ compress: { outOfBandTool: true, outOfBand: "always" } }),
+    )
+    // A fresh plugin setup after a server restart: the in-process runtime and
+    // admission are empty, while the persisted registry and host session
+    // record still describe the resumed dcpOob child.
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions,
+        entries: (id) => (id === sessionID ? entries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+        config,
+        runRegistry: shared.registry,
+    })
+    assert.equal(sessions.get(orphanChildID)?.metadata?.dcpOob, true)
+    const cleanup = await setup(h.ctx as any, {
+        runRegistry: shared.registry,
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const tool = h.tools.get("compress_oob")
+        assert.ok(tool, "the replacement setup must register compress_oob")
+        const toolCtx = {
+            sessionID,
+            agent: "build",
+            messageID: "msg-oob-restart",
+            id: "call-oob-restart",
+            progress: async () => {},
+            ask: async () => {},
+        }
+
+        const toolRejected = await immediateOutcome(
+            tool.execute({ instruction: "after restart" }, toolCtx),
+        )
+        assert.equal(toolRejected.kind, "error")
+        assert.ok(
+            toolRejected.kind === "error" &&
+                toolRejected.error instanceof CompressionInProgressError,
+            "compress_oob must reject the persisted orphan before admission",
+        )
+
+        const rpcRejected = await immediateOutcome(
+            h.handlers.compress!(
+                { sessionID, instruction: "after restart rpc" },
+                rpcCallContext(),
+            ) as Promise<Record<string, any>>,
+        )
+        assert.equal(rpcRejected.kind, "value")
+        assert.equal(
+            rpcRejected.kind === "value" ? failureType(rpcRejected.value) : undefined,
+            "alreadyRunning",
+        )
+
+        const host = getV2CommandHost(directory)
+        assert.ok(host?.runOutOfBand)
+        await assert.rejects(
+            host.runOutOfBand({ sessionID, instruction: "after restart host" }),
+            (error: unknown) => error instanceof CompressionInProgressError,
+        )
+
+        const command = h.commands.get("dcp-compress")
+        assert.ok(command, "the replacement setup must register the compression command")
+        await assert.rejects(
+            command.execute({
+                sessionID,
+                prompt: { text: "compress --oob" },
+                delivery: "prompt",
+            }),
+            (error: unknown) => error instanceof CompressionInProgressError,
+        )
+
+        assert.equal(h.sessionGets(), 0, "no entry point may load the target or orphan")
+        assert.equal(h.agentGets(), 0, "no entry point may resolve an agent")
+        assert.equal(h.lockCalls.acquire, 0, "no entry point may acquire the lock")
+        assert.equal(h.lockCalls.release, 0, "no entry point may release a lock")
+        assert.equal(h.created.length, 0, "no entry point may spawn another child")
+        assert.equal(h.removed.length, 0, "the resumed orphan must not be disturbed")
+        assert.equal(h.memory.writes.length, 0, "no entry point may write state")
+        assert.equal(h.synthetics.length, 0, "rejections must not emit notices")
+        assert.equal(
+            h.events.some((event) => event.name === "compressError"),
+            false,
+            "rejected RPC requests must not broadcast compressError",
+        )
+        assert.equal(
+            shared.files.get(recordPath),
+            JSON.stringify({
+                sessionID,
+                runId: "orphan-run",
+                childSessionID: orphanChildID,
+            }),
+        )
+        assert.ok(sessions.has(orphanChildID), "the orphan session record must remain")
+    } finally {
+        await cleanup?.()
+    }
+})
+
 test("a command host cooldown rejection releases its compression admission", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = `ses_cmd_host_cooldown_${Date.now()}`
@@ -11294,6 +11597,7 @@ test("a command host cooldown rejection releases its compression admission", asy
         config: memoryConfig(),
     })
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock: h.lock,
         config: h.config.options,
@@ -11397,6 +11701,7 @@ test("both manual compression command spellings hold admission across the prompt
             await waitGate
         }
         const cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             lock: h.lock,
             config: h.config.options,
@@ -11578,6 +11883,7 @@ test("a manual command reservation is released on prompt failure, cancellation, 
             }
         }
         const cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             lock: h.lock,
             config: h.config.options,
@@ -11726,6 +12032,7 @@ test("a failed prompt keeps its slot until lock cleanup settles and cannot hand 
         throw new Error("prompt rejected")
     }
     const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
         storage: h.storage,
         lock,
         config: h.config.options,
@@ -11870,6 +12177,7 @@ test("a replacement plugin setup shares compression admission with an older in-f
             config: memoryConfig(),
         })
         const cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             lock: h.lock,
             config: h.config.options,
@@ -12073,6 +12381,7 @@ test("command and command host retain admission through deferred lock cleanup an
             lock,
         })
         const cleanup = await setup(h.ctx as any, {
+            runRegistry: h.runRegistry,
             storage: h.storage,
             lock,
             config: h.config.options,

@@ -68,9 +68,12 @@ import {
     OOB_LOCK_HEARTBEAT_MS,
     OOB_LOCK_LEASE_MS,
     createCompressionAdmissionGuard,
+    createOobActiveRunRegistry,
     createOobSessionLock,
+    hasActiveOobRun,
     notifyIfOobLocked,
     type CompressionAdmission,
+    type OobActiveRunRegistry,
     type OobLockHandle,
     type OobNoticeSession,
     type OobSessionLock,
@@ -195,6 +198,8 @@ export interface SetupOptions {
     storage?: StorageOptions
     /** Injects the shared per-session lock for tests without changing production paths. */
     lock?: OobSessionLock
+    /** Injects the persisted active-run registry for tests without real disk I/O. */
+    runRegistry?: OobActiveRunRegistry
     /**
      * Injects construction of the default shared lock so tests can exercise the
      * fallback with a fake instead of constructing the real adapter.
@@ -380,6 +385,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         return [...cached.filter((message) => !historyIds.has(message.info.id)), ...historyMessages]
     }
     const oobLock = resolveOobLock(options)
+    const oobRunRegistry =
+        options.runRegistry ?? createOobActiveRunRegistry({ directory: oobLock.directory })
     const now = options.now ?? (() => Date.now())
 
     /**
@@ -1071,6 +1078,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         logger,
         runtime: oobRuntime,
         lock: oobLock,
+        activeRuns: oobRunRegistry,
         storage: oobWriteStorage,
         serialize: serial,
         loadTarget: async (sessionID, loadOptions) => {
@@ -1331,6 +1339,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     })
     const commandHost: V2CommandHost = {
         runOutOfBand: async ({ sessionID, instruction }) => {
+            if (await hasActiveOobRun(oobRunRegistry, sessionID)) {
+                // A persisted active record (including one left by a previous
+                // process with an orphaned dcpOob child) rejects immediately
+                // before admission, lock, load, or child creation.
+                throw new CompressionInProgressError(sessionID)
+            }
             // Fail-fast admission before entering the per-target serial queue:
             // a second request must never wait behind a run it can never start
             // (one compression per session). The shared in-process admission,
@@ -1468,6 +1482,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                             let realLock: OobLockHandle | undefined
                             let retainedPrompt: CompressionAdmission | undefined
                             if (isCompression) {
+                                if (await hasActiveOobRun(oobRunRegistry, invocation.sessionID)) {
+                                    throw new CompressionInProgressError(invocation.sessionID)
+                                }
                                 const admission = compressionAdmission.tryEnter(
                                     invocation.sessionID,
                                 )
@@ -1801,6 +1818,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         },
         loadPlan,
         lock: oobLock,
+        activeRuns: oobRunRegistry,
         admission: compressionAdmission,
         emit: (name, data) => emitCompressEvent(name, data),
         onChildSessionCreated: rememberOobChild,
