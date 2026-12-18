@@ -11110,6 +11110,155 @@ test("an active compress_oob discards concurrent compression entry points immedi
     }
 })
 
+test("a replacement plugin setup rejects compress_oob immediately and never spawns a second child", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = `ses_oob_replacement_${Date.now()}`
+    const entries = [
+        { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+        {
+            id: "a1",
+            type: "assistant",
+            agent: "build",
+            time: { created: 2 },
+            content: [{ type: "text", text: "done" }],
+        },
+    ]
+    const sessions: Map<string, FakeSessionInfo> = new Map([
+        [
+            sessionID,
+            {
+                id: sessionID,
+                agent: "build",
+                model: { providerID: "provider", id: "model" },
+                location: { directory, workspaceID: "ws-1" },
+                permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+            },
+        ],
+    ])
+    const boot = async () => {
+        const config = memoryConfig()
+        config.files.set(
+            config.configPath,
+            JSON.stringify({ compress: { outOfBandTool: true, outOfBand: "always" } }),
+        )
+        const h = pluginHarness({
+            directory,
+            workspaceID: "ws-1",
+            sessions,
+            entries: (id) => (id === sessionID ? entries : []),
+            permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+            models: [{ providerID: "provider", id: "model", limit: { context: 200_000 } }],
+            config,
+        })
+        const dispose = await setup(h.ctx as any, {
+            storage: h.storage,
+            lock: h.lock,
+            config: h.config.options,
+            prompts: h.promptStore,
+            logger: h.logger,
+        })
+        let cleaned = false
+        return {
+            h,
+            cleanup: async () => {
+                if (cleaned) return
+                cleaned = true
+                await dispose?.()
+            },
+        }
+    }
+    const first = await boot()
+    let releaseWait: () => void = () => {}
+    const waitGate = new Promise<void>((resolve) => {
+        releaseWait = resolve
+    })
+    let waitEntered: () => void = () => {}
+    const waitStarted = new Promise<void>((resolve) => {
+        waitEntered = resolve
+    })
+    first.h.ctx.session.wait = async () => {
+        waitEntered()
+        await waitGate
+    }
+    const toolCtx = {
+        sessionID,
+        agent: "build",
+        messageID: "msg-oob-replacement",
+        id: "call-oob-replacement",
+        progress: async () => {},
+        ask: async () => {},
+    }
+    let active: Promise<any> | undefined
+    let second: Awaited<ReturnType<typeof boot>> | undefined
+    try {
+        const firstTool = first.h.tools.get("compress_oob")
+        assert.ok(firstTool, "the opt-in agent OOB tool must be registered")
+        active = firstTool.execute({ instruction: "first" }, toolCtx)
+        await waitStarted
+        assert.equal(first.h.created.length, 1, "the first setup must own the active child")
+        assert.equal(first.h.lockCalls.acquire, 1)
+        assert.equal(first.h.lockCalls.release, 0)
+
+        second = await boot()
+        const secondTool = second.h.tools.get("compress_oob")
+        assert.ok(secondTool, "the replacement setup must register its own compress_oob tool")
+        const secondCtx = { ...toolCtx, id: "call-oob-replacement-second" }
+        const rejected = await immediateOutcome(
+            secondTool.execute({ instruction: "second" }, secondCtx),
+        )
+        assert.equal(rejected.kind, "error")
+        assert.ok(
+            rejected.kind === "error" && rejected.error instanceof CompressionInProgressError,
+            "a replacement setup must see the older setup's active OOB admission",
+        )
+        assert.equal(second.h.sessionGets(), 0, "discarded requests must not load the target")
+        assert.equal(second.h.agentGets(), 0, "discarded requests must not resolve an agent")
+        assert.equal(second.h.lockCalls.acquire, 0, "discarded requests must not acquire the lock")
+        assert.equal(second.h.created.length, 0, "discarded requests must not create a child")
+        assert.equal(second.h.memory.writes.length, 0, "discarded requests must not write")
+
+        await first.cleanup()
+        const afterCleanup = await immediateOutcome(
+            secondTool.execute(
+                { instruction: "after-cleanup" },
+                { ...secondCtx, id: "call-oob-replacement-after-cleanup" },
+            ),
+        )
+        assert.equal(afterCleanup.kind, "error")
+        assert.ok(
+            afterCleanup.kind === "error" &&
+                afterCleanup.error instanceof CompressionInProgressError,
+            "cleanup of the older setup must not retire its live OOB admission",
+        )
+        assert.equal(second.h.created.length, 0)
+
+        releaseWait()
+        const result = (await active) as { output: string }
+        assert.match(result.output, /Out-of-band compression finished/)
+        assert.equal(first.h.created.length, 1)
+        assert.equal(first.h.lockCalls.release, 1)
+        for (let tick = 0; tick < 5; tick += 1) {
+            await nextTick()
+        }
+        assert.equal(second.h.created.length, 0, "the rejected request must never run later")
+        assert.equal(second.h.lockCalls.acquire, 0)
+
+        const retry = (await secondTool.execute(
+            { instruction: "retry" },
+            { ...secondCtx, id: "call-oob-replacement-retry" },
+        )) as { output: string }
+        assert.match(retry.output, /Out-of-band compression finished/)
+        assert.equal(second.h.created.length, 1)
+        assert.equal(second.h.lockCalls.acquire, 1)
+        assert.equal(second.h.lockCalls.release, 1)
+    } finally {
+        releaseWait()
+        await active?.catch(() => {})
+        await first.cleanup()
+        if (second) await second.cleanup()
+    }
+})
+
 test("a command host cooldown rejection releases its compression admission", async () => {
     const directory = FIXED_RPC_PROJECT
     const sessionID = `ses_cmd_host_cooldown_${Date.now()}`
