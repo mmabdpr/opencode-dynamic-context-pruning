@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { Logger } from "../lib/logger"
 import { buildProtectedToolsExtension } from "../lib/prompts/extensions/system"
+import { SYSTEM, systemPrompt } from "../lib/prompts/system"
 import {
     PromptStore,
     type PromptStoreEnvironment,
@@ -124,6 +125,8 @@ test("prompt store returns bundled prompts without custom prompts enabled", () =
     const prompts = store.getRuntimePrompts()
 
     assert.match(prompts.system, /context-constrained environment/)
+    assert.match(prompts.system, /`compress_oob`/)
+    assert.doesNotMatch(prompts.system, /ONLY tool/)
     assert.match(prompts.compressRange, /Collapse a range/)
     assert.match(prompts.compressMessage, /Collapse selected individual messages/)
     assert.match(prompts.contextLimitNudge, /MAX CONTEXT LIMIT REACHED/)
@@ -335,6 +338,22 @@ test("compact id format changes bundled prompt id examples", () => {
     assert.match(prompts.system, /`@4@`, `@b1@`, `@blocked@`/)
     assert.match(prompts.compressMessage, /@4@/)
     assert.match(prompts.compressRange, /@b1@/)
+})
+
+test("system prompt names both context-management tools without the false ONLY claim", () => {
+    for (const format of ["xml", "compact"] as const) {
+        const prompt = systemPrompt(format)
+        assert.match(prompt, /`compress` for in-context compression/)
+        assert.match(
+            prompt,
+            /When the out-of-band tool is enabled, you also have `compress_oob` for out-of-band compression in a fresh child session\./,
+        )
+        assert.doesNotMatch(prompt, /ONLY tool/i)
+        assert.match(prompt, /THE PHILOSOPHY OF COMPRESS/)
+        assert.match(prompt, /Evaluate conversation signal-to-noise REGULARLY/)
+        assert.equal(systemPrompt(), SYSTEM)
+    }
+    assert.match(systemPrompt("compact"), /`@4@`, `@b1@`, `@blocked@`/)
 })
 
 test("default dependencies are used when no injection options are provided", () => {

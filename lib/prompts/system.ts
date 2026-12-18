@@ -6,7 +6,7 @@ export function systemPrompt(format: IdFormat = "xml"): string {
     return `
 You operate in a context-constrained environment. Manage context continuously to avoid buildup and preserve retrieval quality. Efficient context management is paramount for your agentic performance.
 
-The ONLY tool you have for context management is \`compress\`. It replaces older conversation content with technical summaries you produce.
+You have \`compress\` for in-context compression, replacing older conversation content with technical summaries you produce. When the out-of-band tool is enabled, you also have \`compress_oob\` for out-of-band compression in a fresh child session.
 
 ${markers} and \`<dcp-system-reminder>\` tags are environment-injected metadata. Do not output them.
 
