@@ -1,0 +1,490 @@
+import { RPC_MESSAGES } from "./rpc"
+import type { DcpContext, DcpSnapshot, DcpStatus, GuiTarget, RpcFailureKind } from "./rpc"
+
+export type PanelPhase =
+    | "idle"
+    | "no-session"
+    | "loading"
+    | "offline"
+    | "disabled"
+    | "ready"
+    | "error"
+
+export interface PanelError {
+    kind: RpcFailureKind
+    message: string
+}
+
+export interface ManualFailure {
+    kind: "rpc" | "unverified"
+    message: string
+}
+
+export interface PanelState {
+    phase: PanelPhase
+    target: GuiTarget | null
+    status: DcpStatus | null
+    snapshot: DcpSnapshot | null
+    updatedAt: number | null
+    stale: boolean
+    error: PanelError | null
+    refreshing: boolean
+    pendingTrailing: boolean
+    manualPending: boolean
+    manualFailure: ManualFailure | null
+    allTimeOpen: boolean
+    agentMissing: boolean
+    generation: number
+}
+
+export type ReadyPanelState = PanelState & {
+    target: GuiTarget
+    snapshot: DcpSnapshot
+}
+
+export const MANUAL_HELP_TEXT =
+    "Pauses automatic compression nudges for this session. Other automatic pruning may still run."
+export const VERIFY_FAILED_TEXT = "Couldn't verify change · Refresh"
+export const AGENT_REQUIRED_TEXT = "Select an agent to see DCP stats"
+export const SYSTEM_UNKNOWN_TEXT = "System unknown · estimate is partial"
+export const COMPRESSION_UNAVAILABLE_TEXT = "Compression unavailable for this session"
+export const EMPTY_DATA_TEXT = "No DCP data for this session yet."
+export const LOADING_TEXT = "Loading DCP stats…"
+export const NO_SESSION_TEXT = "Open a session to see DCP stats."
+export const IDLE_TEXT = "Select a session to see DCP stats."
+export const DISABLED_TEXT = "DCP controls are disabled."
+export const DCP_UNAVAILABLE_TEXT = "DCP is unavailable."
+
+export const IN_CONTEXT_TOOL_COUNT_LABEL = "In-context tool calls"
+export const TOOL_COUNT_LABEL = "Tool calls seen"
+
+export function createInitialState(generation = 0): PanelState {
+    return {
+        phase: "idle",
+        target: null,
+        status: null,
+        snapshot: null,
+        updatedAt: null,
+        stale: false,
+        error: null,
+        refreshing: false,
+        pendingTrailing: false,
+        manualPending: false,
+        manualFailure: null,
+        allTimeOpen: false,
+        agentMissing: false,
+        generation,
+    }
+}
+
+export function sameTarget(left: GuiTarget | null, right: GuiTarget | null): boolean {
+    if (left === null || right === null) {
+        return false
+    }
+    return (
+        left.server === right.server &&
+        left.directory === right.directory &&
+        left.sessionId === right.sessionId
+    )
+}
+
+export function canMutateManual(state: PanelState): state is ReadyPanelState {
+    return (
+        state.phase === "ready" &&
+        state.target !== null &&
+        state.snapshot !== null &&
+        !state.agentMissing &&
+        !state.refreshing &&
+        !state.stale &&
+        !state.manualPending
+    )
+}
+
+export function canRefreshPanel(state: PanelState): boolean {
+    return state.target !== null && !state.agentMissing && !state.refreshing && !state.manualPending
+}
+
+export function safeNonNegative(value: number): number {
+    return Number.isFinite(value) && value > 0 ? value : 0
+}
+
+export function formatNumber(value: number): string {
+    const rounded = Math.round(safeNonNegative(value))
+    return String(rounded).replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+}
+
+export function formatTokenEstimate(value: number): string {
+    return `~${formatNumber(value)}`
+}
+
+export function formatDuration(ms: number): string {
+    const safe = Math.round(safeNonNegative(ms))
+    if (safe < 1000) {
+        return `${safe} ms`
+    }
+    const seconds = safe / 1000
+    if (seconds < 60) {
+        return `${seconds.toFixed(1)} s`
+    }
+    const wholeSeconds = Math.floor(seconds)
+    const minutes = Math.floor(wholeSeconds / 60)
+    const secs = wholeSeconds % 60
+    if (minutes < 60) {
+        return `${minutes}m ${secs}s`
+    }
+    const hours = Math.floor(minutes / 60)
+    const remainderMinutes = minutes % 60
+    return `${hours}h ${remainderMinutes}m ${secs}s`
+}
+
+export function formatTimestamp(timestamp: number): string {
+    if (!Number.isFinite(timestamp) || timestamp < 0) {
+        return "unknown"
+    }
+    const date = new Date(timestamp)
+    if (Number.isNaN(date.getTime())) {
+        return "unknown"
+    }
+    return `${padTwo(date.getUTCHours())}:${padTwo(date.getUTCMinutes())}:${padTwo(
+        date.getUTCSeconds(),
+    )} UTC`
+}
+
+function padTwo(value: number): string {
+    return String(value).padStart(2, "0")
+}
+
+export function statusSecondary(status: DcpStatus | null): string | null {
+    if (status === null) {
+        return null
+    }
+    const commit = status.commit.slice(0, 7)
+    return commit.length > 0 ? `v${status.version} · ${commit}` : `v${status.version}`
+}
+
+export function staleLabel(updatedAt: number | null, stale: boolean): string | null {
+    if (!stale) {
+        return null
+    }
+    return `Last updated ${updatedAt === null ? "unknown" : formatTimestamp(updatedAt)} · stale`
+}
+
+export type BarTone = "neutral" | "accent" | "success" | "warning" | "danger"
+export type BarKey = "system" | "user" | "assistant" | "tools" | "summaries"
+
+export interface ContextBarViewModel {
+    key: BarKey
+    label: string
+    tone: BarTone
+    valueText: string
+    detail: string
+    percent: number | null
+}
+
+export interface ContextViewModel {
+    headline: string
+    systemNote: string | null
+    bars: ContextBarViewModel[]
+    toolCounts: {
+        inContextLabel: string
+        inContextValue: string
+        seenLabel: string
+        seenValue: string
+    }
+    reportedLabel: string | null
+    historyLabel: string | null
+}
+
+const CONTEXT_BARS: ReadonlyArray<{
+    key: BarKey
+    label: string
+    tone: BarTone
+}> = [
+    { key: "system", label: "System", tone: "neutral" },
+    { key: "user", label: "User", tone: "accent" },
+    { key: "assistant", label: "Assistant", tone: "success" },
+    { key: "tools", label: "Tools", tone: "warning" },
+    { key: "summaries", label: "Summaries", tone: "danger" },
+]
+
+export function buildContextModel(context: DcpContext): ContextViewModel {
+    const total = safeNonNegative(context.liveTotal)
+    const bars = CONTEXT_BARS.map((definition) => {
+        const tokens = safeNonNegative(context[definition.key])
+        const valueText = formatTokenEstimate(tokens)
+        const percent =
+            total === 0 ? null : Math.min(100, Math.max(0, Math.round((tokens / total) * 100)))
+        const detail = percent === null ? valueText : `${valueText} · ${percent}%`
+        return {
+            key: definition.key,
+            label: definition.label,
+            tone: definition.tone,
+            valueText,
+            detail,
+            percent,
+        }
+    })
+
+    const prunedTokens = safeNonNegative(context.prunedTokens)
+    const prunedTools = safeNonNegative(context.prunedToolCount)
+    const prunedMessages = safeNonNegative(context.prunedMessageCount)
+    const historyCount = prunedTokens + prunedTools + prunedMessages
+    const reported = safeNonNegative(context.reportedTotal)
+
+    return {
+        headline: `${formatTokenEstimate(total)} tokens · current estimate`,
+        systemNote: context.systemKnown ? null : SYSTEM_UNKNOWN_TEXT,
+        bars,
+        toolCounts: {
+            inContextLabel: IN_CONTEXT_TOOL_COUNT_LABEL,
+            inContextValue: formatNumber(context.toolsInContextCount),
+            seenLabel: TOOL_COUNT_LABEL,
+            seenValue: formatNumber(context.toolCount),
+        },
+        reportedLabel:
+            reported > 0
+                ? `Last API report: ${formatTokenEstimate(reported)} tokens${
+                      context.reportedFresh ? "" : " · stale"
+                  }`
+                : null,
+        historyLabel:
+            historyCount > 0
+                ? `In analyzed history: ${formatTokenEstimate(
+                      prunedTokens,
+                  )} tokens pruned · ${formatNumber(prunedTools)} tool calls · ${formatNumber(
+                      prunedMessages,
+                  )} messages`
+                : null,
+    }
+}
+
+export interface StatsViewModel {
+    tokens: string
+    summaryTokens: string
+    tools: string
+    messages: string
+    duration: string
+    allTime: {
+        tokens: string
+        tools: string
+        messages: string
+        sessions: string
+    }
+}
+
+export function buildStatsModel(snapshot: DcpSnapshot): StatsViewModel {
+    const { stats } = snapshot
+    return {
+        tokens: formatTokenEstimate(stats.sessionTokens),
+        summaryTokens: formatTokenEstimate(stats.sessionSummaryTokens),
+        tools: formatNumber(stats.sessionTools),
+        messages: formatNumber(stats.sessionMessages),
+        duration: formatDuration(stats.sessionDurationMs),
+        allTime: {
+            tokens: formatTokenEstimate(stats.allTime.totalTokens),
+            tools: formatNumber(stats.allTime.totalTools),
+            messages: formatNumber(stats.allTime.totalMessages),
+            sessions: formatNumber(stats.allTime.sessionCount),
+        },
+    }
+}
+
+export function isEmptySnapshot(snapshot: DcpSnapshot): boolean {
+    const { context, stats } = snapshot
+    const values = [
+        context.system,
+        context.user,
+        context.assistant,
+        context.tools,
+        context.summaries,
+        context.toolCount,
+        context.toolsInContextCount,
+        context.prunedTokens,
+        context.prunedToolCount,
+        context.prunedMessageCount,
+        context.total,
+        context.reportedTotal,
+        context.liveTotal,
+        stats.sessionTokens,
+        stats.sessionSummaryTokens,
+        stats.sessionDurationMs,
+        stats.sessionTools,
+        stats.sessionMessages,
+        stats.allTime.totalTokens,
+        stats.allTime.totalTools,
+        stats.allTime.totalMessages,
+        stats.allTime.sessionCount,
+    ]
+    return values.every((value) => safeNonNegative(value) === 0)
+}
+
+export function compressionNote(snapshot: DcpSnapshot): string | null {
+    if (snapshot.canCompress) {
+        return null
+    }
+    const reason = (snapshot.blockedReason ?? "").trim()
+    return reason.length > 0
+        ? `${COMPRESSION_UNAVAILABLE_TEXT}: ${reason}`
+        : COMPRESSION_UNAVAILABLE_TEXT
+}
+
+export interface ManualFailureViewModel {
+    kind: "rpc" | "unverified"
+    message: string
+    tone: "warning" | "danger"
+}
+
+export interface ManualViewModel {
+    checked: boolean
+    stateText: "On" | "Off"
+    disabled: boolean
+    pending: boolean
+    failure: ManualFailureViewModel | null
+    help: string
+}
+
+export function buildManualModel(state: PanelState, snapshot: DcpSnapshot): ManualViewModel {
+    const failure =
+        state.manualFailure === null
+            ? null
+            : {
+                  kind: state.manualFailure.kind,
+                  message: state.manualFailure.message,
+                  tone:
+                      state.manualFailure.kind === "unverified"
+                          ? ("warning" as const)
+                          : ("danger" as const),
+              }
+    return {
+        checked: snapshot.manualMode,
+        stateText: snapshot.manualMode ? "On" : "Off",
+        disabled: !canMutateManual(state),
+        pending: state.manualPending,
+        failure,
+        help: MANUAL_HELP_TEXT,
+    }
+}
+
+export interface PanelBadge {
+    text: string
+    tone: "success" | "warning" | "danger"
+}
+
+export function phaseBadge(phase: PanelPhase): PanelBadge | null {
+    switch (phase) {
+        case "ready":
+            return { text: "DCP available", tone: "success" }
+        case "disabled":
+            return { text: "Controls disabled", tone: "warning" }
+        case "offline":
+        case "error":
+            return { text: "DCP unavailable", tone: "danger" }
+        default:
+            return null
+    }
+}
+
+export interface PanelMessageViewModel {
+    tone: "neutral" | "warning" | "danger"
+    text: string
+}
+
+export interface PanelHeaderViewModel {
+    badge: PanelBadge | null
+    secondary: string | null
+}
+
+export type PanelBodyViewModel =
+    | { kind: "loading"; text: string }
+    | { kind: "message"; tone: "neutral" | "warning" | "danger"; text: string }
+    | {
+          kind: "data"
+          context: ContextViewModel
+          stats: StatsViewModel
+          manual: ManualViewModel
+          compressionNote: string | null
+          emptyMessage: string | null
+      }
+
+export interface PanelViewModel {
+    header: PanelHeaderViewModel
+    staleLabel: string | null
+    notice: PanelMessageViewModel | null
+    body: PanelBodyViewModel
+    allTimeOpen: boolean
+    canRefresh: boolean
+}
+
+export function buildNotice(state: PanelState): PanelMessageViewModel | null {
+    if (state.error === null || state.snapshot === null) {
+        return null
+    }
+    if (state.phase !== "offline" && state.phase !== "error") {
+        return null
+    }
+    return { tone: "danger", text: state.error.message }
+}
+
+function buildDataBody(state: PanelState, snapshot: DcpSnapshot): PanelBodyViewModel {
+    return {
+        kind: "data",
+        context: buildContextModel(snapshot.context),
+        stats: buildStatsModel(snapshot),
+        manual: buildManualModel(state, snapshot),
+        compressionNote: compressionNote(snapshot),
+        emptyMessage: isEmptySnapshot(snapshot) ? EMPTY_DATA_TEXT : null,
+    }
+}
+
+function buildBody(state: PanelState): PanelBodyViewModel {
+    if (state.agentMissing && state.target !== null) {
+        return { kind: "message", tone: "neutral", text: AGENT_REQUIRED_TEXT }
+    }
+    switch (state.phase) {
+        case "loading":
+            return { kind: "loading", text: LOADING_TEXT }
+        case "ready":
+            if (state.snapshot !== null) {
+                return buildDataBody(state, state.snapshot)
+            }
+            return { kind: "message", tone: "danger", text: DCP_UNAVAILABLE_TEXT }
+        case "idle":
+            return { kind: "message", tone: "neutral", text: IDLE_TEXT }
+        case "no-session":
+            return { kind: "message", tone: "neutral", text: NO_SESSION_TEXT }
+        case "disabled":
+            return { kind: "message", tone: "warning", text: DISABLED_TEXT }
+        case "offline":
+            if (state.snapshot !== null) {
+                return buildDataBody(state, state.snapshot)
+            }
+            return {
+                kind: "message",
+                tone: "danger",
+                text: state.error === null ? RPC_MESSAGES.offline : state.error.message,
+            }
+        case "error":
+            if (state.snapshot !== null) {
+                return buildDataBody(state, state.snapshot)
+            }
+            return {
+                kind: "message",
+                tone: "danger",
+                text: state.error === null ? DCP_UNAVAILABLE_TEXT : state.error.message,
+            }
+    }
+}
+
+export function buildPanelViewModel(state: PanelState): PanelViewModel {
+    return {
+        header: {
+            badge: phaseBadge(state.phase),
+            secondary: statusSecondary(state.status),
+        },
+        staleLabel: staleLabel(state.updatedAt, state.stale),
+        notice: buildNotice(state),
+        body: buildBody(state),
+        allTimeOpen: state.allTimeOpen,
+        canRefresh: canRefreshPanel(state),
+    }
+}

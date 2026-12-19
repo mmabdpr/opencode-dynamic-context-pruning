@@ -1,0 +1,381 @@
+import type {
+    ContextBarViewModel,
+    ContextViewModel,
+    ManualViewModel,
+    PanelMessageViewModel,
+    PanelViewModel,
+    StatsViewModel,
+} from "./model"
+
+export type GuiProps = Record<string, unknown>
+export type GuiNode = unknown
+export type GuiChild = unknown
+
+export interface GuiUi {
+    col(props: GuiProps, children?: GuiChild[]): GuiNode
+    row(props: GuiProps, children?: GuiChild[]): GuiNode
+    box(props: GuiProps, children?: GuiChild[]): GuiNode
+    text(content: string, props?: GuiProps): GuiNode
+    badge(props: GuiProps): GuiNode
+    button(props: GuiProps): GuiNode
+    switch(props: GuiProps): GuiNode
+    progressBar(props: GuiProps): GuiNode
+    collapsible(props: GuiProps, children?: GuiChild[]): GuiNode
+}
+
+export interface PanelActions {
+    refresh(): unknown
+    setManualMode(enabled: boolean): unknown
+    setAllTimeOpen(open: boolean): unknown
+}
+
+interface MessageColors {
+    fill: string
+    border: string
+    color: string
+}
+
+function messageColors(tone: PanelMessageViewModel["tone"]): MessageColors {
+    if (tone === "danger") {
+        return { fill: "status-danger-bg", border: "status-danger", color: "status-danger-strong" }
+    }
+    if (tone === "warning") {
+        return {
+            fill: "status-warning-bg",
+            border: "status-warning",
+            color: "status-warning-strong",
+        }
+    }
+    return { fill: "bg-weak", border: "border-base", color: "text-base" }
+}
+
+function renderMessage(
+    ui: GuiUi,
+    message: PanelMessageViewModel,
+    narrow: boolean,
+    key: string,
+): GuiChild {
+    const colors = messageColors(message.tone)
+    return ui.box(
+        {
+            key,
+            w: "full",
+            pad: narrow ? 8 : 12,
+            radius: 6,
+            fill: colors.fill,
+            border: colors.border,
+            borderWidth: 1,
+        },
+        [ui.text(message.text, { size: 12, color: colors.color, wrap: true })],
+    )
+}
+
+function renderBar(ui: GuiUi, bar: ContextBarViewModel, narrow: boolean): GuiChild {
+    const detail = narrow ? bar.valueText : bar.detail
+    return ui.col({ key: `bar-${bar.key}`, w: "full", gap: 3 }, [
+        ui.row({ w: "full", justify: "between", gap: 8 }, [
+            ui.text(bar.label, { size: 12, color: "text-base" }),
+            ui.text(detail, { size: 11, color: "text-weak", mono: true, tabular: true }),
+        ]),
+        ui.progressBar({
+            value: bar.percent === null ? 0 : bar.percent,
+            max: 100,
+            tone: bar.tone,
+            height: 6,
+            label: `${bar.label}: ${detail}`,
+        }),
+    ])
+}
+
+function renderContextCard(ui: GuiUi, context: ContextViewModel, narrow: boolean): GuiChild {
+    const children: GuiChild[] = [
+        ui.text("Context", { size: 14, weight: "bold", color: "text-strong" }),
+        ui.text(context.headline, { size: 12, color: "text-base", wrap: true }),
+    ]
+    if (context.systemNote !== null) {
+        children.push(
+            ui.text(context.systemNote, { size: 11, color: "status-warning", wrap: true }),
+        )
+    }
+    children.push(
+        ui.col(
+            { w: "full", gap: 8 },
+            context.bars.map((bar) => renderBar(ui, bar, narrow)),
+        ),
+    )
+    if (!narrow) {
+        children.push(
+            ui.col({ w: "full", gap: 4 }, [
+                ui.row({ w: "full", justify: "between", gap: 8 }, [
+                    ui.text(context.toolCounts.inContextLabel, { size: 11, color: "text-weak" }),
+                    ui.text(context.toolCounts.inContextValue, {
+                        size: 11,
+                        color: "text-base",
+                        mono: true,
+                        tabular: true,
+                    }),
+                ]),
+                ui.row({ w: "full", justify: "between", gap: 8 }, [
+                    ui.text(context.toolCounts.seenLabel, { size: 11, color: "text-weak" }),
+                    ui.text(context.toolCounts.seenValue, {
+                        size: 11,
+                        color: "text-base",
+                        mono: true,
+                        tabular: true,
+                    }),
+                ]),
+            ]),
+        )
+    }
+    if (context.reportedLabel !== null) {
+        children.push(ui.text(context.reportedLabel, { size: 11, color: "text-weak", wrap: true }))
+    }
+    if (context.historyLabel !== null) {
+        children.push(ui.text(context.historyLabel, { size: 11, color: "text-weak", wrap: true }))
+    }
+    return ui.box(
+        {
+            key: "context-card",
+            w: "full",
+            pad: narrow ? 8 : 12,
+            gap: 8,
+            fill: "surface-1",
+            border: "border-base",
+            borderWidth: 1,
+            radius: 6,
+        },
+        children,
+    )
+}
+
+function renderStatRow(ui: GuiUi, label: string, value: string): GuiChild {
+    return ui.row({ w: "full", justify: "between", gap: 8 }, [
+        ui.text(label, { size: 12, color: "text-weak" }),
+        ui.text(value, { size: 12, color: "text-strong", mono: true, tabular: true }),
+    ])
+}
+
+function renderStatsCard(ui: GuiUi, stats: StatsViewModel, narrow: boolean): GuiChild {
+    return ui.box(
+        {
+            key: "session-stats-card",
+            w: "full",
+            pad: narrow ? 8 : 12,
+            gap: 6,
+            fill: "surface-1",
+            border: "border-base",
+            borderWidth: 1,
+            radius: 6,
+        },
+        [
+            ui.text("This session", { size: 14, weight: "bold", color: "text-strong" }),
+            renderStatRow(ui, "Estimated tokens pruned", stats.tokens),
+            renderStatRow(ui, "Active summary tokens", stats.summaryTokens),
+            renderStatRow(ui, "Tools pruned", stats.tools),
+            renderStatRow(ui, "Messages pruned", stats.messages),
+            renderStatRow(ui, "Compression time", stats.duration),
+        ],
+    )
+}
+
+function renderManualCard(
+    ui: GuiUi,
+    manual: ManualViewModel,
+    actions: PanelActions,
+    narrow: boolean,
+): GuiChild {
+    const children: GuiChild[] = [
+        ui.row({ w: "full", justify: "between", align: "center", gap: 8 }, [
+            ui.row({ gap: 6, align: "center", wrap: true }, [
+                ui.text("Manual mode", { size: 14, weight: "bold", color: "text-strong" }),
+                ui.text(manual.stateText, {
+                    size: 11,
+                    color: "text-weak",
+                    label: "Manual mode state",
+                }),
+            ]),
+            ui.switch({
+                checked: manual.checked,
+                disabled: manual.disabled,
+                label: "Manual mode",
+                onChange: (event: { checked?: boolean }) => {
+                    void actions.setManualMode(event.checked === true)
+                },
+            }),
+        ]),
+        ui.text(manual.help, { size: 11, color: "text-weak", wrap: true }),
+    ]
+    if (manual.pending) {
+        children.push(ui.text("Saving…", { size: 11, color: "text-muted" }))
+    }
+    if (manual.failure !== null) {
+        children.push(
+            ui.text(manual.failure.message, {
+                size: 11,
+                color: manual.failure.tone === "warning" ? "status-warning" : "status-danger",
+                wrap: true,
+            }),
+        )
+    }
+    return ui.box(
+        {
+            key: "manual-card",
+            w: "full",
+            pad: narrow ? 8 : 12,
+            gap: 8,
+            fill: "surface-1",
+            border: "border-base",
+            borderWidth: 1,
+            radius: 6,
+        },
+        children,
+    )
+}
+
+function renderAllTime(
+    ui: GuiUi,
+    allTime: StatsViewModel["allTime"],
+    open: boolean,
+    actions: PanelActions,
+    narrow: boolean,
+): GuiChild {
+    return ui.collapsible(
+        {
+            key: "all-time",
+            w: "full",
+            title: "All-time DCP stats",
+            open,
+            onToggle: (event: { open?: boolean }) => {
+                void actions.setAllTimeOpen(event.open === true)
+            },
+        },
+        [
+            ui.col({ w: "full", gap: 4, pad: narrow ? 4 : 0 }, [
+                renderStatRow(ui, "Estimated tokens pruned", allTime.tokens),
+                renderStatRow(ui, "Tools pruned", allTime.tools),
+                renderStatRow(ui, "Messages pruned", allTime.messages),
+                renderStatRow(ui, "Sessions with recorded pruning", allTime.sessions),
+            ]),
+        ],
+    )
+}
+
+function renderLoading(ui: GuiUi, text: string, narrow: boolean): GuiChild {
+    return ui.box(
+        {
+            key: "panel-loading",
+            w: "full",
+            pad: narrow ? 8 : 12,
+            radius: 6,
+            fill: "surface-1",
+            border: "border-base",
+            borderWidth: 1,
+        },
+        [ui.text(text, { size: 12, color: "text-weak", wrap: true })],
+    )
+}
+
+function renderHeader(
+    ui: GuiUi,
+    view: PanelViewModel,
+    actions: PanelActions,
+    narrow: boolean,
+): GuiChild {
+    const titleChildren: GuiChild[] = [
+        ui.text("DCP", { size: 16, weight: "bold", color: "text-strong" }),
+    ]
+    if (view.header.badge !== null) {
+        titleChildren.push(
+            ui.badge({ text: view.header.badge.text, variant: view.header.badge.tone }),
+        )
+    }
+    const headerChildren: GuiChild[] = [
+        ui.row({ gap: 8, align: "center", wrap: true }, titleChildren),
+    ]
+    if (!narrow && view.header.secondary !== null) {
+        headerChildren.push(
+            ui.text(view.header.secondary, { size: 11, color: "text-weak", mono: true }),
+        )
+    }
+    return ui.row({ w: "full", justify: "between", align: "center", gap: 8 }, [
+        ui.col({ gap: 4 }, headerChildren),
+        ui.button({
+            text: "Refresh",
+            variant: "neutral",
+            size: "small",
+            disabled: !view.canRefresh,
+            onPress: () => {
+                void actions.refresh()
+            },
+        }),
+    ])
+}
+
+function renderDataBody(
+    ui: GuiUi,
+    body: Extract<PanelViewModel["body"], { kind: "data" }>,
+    view: PanelViewModel,
+    actions: PanelActions,
+    narrow: boolean,
+): GuiChild[] {
+    const children: GuiChild[] = []
+    if (body.compressionNote !== null) {
+        children.push(
+            renderMessage(
+                ui,
+                { tone: "warning", text: body.compressionNote },
+                narrow,
+                "compression-note",
+            ),
+        )
+    }
+    if (body.emptyMessage !== null) {
+        children.push(
+            renderMessage(ui, { tone: "neutral", text: body.emptyMessage }, narrow, "empty-data"),
+        )
+    }
+    children.push(renderContextCard(ui, body.context, narrow))
+    children.push(renderStatsCard(ui, body.stats, narrow))
+    children.push(renderManualCard(ui, body.manual, actions, narrow))
+    children.push(renderAllTime(ui, body.stats.allTime, view.allTimeOpen, actions, narrow))
+    return children
+}
+
+export function renderPanel(
+    ui: GuiUi,
+    view: PanelViewModel,
+    actions: PanelActions,
+    width: number,
+): GuiNode {
+    const narrow = width < 280
+    const children: GuiChild[] = [renderHeader(ui, view, actions, narrow)]
+    if (view.staleLabel !== null) {
+        children.push(ui.text(view.staleLabel, { size: 11, color: "status-warning", wrap: true }))
+    }
+    if (view.notice !== null) {
+        children.push(renderMessage(ui, view.notice, narrow, "panel-notice"))
+    }
+    switch (view.body.kind) {
+        case "loading":
+            children.push(renderLoading(ui, view.body.text, narrow))
+            break
+        case "message":
+            children.push(renderMessage(ui, view.body, narrow, "panel-message"))
+            break
+        case "data":
+            children.push(...renderDataBody(ui, view.body, view, actions, narrow))
+            break
+    }
+    return ui.col(
+        {
+            key: "dcp-panel",
+            w: "full",
+            h: "full",
+            fill: "bg-base",
+            scrollY: true,
+            pad: narrow ? 10 : 16,
+            gap: narrow ? 8 : 12,
+        },
+        children,
+    )
+}

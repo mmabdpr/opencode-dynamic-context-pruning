@@ -12,6 +12,8 @@ The plugin provides:
   context-limit nudges and protected-content controls.
 - `/dcp` and `/dcp-compress` commands, manual mode, and a TUI panel with context and
   statistics dialogs.
+- An experimental OpenCode Desktop GUI panel with session context, pruning statistics,
+  manual-mode controls, and refresh support.
 - Out-of-band compression that runs in fresh child worker sessions through
   `/dcp-compress --oob`, the optional `compress_oob` tool, the `dcp.compress` plugin RPC,
   or the standalone `dcp-compress` CLI.
@@ -41,7 +43,8 @@ npm run build
 
 The build produces `dist/index.js` (the V2 plugin entry), `dist/tui.js` (the TUI
 entry), and `dist/cli/main.js` (the `dcp-compress` executable), together with their
-declaration files.
+declaration files. The experimental OpenCode Desktop GUI part lives in `gui/` and is
+loaded by Desktop directly from that folder.
 
 ### Point OpenCode at the checkout
 
@@ -77,13 +80,13 @@ directory in your OpenCode V2 `plugins` configuration (see
 ```bash
 mkdir -p ~/.config/opencode/plugins/opencode-dcp
 cp package.json README.md LICENSE ~/.config/opencode/plugins/opencode-dcp/
-cp -R dist ~/.config/opencode/plugins/opencode-dcp/
+cp -R dist gui ~/.config/opencode/plugins/opencode-dcp/
 cd ~/.config/opencode/plugins/opencode-dcp
 npm install --omit=dev --legacy-peer-deps
 ```
 
-The directory should contain `package.json`, `dist/`, `README.md`, `LICENSE`, and the
-installed production dependencies in `node_modules/`. The build externalizes the package's
+The directory should contain `package.json`, `dist/`, `gui/`, `README.md`, `LICENSE`, and
+the installed production dependencies in `node_modules/`. The build externalizes the package's
 runtime dependencies (`zod`, `@opentui/core`, `@opentui/solid`, `solid-js`,
 `@anthropic-ai/tokenizer`, and `@opencode-ai/sdk`), while `jsonc-parser` is bundled into
 the output, so `npm install --omit=dev --legacy-peer-deps` must be run in the directory that
@@ -106,9 +109,9 @@ cd ~/.config/opencode/plugins/opencode-dcp
 npm install --omit=dev --legacy-peer-deps
 ```
 
-The tarball stores `package.json`, `dist/`, `README.md`, and `LICENSE` under a top-level
-`package/` directory, so `--strip-components=1` places them directly inside the plugin
-directory. For either installation method, add the installed directory's absolute path as a
+The tarball stores `package.json`, `dist/`, `gui/`, `README.md`, and `LICENSE` under a
+top-level `package/` directory, so `--strip-components=1` places them directly inside the
+plugin directory. For either installation method, add the installed directory's absolute path as a
 `package` entry in your OpenCode V2 `plugins` list (for example
 `/home/you/.config/opencode/plugins/opencode-dcp`).
 
@@ -294,6 +297,59 @@ the `/dcp` slash command. With no arguments it opens an xlarge dialog showing:
 
 The TUI entry registers nothing when `enabled` or `commands.enabled` is `false`.
 
+## OpenCode Desktop GUI panel
+
+The package also ships an experimental OpenCode Desktop GUI plugin part in `gui/`. The
+package export `./gui-experimental` points at `gui/plugin.toml` (plugin id `dcp`, contract
+`1.22`), so OpenCode Desktop's experimental GUI plugin loader can load the GUI from the
+installed plugin package or checkout. It is not a legacy Electron entry and has no `.cjs`
+build; Desktop loads the `gui/` TypeScript folder directly, so keep `gui/` when installing
+from a checkout, global plugin directory, or GitHub release tarball. The GUI declares only
+the `server-rpc` capability and calls the existing DCP `status`, `snapshot`, and `manual`
+RPC methods. It makes no server-side changes and cannot start, cancel, or subscribe to
+out-of-band compression runs.
+
+Open the `DCP` panel from the side-panel launcher, or use the command palette entry
+`DCP: Open panel` (also available as `/dcp-panel`; it requires a session). The command calls
+`OpenPanel` so invoking it again focuses the DCP panel instead of closing it. The panel does
+not add a `/dcp` alias or pass `/dcp` arguments; use the existing in-band `/dcp` command for
+those server-side actions.
+
+The panel is a single scrollable column that adapts to narrow widths by hiding secondary
+detail:
+
+- Header: status (`DCP available`, `Controls disabled`, or `DCP unavailable`),
+  `version` and short commit, and a Refresh button.
+- Context: a current estimate headline (`~N tokens · current estimate` from the live
+  context total), separate System/User/Assistant/Tools/Summaries bars scaled to that live
+  estimate rather than model capacity, a partial-estimate warning when the system prompt
+  size is unknown, in-context tool call count and tool calls seen, and a separate `Last API
+report` line when available (marked stale when not fresh). Older analyzed history counts
+  are labeled separately from the live context.
+- This session: estimated tokens pruned, active summary tokens, tools pruned, messages
+  pruned, and compression time. An `All-time DCP stats` section is collapsed by default and
+  shows total tokens, tools, and messages plus sessions with recorded pruning. The panel
+  intentionally does not show a model-capacity gauge, savings percentage, cost estimate, or
+  trend chart.
+- Manual mode: an explicit on/off switch backed by the session snapshot. It sends the
+  desired value, re-reads the snapshot before displaying the new state, and keeps the last
+  confirmed value if the write or verification fails. The help text is: "Pauses automatic
+  compression nudges for this session. Other automatic pruning may still run." The switch
+  is not limited by compression eligibility and does not claim out-of-band compression is
+  disabled.
+- States: loading placeholders, offline, plugin-not-loaded, request failure, disabled
+  controls (without claiming pruning is off), no session, and missing agent guidance are
+  shown distinctly. A session with a valid all-zero snapshot shows an empty-data message
+  instead of invented values. When a refresh fails after data was loaded, same-session data
+  remains visible marked `Last updated … · stale` and mutations stay disabled until a
+  verified refresh succeeds.
+
+The panel refreshes when it gains focus, when the visible session changes, when the server
+reconnects, on Refresh, and after a manual-mode write. Requests are scoped to the captured
+server, directory, and session; stale responses from old sessions or generations are
+discarded, and repeated refresh requests collapse into one trailing refresh. There is no
+polling loop and no timer in the panel.
+
 ## Standalone CLI (`dcp-compress`)
 
 The built package ships a `dcp-compress` executable (`package.json` maps the
@@ -471,8 +527,9 @@ npm run verify:package
 - `npm run build` cleans `dist/` and bundles the plugin, TUI, and CLI ESM entries with tsup,
   then marks `dist/cli/main.js` executable.
 - `npm test` runs the DCP test suite and the request-logger workspace tests.
-- `npm run typecheck` type-checks the shipped source, the test suite, and the logger
-  workspace; `npm run typecheck:tests` checks only tests.
+- `npm run typecheck` type-checks the shipped source, the experimental Desktop GUI sources
+  (`gui/tsconfig.json`), the test suite, and the logger workspace; `npm run typecheck:tests`
+  checks only tests.
 - `npm run test:coverage` writes coverage reports; `npm run coverage:check -- '<glob>'`
   gates selected modules; `npm run test:coverage:strict` enforces 100% line, branch,
   function, and statement coverage per included file. Coverage includes unimported modules
@@ -480,9 +537,11 @@ npm run verify:package
   and dev-only test/script directories are excluded. CI runs the strict gate on every pull
   request and on `main`.
 - `npm run format` writes Prettier formatting; `npm run format:check` verifies it.
-- `npm run verify:package` validates the built package contents, exports, declarations,
-  CLI bin shebang and executable bit, and dependency import interop. Run `npm run build`
-  first, or use `npm run check:package`, which runs the build followed by verification.
+- `npm run verify:package` validates the built package contents, exports (including the
+  experimental `./gui-experimental` entry), declarations, the Desktop GUI manifest and
+  entry, CLI bin shebang and executable bit, and dependency import interop. Run
+  `npm run build` first, or use `npm run check:package`, which runs the build followed by
+  verification.
 - `npm run verify:cold-install` packs the package and smoke-tests installing and loading it
   in a temporary project. None of these verification commands publishes anything.
 

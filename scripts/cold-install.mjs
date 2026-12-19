@@ -34,6 +34,8 @@ const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 // example `dist/lib/**`) leaking back into the package.
 const publicDeclarationPaths = new Set(["dist/index.d.ts", "dist/tui.d.ts", "dist/cli/main.d.ts"])
 const internalDeclarationPattern = /^dist\/(?!cli\/main\.d\.ts$)[^/]+\/.+\.d\.ts$/
+const guiManifestPath = "gui/plugin.toml"
+const guiEntryPath = "gui/init.ts"
 
 function fail(message) {
     console.error(`cold-install smoke failed: ${message}`)
@@ -67,6 +69,11 @@ try {
     for (const required of publicDeclarationPaths) {
         if (!packedPaths.includes(required)) {
             fail(`packed tarball is missing the public declaration ${required}`)
+        }
+    }
+    for (const required of [guiManifestPath, guiEntryPath]) {
+        if (!packedPaths.includes(required)) {
+            fail(`packed tarball is missing the experimental GUI file ${required}`)
         }
     }
     const leakedDeclaration = packedPaths.find((filePath) =>
@@ -141,6 +148,24 @@ try {
         fail(`installed version ${installed.version} does not match packed ${packed.version}`)
     }
 
+    const installedGuiManifestPath = path.join(installedDir, guiManifestPath)
+    const installedGuiEntryPath = path.join(installedDir, guiEntryPath)
+    if (!existsSync(installedGuiManifestPath) || !existsSync(installedGuiEntryPath)) {
+        fail("installed package is missing the experimental GUI manifest or entry")
+    }
+    if (installed.exports?.["./gui-experimental"] !== "./gui/plugin.toml") {
+        fail(
+            `installed package ./gui-experimental export is ${JSON.stringify(installed.exports?.["./gui-experimental"])}`,
+        )
+    }
+    const installedGuiManifest = readFileSync(installedGuiManifestPath, "utf8")
+    if (!/^\s*id\s*=\s*"dcp"\s*$/m.test(installedGuiManifest)) {
+        fail("installed GUI manifest does not declare id dcp")
+    }
+    if (!/^\s*capabilities\s*=\s*\[\s*"server-rpc"\s*\]\s*$/m.test(installedGuiManifest)) {
+        fail("installed GUI manifest does not declare server-rpc only")
+    }
+
     const probe = `
 const plugin = await import(${JSON.stringify(PACKAGE_NAME)})
 if (!plugin.default || typeof plugin.default !== "object") {
@@ -158,14 +183,19 @@ if (typeof tui.default.setup !== "function") {
 }
 const pluginUrl = import.meta.resolve(${JSON.stringify(PACKAGE_NAME)})
 const tuiUrl = import.meta.resolve(${JSON.stringify(`${PACKAGE_NAME}/tui`)})
+const guiManifestUrl = import.meta.resolve(${JSON.stringify(`${PACKAGE_NAME}/gui-experimental`)})
 if (!pluginUrl.endsWith("/dist/index.js")) {
     throw new Error(\`plugin entry resolved to \${pluginUrl}\`)
 }
 if (!tuiUrl.endsWith("/dist/tui.js")) {
     throw new Error(\`TUI entry resolved to \${tuiUrl}\`)
 }
+if (!guiManifestUrl.endsWith("/gui/plugin.toml")) {
+    throw new Error(\`experimental GUI export resolved to \${guiManifestUrl}\`)
+}
 console.log(pluginUrl)
 console.log(tuiUrl)
+console.log(guiManifestUrl)
 `
     let resolved
     try {
@@ -175,11 +205,12 @@ console.log(tuiUrl)
             typeof error?.stderr === "string" && error.stderr.trim().length > 0
                 ? error.stderr.trim()
                 : String(error?.message ?? error)
-        fail(`packed plugin and TUI entries failed to load: ${detail}`)
+        fail(`packed plugin, TUI and GUI entries failed to load: ${detail}`)
     }
-    const [pluginUrl, tuiUrl] = resolved.trim().split("\n")
+    const [pluginUrl, tuiUrl, guiManifestUrl] = resolved.trim().split("\n")
     console.log(`plugin entry resolved: ${pluginUrl}`)
     console.log(`tui entry resolved: ${tuiUrl}`)
+    console.log(`experimental GUI export resolved: ${guiManifestUrl}`)
 
     const binTarget = installed.bin?.["dcp-compress"]
     if (typeof binTarget !== "string") {

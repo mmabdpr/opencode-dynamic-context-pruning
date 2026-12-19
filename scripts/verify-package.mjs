@@ -27,6 +27,11 @@ const CLI_BIN_NAME = "dcp-compress"
 const CLI_BIN_TARGET = "./dist/cli/main.js"
 const PACKAGE_NAME = "@mmabdpr/opencode-dcp"
 
+const GUI_MANIFEST_PATH = "gui/plugin.toml"
+const GUI_ENTRY_PATH = "gui/init.ts"
+const GUI_EXPORT_SUBPATH = "./gui-experimental"
+const GUI_EXPORT_TARGET = "./gui/plugin.toml"
+
 const requiredRepoFiles = [
     "dist/index.js",
     "dist/index.d.ts",
@@ -34,6 +39,8 @@ const requiredRepoFiles = [
     "dist/cli/main.d.ts",
     "dist/tui.js",
     "dist/tui.d.ts",
+    GUI_MANIFEST_PATH,
+    GUI_ENTRY_PATH,
     "README.md",
     "LICENSE",
 ]
@@ -58,10 +65,23 @@ const forbiddenTarballPatterns = [
 ]
 
 // Shipped runtime must be compiled JavaScript; declarations are the only
-// TypeScript files a published tarball may contain. `files` already limits the
-// tarball to `dist/` plus metadata, so this catches a source file copied in by
-// accident as well as a stale allow-list entry.
+// TypeScript files a published tarball may contain outside of the experimental
+// Desktop GUI folder. The Desktop GUI host loads its `gui/` TypeScript folder
+// directly, so `.ts`/`.tsx` files under `gui/` are the narrow, documented
+// exception; TypeScript source anywhere else is still rejected.
 const shippedTypeScriptPattern = /^(?!.*\.d\.ts$).*\.(ts|tsx)$/
+const allowedGuiSourcePattern = /^gui\/(?!.*\.d\.ts$).+\.(ts|tsx)$/
+
+export function isAllowedGuiSource(filePath) {
+    if (!allowedGuiSourcePattern.test(filePath)) {
+        return false
+    }
+    const segments = filePath.split("/")
+    return (
+        segments.every((segment) => segment.length > 0) &&
+        !segments.some((segment) => segment === "." || segment === "..")
+    )
+}
 
 const packageInfoCache = new Map()
 
@@ -109,6 +129,60 @@ function assertRepoFilesExist() {
     }
 }
 
+export function parseGuiManifest(source) {
+    const fields = {}
+    for (const line of source.split(/\r?\n/)) {
+        const match = /^\s*([a-z_]+)\s*=\s*(.+?)\s*$/.exec(line)
+        if (!match) continue
+        const key = match[1]
+        const raw = match[2]
+        if (raw.startsWith("[") && raw.endsWith("]")) {
+            fields[key] = raw
+                .slice(1, -1)
+                .split(",")
+                .map((entry) => entry.trim().replace(/^"|"$/g, ""))
+                .filter((entry) => entry.length > 0)
+            continue
+        }
+        if (raw.startsWith('"') && raw.endsWith('"')) {
+            fields[key] = raw.slice(1, -1)
+            continue
+        }
+        fields[key] = raw
+    }
+    return fields
+}
+
+function assertGuiManifest() {
+    const manifest = parseGuiManifest(readFileSync(path.join(root, GUI_MANIFEST_PATH), "utf8"))
+    if (manifest.id !== "dcp") {
+        fail(`gui/plugin.toml id must be "dcp", found ${manifest.id ?? "<missing>"}`)
+    }
+    if (typeof manifest.name !== "string" || manifest.name.length === 0) {
+        fail("gui/plugin.toml must declare a name")
+    }
+    if (typeof manifest.version !== "string" || manifest.version.length === 0) {
+        fail("gui/plugin.toml must declare a version")
+    }
+    if (manifest.contract !== "1.22") {
+        fail(`gui/plugin.toml contract must be "1.22", found ${manifest.contract ?? "<missing>"}`)
+    }
+    if (manifest.entry !== "init.ts") {
+        fail(`gui/plugin.toml entry must be "init.ts", found ${manifest.entry ?? "<missing>"}`)
+    }
+    if (
+        !Array.isArray(manifest.capabilities) ||
+        manifest.capabilities.length !== 1 ||
+        manifest.capabilities[0] !== "server-rpc"
+    ) {
+        fail('gui/plugin.toml capabilities must be exactly ["server-rpc"]')
+    }
+    const entryPath = path.join(root, "gui", manifest.entry)
+    if (!existsSync(entryPath)) {
+        fail(`gui/plugin.toml entry does not exist: gui/${manifest.entry}`)
+    }
+}
+
 function assertPackageJsonShape() {
     const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
 
@@ -148,20 +222,27 @@ function assertPackageJsonShape() {
         fail("expected package.json exports['./tui'].types to be './dist/tui.d.ts'")
     }
 
+    if (pkg.exports?.[GUI_EXPORT_SUBPATH] !== GUI_EXPORT_TARGET) {
+        fail(
+            `package.json exports['${GUI_EXPORT_SUBPATH}'] must be '${GUI_EXPORT_TARGET}', found ${pkg.exports?.[GUI_EXPORT_SUBPATH] ?? "<missing>"}`,
+        )
+    }
+
     const range = pkg.engines?.node
     if (typeof range !== "string" || !/(?:^|\.\.)>=?22(?:\.|$)/.test(range)) {
         fail(`package.json engines.node must require Node 22+, found ${range ?? "<missing>"}`)
     }
 
     const files = Array.isArray(pkg.files) ? pkg.files : []
-    for (const entry of ["dist/", "README.md", "LICENSE"]) {
+    for (const entry of ["dist/", "gui/", "README.md", "LICENSE"]) {
         if (!files.includes(entry)) {
             fail(`package.json files must include ${entry}`)
         }
     }
 
-    // The tarball ships compiled output only; a source directory or raw entry
-    // in `files` would publish TypeScript the host cannot import.
+    // The tarball ships compiled output and the experimental GUI folder only; a
+    // source directory or raw entry in `files` would publish TypeScript the host
+    // cannot import.
     for (const entry of ["cli/", "lib/", "tui.tsx", "index.ts", "server.js"]) {
         if (files.includes(entry)) {
             fail(`package.json files must not include source entry ${entry}`)
@@ -472,7 +553,11 @@ export function findMissingChunkImports(entries, packageDir, options = {}) {
 }
 
 function validateRuntimeImportGraph() {
-    const pending = [path.join(root, "index.ts"), path.join(root, "tui.tsx")]
+    const pending = [
+        path.join(root, "index.ts"),
+        path.join(root, "tui.tsx"),
+        path.join(root, GUI_ENTRY_PATH),
+    ]
     const seen = new Set()
 
     while (pending.length > 0) {
@@ -535,9 +620,21 @@ function validatePackedFiles() {
         fail(`packed tarball contains forbidden path ${forbidden}`)
     }
 
-    const shippedSource = packedPaths.find((file) => shippedTypeScriptPattern.test(file))
+    const shippedSource = packedPaths.find(
+        (file) => shippedTypeScriptPattern.test(file) && !isAllowedGuiSource(file),
+    )
     if (shippedSource) {
         fail(`packed tarball contains TypeScript runtime source ${shippedSource}`)
+    }
+
+    const packedGuiManifest = parseGuiManifest(
+        readFileSync(path.join(root, GUI_MANIFEST_PATH), "utf8"),
+    )
+    if (typeof packedGuiManifest.entry !== "string") {
+        fail("packed GUI manifest is missing entry")
+    }
+    if (!packedPaths.includes(`gui/${packedGuiManifest.entry}`)) {
+        fail(`packed tarball is missing GUI entry gui/${packedGuiManifest.entry}`)
     }
 
     const manifest = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
@@ -658,6 +755,7 @@ export function isEntryPoint(argv1, moduleUrl = import.meta.url) {
 if (isEntryPoint(process.argv[1])) {
     assertRepoFilesExist()
     assertPackageJsonShape()
+    assertGuiManifest()
     assertBuiltCliEntry()
     validateRuntimeImportGraph()
     validatePackedFiles()
