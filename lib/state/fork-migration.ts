@@ -1,7 +1,7 @@
 import type { Logger } from "../logger"
 import { DCP_EVENTS } from "../logging/catalog"
 import {
-    loadSessionState,
+    loadSessionStateResult,
     logStateEvent,
     type PersistedSessionState,
     type StorageOptions,
@@ -312,15 +312,19 @@ export async function migrateForkStateForSession(
             return null
         }
 
-        const parentState = await loadSessionState(fork.sessionID, logger, options)
-        if (!parentState) {
+        const parentLoad = await loadSessionStateResult(fork.sessionID, logger, options)
+        if (parentLoad.kind !== "loaded") {
+            // A missing parent record and a failed read both skip migration,
+            // but only a definite absence is `not_found`: an unreadable record
+            // is reported as `unavailable`, never as a missing session.
             logStateEvent(options.log, "info", DCP_EVENTS.stateMigrated, {
                 sessionId,
                 outcome: "skipped",
-                reason: "not_found",
+                reason: parentLoad.kind === "failed" ? "unavailable" : "not_found",
             })
             return null
         }
+        const parentState = parentLoad.state
 
         const parentResult = await client.session.messages({ path: { id: fork.sessionID } })
         const parentMessages = (parentResult?.data ?? parentResult) as WithParts[]
