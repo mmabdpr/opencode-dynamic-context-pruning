@@ -89,6 +89,12 @@ import {
 import { getPluginIdentity } from "../plugin-identity"
 import { registerV2CommandHost, type V2CommandHost } from "./command-host"
 import { resolvePluginLogging, type PluginLoggingOptions } from "../logging"
+import {
+    logCompressionSkipped,
+    observeCompressionRun,
+    observeOobRun,
+    observeRpcCall,
+} from "./observability"
 
 // Extension point for future model-invisible V2 reports. Never use synthetic()
 // here: its text would enter the model's context, unlike V1 ignored messages.
@@ -1211,7 +1217,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         admissionLeaseExpired,
         renewAdmissionLease,
         admission: compressionAdmission,
-        run: runOutOfBandAgent,
+        run: (agentInput) =>
+            observeOobRun(structuredLog, agentInput.sessionID, now, () =>
+                runOutOfBandAgent(agentInput),
+            ),
     })
 
     type OobGateAdmission = Extract<OobGateEntry, { ok: true }>
@@ -1243,20 +1252,22 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     }): Promise<OutOfBandResult | undefined> {
         return runOobCommandWithLockNotice({
             run: () =>
-                runOutOfBandAgent({
-                    session: oobSessionApi,
-                    host: oobHost,
-                    state: input.state,
-                    messages: input.messages,
-                    sessionID: input.sessionID,
-                    directory: ctx.location.directory,
-                    instruction: input.instruction,
-                    onChildSessionCreated: rememberOobChild,
-                    onChildSessionRemoved: forgetOobChild,
-                    removeChild: removeOobChild,
-                    storage: oobWriteStorage,
-                    lockHandle: input.lockHandle,
-                }),
+                observeOobRun(structuredLog, input.sessionID, now, () =>
+                    runOutOfBandAgent({
+                        session: oobSessionApi,
+                        host: oobHost,
+                        state: input.state,
+                        messages: input.messages,
+                        sessionID: input.sessionID,
+                        directory: ctx.location.directory,
+                        instruction: input.instruction,
+                        onChildSessionCreated: rememberOobChild,
+                        onChildSessionRemoved: forgetOobChild,
+                        removeChild: removeOobChild,
+                        storage: oobWriteStorage,
+                        lockHandle: input.lockHandle,
+                    }),
+                ),
             session: oobSessionApi,
             sessionID: input.sessionID,
             onSettled: (completed) => {
@@ -1286,6 +1297,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 execute: async (input, context) => {
                     const admission = compressionAdmission.tryEnterInBandTool(context.sessionID)
                     if (!admission) {
+                        logCompressionSkipped(structuredLog, context.sessionID, "conflict")
                         throw new CompressionInProgressError(context.sessionID)
                     }
                     const runTool = withAutomaticSaves(async (saves) => {
@@ -1336,7 +1348,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         return result
                     })
                     try {
-                        return await serial(context.sessionID, runTool)
+                        return await observeCompressionRun(
+                            structuredLog,
+                            context.sessionID,
+                            now,
+                            () => serial(context.sessionID, runTool),
+                        )
                     } finally {
                         admission.release()
                     }
@@ -1387,6 +1404,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // admission, lock, load, or child creation.
             const activeRunError = await activeOobRunError(oobRunRegistry, sessionID)
             if (activeRunError) {
+                logCompressionSkipped(structuredLog, sessionID, "conflict")
                 throw activeRunError
             }
             // Fail-fast admission before entering the per-target serial queue:
@@ -1396,10 +1414,12 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             // itself stays serialized.
             const admission = compressionAdmission.tryEnter(sessionID)
             if (!admission) {
+                logCompressionSkipped(structuredLog, sessionID, "conflict")
                 throw new CompressionInProgressError(sessionID)
             }
             const entry = compressionGate.enterOob(sessionID, instruction)
             if (!entry.ok) {
+                logCompressionSkipped(structuredLog, sessionID, "conflict")
                 admission.release()
                 await announceOobGateRejection(sessionID, entry)
                 return
@@ -1411,8 +1431,10 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 entry.release(false)
                 admission.release()
                 if (await notifyIfOobLocked(error, oobSessionApi, sessionID, DCP_NOTICE_PREFIX)) {
+                    logCompressionSkipped(structuredLog, sessionID, "conflict")
                     return
                 }
+                logCompressionSkipped(structuredLog, sessionID, "unavailable")
                 throw error
             }
             try {
@@ -1423,6 +1445,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 // write. The post-preparation renewal below stays as the final
                 // check against a takeover that starts during that work.
                 if (admissionLeaseExpired(lockHandle) || !(await renewAdmissionLease(lockHandle))) {
+                    logCompressionSkipped(structuredLog, sessionID, "conflict")
                     await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
                     return
                 }
@@ -1438,6 +1461,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                             admissionLeaseExpired(lockHandle) ||
                             !(await renewAdmissionLease(lockHandle))
                         ) {
+                            logCompressionSkipped(structuredLog, sessionID, "conflict")
                             await announceOobGateRejection(sessionID, {
                                 ok: false,
                                 reason: "active",
@@ -1470,6 +1494,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 // section: a worker write tool dispatched by the server is a
                 // separate async context and must be able to queue for it.
                 if (!(await renewAdmissionLease(lockHandle))) {
+                    logCompressionSkipped(structuredLog, sessionID, "conflict")
                     await announceOobGateRejection(sessionID, { ok: false, reason: "active" })
                     return
                 }
@@ -1531,12 +1556,22 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     invocation.sessionID,
                                 )
                                 if (activeRunError) {
+                                    logCompressionSkipped(
+                                        structuredLog,
+                                        invocation.sessionID,
+                                        "conflict",
+                                    )
                                     throw activeRunError
                                 }
                                 const admission = compressionAdmission.tryEnter(
                                     invocation.sessionID,
                                 )
                                 if (!admission) {
+                                    logCompressionSkipped(
+                                        structuredLog,
+                                        invocation.sessionID,
+                                        "conflict",
+                                    )
                                     throw new CompressionInProgressError(invocation.sessionID)
                                 }
                                 const entry = compressionGate.enterOob(
@@ -1544,6 +1579,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     invocation.prompt.text,
                                 )
                                 if (!entry.ok) {
+                                    logCompressionSkipped(
+                                        structuredLog,
+                                        invocation.sessionID,
+                                        "conflict",
+                                    )
                                     admission.release()
                                     await announceOobGateRejection(invocation.sessionID, entry)
                                     return
@@ -1573,8 +1613,19 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                             invocation.sessionID,
                                             DCP_NOTICE_PREFIX,
                                         )
-                                    )
+                                    ) {
+                                        logCompressionSkipped(
+                                            structuredLog,
+                                            invocation.sessionID,
+                                            "conflict",
+                                        )
                                         return
+                                    }
+                                    logCompressionSkipped(
+                                        structuredLog,
+                                        invocation.sessionID,
+                                        "unavailable",
+                                    )
                                     throw error
                                 }
                             }
@@ -1599,6 +1650,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     (admissionLeaseExpired(admitted.lockHandle) ||
                                         !(await renewAdmissionLease(admitted.lockHandle)))
                                 ) {
+                                    logCompressionSkipped(
+                                        structuredLog,
+                                        invocation.sessionID,
+                                        "conflict",
+                                    )
                                     await announceOobGateRejection(invocation.sessionID, {
                                         ok: false,
                                         reason: "active",
@@ -1622,6 +1678,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 // work so a takeover during either one cannot
                                 // launch a second run.
                                 if (admitted && !(await renewAdmissionLease(admitted.lockHandle))) {
+                                    logCompressionSkipped(
+                                        structuredLog,
+                                        invocation.sessionID,
+                                        "conflict",
+                                    )
                                     await announceOobGateRejection(invocation.sessionID, {
                                         ok: false,
                                         reason: "active",
@@ -1732,6 +1793,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     (admissionLeaseExpired(admitted.lockHandle) ||
                                         !(await renewAdmissionLease(admitted.lockHandle)))
                                 ) {
+                                    logCompressionSkipped(
+                                        structuredLog,
+                                        invocation.sessionID,
+                                        "conflict",
+                                    )
                                     await announceOobGateRejection(invocation.sessionID, {
                                         ok: false,
                                         reason: "active",
@@ -1746,6 +1812,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     // runner, and the runner is started outside
                                     // the session queue.
                                     if (!(await renewAdmissionLease(admitted.lockHandle))) {
+                                        logCompressionSkipped(
+                                            structuredLog,
+                                            deferredRun.sessionID,
+                                            "conflict",
+                                        )
                                         await announceOobGateRejection(deferredRun.sessionID, {
                                             ok: false,
                                             reason: "active",
@@ -1868,6 +1939,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         lock: oobLock,
         activeRuns: oobRunRegistry,
         admission: compressionAdmission,
+        logger: structuredLog,
         emit: (name, data) => emitCompressEvent(name, data),
         onChildSessionCreated: rememberOobChild,
         onChildSessionRemoved: forgetOobChild,
@@ -1892,7 +1964,11 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         }),
     })
     const registration = await ctx.rpc.register(rpc, {
-        status: async () => ({ enabled: config.commands.enabled, ...getPluginIdentity() }),
+        status: () =>
+            observeRpcCall(structuredLog, "status", now, async () => ({
+                enabled: config.commands.enabled,
+                ...getPluginIdentity(),
+            })),
         snapshot: (input) => {
             const { sessionID } = input as { sessionID: string }
             const runSnapshot = withAutomaticSaves(async (saves) => {
@@ -1914,7 +1990,13 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     stats: await buildStatsReport(state, logger, options.storage),
                 }
             })
-            return serial(sessionID, runSnapshot)
+            return observeRpcCall(
+                structuredLog,
+                "snapshot",
+                now,
+                () => serial(sessionID, runSnapshot),
+                sessionID,
+            )
         },
         manual: (input) => {
             const { sessionID, enabled } = input as { sessionID: string; enabled: boolean }
@@ -1925,9 +2007,24 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 await saveSessionState(state, logger, undefined, options.storage)
                 return {}
             })
-            return serial(sessionID, runManual)
+            return observeRpcCall(
+                structuredLog,
+                "manual",
+                now,
+                () => serial(sessionID, runManual),
+                sessionID,
+            )
         },
-        compress: (input, context) => compressRpc(input as CompressInput, context.error),
+        compress: (input, context) => {
+            const { sessionID } = input as CompressInput
+            return observeRpcCall(
+                structuredLog,
+                "compress",
+                now,
+                () => compressRpc(input as CompressInput, context.error),
+                sessionID,
+            )
+        },
     })
     // Publish the command host only once every fallible registration has
     // succeeded. A late rejection (command transform or RPC) must not leave a
