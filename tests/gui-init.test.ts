@@ -880,3 +880,81 @@ test("editor inputs drive preview, confirm and a bounded out-of-band run", async
     assert.ok(done.includes("Completed"))
     assert.ok(done.includes("−4,000 tokens"))
 })
+
+test("switching targets keeps the visible editors and controller inputs in sync", async () => {
+    const fixture = createFixture()
+    fixture.setup()
+    const first: TestSession = {
+        id: "ses_one",
+        serverId: "srv-a",
+        directory: "/work/one",
+        agent: "build",
+    }
+    fixture.sessions.getResult = first
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.panel().onFocus({
+        sessionId: "ses_one",
+        directory: "/work/one",
+        width: 320,
+        height: 600,
+    })
+    await flush()
+
+    fixture.editors.instruction.SetText("  displayed instruction  ")
+    fixture.editors.timeout.SetText("90")
+
+    const second: TestSession = {
+        id: "ses_two",
+        serverId: "srv-b",
+        directory: "/work/two",
+        agent: "build",
+    }
+    fixture.sessions.getResult = second
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.panel().onFocus({
+        sessionId: "ses_two",
+        directory: "/work/two",
+        width: 320,
+        height: 600,
+    })
+    await flush()
+
+    fixture.server.queue("compress", {
+        ok: true,
+        status: 200,
+        json: {
+            sessionID: "ses_two",
+            dryRun: true,
+            plan: {
+                sessionID: "ses_two",
+                instruction: "displayed instruction",
+                timeoutMinutes: 1.5,
+                permission: "allow",
+                before: 12000,
+            },
+        },
+    })
+    const view = fixture.render("ses_two", "/work/two")
+    ;(findKey(view.node, "oob-preview")?.props.onPress as () => void)()
+    await flush()
+
+    assert.deepEqual(
+        fixture.server.calls.filter((call) => call.method === "compress").at(-1)?.input,
+        {
+            sessionID: "ses_two",
+            instruction: "displayed instruction",
+            timeoutMinutes: 1.5,
+            dryRun: true,
+        },
+    )
+})

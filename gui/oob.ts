@@ -1,9 +1,10 @@
+import { COMPRESS_MAX_TIMEOUT_SECONDS } from "./rpc"
 import type { CompressPermission, CompressStopReason } from "./rpc"
 
 /** The GUI sends an explicit timeout, so it never inherits the 30-minute server default. */
-export const DEFAULT_OOB_TIMEOUT_SECONDS = 240
+export const DEFAULT_OOB_TIMEOUT_SECONDS = COMPRESS_MAX_TIMEOUT_SECONDS
 /** The host `RpcAsync` request bound is 300 seconds; leave room for the response. */
-export const MAX_OOB_TIMEOUT_SECONDS = 240
+export const MAX_OOB_TIMEOUT_SECONDS = COMPRESS_MAX_TIMEOUT_SECONDS
 
 export type OobFailureKind =
     | "permission-denied"

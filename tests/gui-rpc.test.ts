@@ -4,11 +4,13 @@ import { rpc } from "../lib/v2/rpc.ts"
 import {
     compressRequest,
     COMPRESS_ERROR_MESSAGES,
+    COMPRESS_PLAN_TIMEOUT_MESSAGE,
     fetchSnapshot,
     fetchStatus,
     httpFailureMessage,
     isCompressPlan,
     isCompressResult,
+    isCompressTimeoutInRange,
     requestCompressDryRun,
     requestCompressRun,
     RPC_MAX_TIMEOUT_SECONDS,
@@ -355,6 +357,28 @@ test("requestCompressRun sends the resolved instruction and dryRun false", async
     ])
 })
 
+test("requestCompressRun enforces the 240 second cap before RpcAsync", async () => {
+    const server = fakeServer({ ok: true, status: 200, json: liveResultFixture() })
+
+    const result = await requestCompressRun(server, target, "instruction", 5)
+
+    assert.deepEqual(result, {
+        ok: false,
+        kind: "invalid",
+        message: COMPRESS_PLAN_TIMEOUT_MESSAGE,
+        sent: false,
+    })
+    assert.deepEqual(server.calls, [])
+})
+
+test("the GUI timeout bound covers one to 240 seconds in minutes", () => {
+    assert.equal(isCompressTimeoutInRange(1 / 60), true)
+    assert.equal(isCompressTimeoutInRange(240 / 60), true)
+    assert.equal(isCompressTimeoutInRange(0), false)
+    assert.equal(isCompressTimeoutInRange(241 / 60), false)
+    assert.equal(isCompressTimeoutInRange(Number.NaN), false)
+})
+
 test("typed compress failures map from JSON bodies without trusting status alone", async () => {
     const expected = [
         ["permissionDenied", "permission-denied"],
@@ -482,6 +506,8 @@ test("invalid compress payloads fail closed instead of reporting invented number
         null,
         { sessionID: "ses_abc", dryRun: true },
         { sessionID: "ses_abc", dryRun: false },
+        { sessionID: "ses_abc", dryRun: true, plan: { ...planFixture(), sessionID: 1 } },
+        { sessionID: "ses_abc", dryRun: true, plan: { ...planFixture(), timeoutMinutes: "5" } },
         liveResultFixture({ stopped: undefined }),
         liveResultFixture({ before: undefined }),
         liveResultFixture({ after: undefined }),
@@ -519,6 +545,22 @@ test("invalid compress payloads fail closed instead of reporting invented number
         message: RPC_MESSAGES.invalid,
         sent: true,
     })
+
+    const overCapPlan = fakeServer({
+        ok: true,
+        status: 200,
+        json: {
+            sessionID: "ses_abc",
+            dryRun: true,
+            plan: { ...planFixture(), timeoutMinutes: 5 },
+        },
+    })
+    assert.deepEqual(await requestCompressDryRun(overCapPlan, target, "", 4), {
+        ok: false,
+        kind: "invalid",
+        message: COMPRESS_PLAN_TIMEOUT_MESSAGE,
+        sent: true,
+    })
 })
 
 test("isCompressPlan and isCompressResult reject every malformed field", () => {
@@ -529,12 +571,15 @@ test("isCompressPlan and isCompressResult reject every malformed field", () => {
         { ...validPlan, instruction: 1 },
         { ...validPlan, timeoutMinutes: Number.NaN },
         { ...validPlan, timeoutMinutes: 0 },
+        { ...validPlan, timeoutMinutes: 5 },
         { ...validPlan, permission: "maybe" },
         { ...validPlan, before: "12000" },
     ]
     for (const value of badPlans) {
         assert.equal(isCompressPlan(value), false)
     }
+    assert.equal(isCompressPlan({ ...validPlan, timeoutMinutes: 1 / 60 }), true)
+    assert.equal(isCompressPlan({ ...validPlan, timeoutMinutes: 4 }), true)
 
     const validResult = liveResultFixture()
     const badResults: unknown[] = [

@@ -61,6 +61,11 @@ export function createController(deps: ControllerDependencies): PanelController 
     let state = createInitialState()
     let current: { target: GuiTarget; server: RpcServerLike } | null = null
     let activeRun: Promise<void> | null = null
+    /** Bumped whenever the preview inputs or the target change; previews are revision-scoped. */
+    let inputRevision = 0
+    /** Identifies the one live run this panel sent; independent of refresh generations. */
+    let pendingRun: number | null = null
+    let runSequence = 0
 
     const notify = (): void => {
         deps.onChange()
@@ -182,6 +187,8 @@ export function createController(deps: ControllerDependencies): PanelController 
     function activate(activation: Activation | null): Promise<void> {
         if (activation === null || activation.agentMissing) {
             cancelActiveRun()
+            pendingRun = null
+            inputRevision += 1
             if (activation === null) {
                 current = null
                 state = { ...createInitialState(state.generation + 1), phase: "no-session" }
@@ -204,6 +211,8 @@ export function createController(deps: ControllerDependencies): PanelController 
             return refresh()
         }
         cancelActiveRun()
+        pendingRun = null
+        inputRevision += 1
         state = {
             ...createInitialState(state.generation + 1),
             target: activation.target,
@@ -306,6 +315,7 @@ export function createController(deps: ControllerDependencies): PanelController 
 
     async function runPreview(
         generation: number,
+        revision: number,
         target: GuiTarget,
         server: RpcServerLike,
         instruction: string,
@@ -313,6 +323,11 @@ export function createController(deps: ControllerDependencies): PanelController 
     ): Promise<void> {
         const result = await requestCompressDryRun(server, target, instruction, timeoutMinutes)
         if (state.generation !== generation) {
+            return
+        }
+        if (inputRevision !== revision) {
+            state = { ...state, oob: { ...state.oob, previewPending: false } }
+            notify()
             return
         }
         if (!result.ok) {
@@ -365,6 +380,7 @@ export function createController(deps: ControllerDependencies): PanelController 
         const target = state.target!
         const active = current!
         const generation = state.generation
+        const revision = inputRevision
         const instruction = normalizeOobInstruction(state.oob.instruction)
         state = {
             ...state,
@@ -379,13 +395,14 @@ export function createController(deps: ControllerDependencies): PanelController 
             },
         }
         notify()
-        return runPreview(generation, target, active.server, instruction, timeout.minutes)
+        return runPreview(generation, revision, target, active.server, instruction, timeout.minutes)
     }
 
     function setOobInputs(instruction: string, timeout: string): void {
         if (state.oob.instruction === instruction && state.oob.timeout === timeout) {
             return
         }
+        inputRevision += 1
         state = {
             ...state,
             oob: {
@@ -424,7 +441,8 @@ export function createController(deps: ControllerDependencies): PanelController 
         }
         const target = state.target!
         const active = current!
-        const generation = state.generation
+        const runId = ++runSequence
+        pendingRun = runId
         state = {
             ...state,
             oob: {
@@ -443,9 +461,10 @@ export function createController(deps: ControllerDependencies): PanelController 
             preview.instruction,
             preview.timeoutMinutes,
         )
-        if (state.generation !== generation) {
+        if (pendingRun !== runId) {
             return
         }
+        pendingRun = null
         if (!result.ok) {
             state = {
                 ...state,
@@ -517,7 +536,6 @@ export function createController(deps: ControllerDependencies): PanelController 
                 previewPending: false,
                 previewFailure: null,
                 confirmPending: false,
-                runPending: false,
             },
         }
         notify()

@@ -70,6 +70,15 @@ export interface RpcOptionsLike {
 /** The host bounds `RpcAsync` requests to 300 seconds. */
 export const RPC_MAX_TIMEOUT_SECONDS = 300
 
+/**
+ * A GUI-initiated out-of-band run is capped at 240 seconds so the live request
+ * stays inside the `RpcAsync` bound; longer runs belong to the CLI/tool paths.
+ */
+export const COMPRESS_MAX_TIMEOUT_SECONDS = 240
+
+export const COMPRESS_PLAN_TIMEOUT_MESSAGE =
+    "The compression plan's timeout is outside the GUI's 1–240 second limit. Preview again with a valid timeout; nothing was started."
+
 export interface RpcServerLike {
     IsLive(): boolean
     RpcAsync<T = unknown, TInput = unknown>(
@@ -189,6 +198,15 @@ function isStopReason(value: unknown): value is CompressStopReason {
     )
 }
 
+/** True when a plan timeout, in minutes, resolves to the GUI's 1..240 second bound. */
+export function isCompressTimeoutInRange(timeoutMinutes: number): boolean {
+    return (
+        isFiniteNumber(timeoutMinutes) &&
+        timeoutMinutes >= 1 / 60 &&
+        timeoutMinutes <= COMPRESS_MAX_TIMEOUT_SECONDS / 60
+    )
+}
+
 /** Validate the dry-run plan before the panel trusts it. */
 export function isCompressPlan(value: unknown): value is CompressPlanPayload {
     return (
@@ -196,7 +214,7 @@ export function isCompressPlan(value: unknown): value is CompressPlanPayload {
         typeof value.sessionID === "string" &&
         typeof value.instruction === "string" &&
         isFiniteNumber(value.timeoutMinutes) &&
-        value.timeoutMinutes > 0 &&
+        isCompressTimeoutInRange(value.timeoutMinutes) &&
         isPermission(value.permission) &&
         isFiniteNumber(value.before)
     )
@@ -238,6 +256,17 @@ function parseJson(text: string | undefined): unknown {
     } catch {
         return null
     }
+}
+
+/** A dry-run plan whose timeout alone is outside the GUI bound, for a distinct error. */
+function outOfRangePlanTimeout(value: unknown): boolean {
+    if (!isRecord(value) || value.dryRun !== true || !isRecord(value.plan)) {
+        return false
+    }
+    return (
+        isFiniteNumber(value.plan.timeoutMinutes) &&
+        !isCompressTimeoutInRange(value.plan.timeoutMinutes)
+    )
 }
 
 /**
@@ -303,6 +332,9 @@ async function invokeCompress(
     }
 
     if (!isCompressResult(response.json)) {
+        if (outOfRangePlanTimeout(response.json)) {
+            return compressFailure("invalid", COMPRESS_PLAN_TIMEOUT_MESSAGE, true)
+        }
         return compressFailure("invalid", RPC_MESSAGES.invalid, true)
     }
     return { ok: true, data: response.json }
@@ -342,6 +374,9 @@ export function requestCompressRun(
     instruction: string,
     timeoutMinutes: number,
 ): Promise<CompressResult<CompressResultPayload>> {
+    if (!isCompressTimeoutInRange(timeoutMinutes)) {
+        return Promise.resolve(compressFailure("invalid", COMPRESS_PLAN_TIMEOUT_MESSAGE, false))
+    }
     return invokeCompress(
         server,
         target,

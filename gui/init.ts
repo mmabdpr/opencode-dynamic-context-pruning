@@ -55,7 +55,11 @@ export default plugin.defineWindow((ctx) => {
             server,
             agentMissing: !session.agent,
         }
-        return controller.activate(activation)
+        const activated = controller.activate(activation)
+        // Activation resets the controller inputs; the host owns the visible
+        // editor text, so make the controller agree with what the user sees.
+        syncOobInputs()
+        return activated
     }
     const focus = (props: PanelProps): void => {
         const session = sessions.Get(props.sessionId) ?? sessions.Routed()

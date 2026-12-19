@@ -12,7 +12,7 @@ import type {
     RpcServerLike,
     ServerResponseLike,
 } from "../gui/rpc.ts"
-import { RPC_MESSAGES } from "../gui/rpc.ts"
+import { COMPRESS_PLAN_TIMEOUT_MESSAGE, RPC_MESSAGES } from "../gui/rpc.ts"
 
 type Deferred<T> = {
     promise: Promise<T>
@@ -997,26 +997,100 @@ test("OOB preview sends the dry-run payload and resolves the plan for display", 
         },
         options: { server: "srv-a", directory: "/work/project", timeout: 300 },
     })
+})
 
+test("OOB preview discards a superseded response so Run stays disabled", async () => {
+    const harness = await readyHarness()
+    const { controller, fake } = harness
+    const pending = fake.defer("compress")
+    const preview = controller.previewOob()
+
+    controller.setOobInputs("different instruction", "30")
+    pending.resolve(dryRunResponse())
+    await preview
+
+    const state = controller.getState()
+    assert.equal(state.oob.preview, null)
+    assert.equal(state.oob.previewPending, false)
+    assert.equal(state.oob.confirmPending, false)
+    const body = buildPanelViewModel(state).body
+    assert.ok(body.kind === "data")
+    assert.equal(body.oob.canRequestRun, false)
+    assert.equal(body.oob.canRun, false)
+
+    controller.requestOobRun()
+    await controller.runOob()
+    const compressCalls = fake.calls.filter((call) => call.method === "compress")
+    assert.equal(compressCalls.length, 1)
+    assert.equal((compressCalls[0]?.input as { dryRun?: boolean } | undefined)?.dryRun, true)
+})
+
+test("OOB preview rejects a plan timeout above the GUI cap without a live run", async () => {
+    const harness = await readyHarness()
+    const { controller, fake } = harness
+    fake.queue("compress", dryRunResponse({ timeoutMinutes: 5 }))
+
+    await controller.previewOob()
+
+    const state = controller.getState()
+    assert.equal(state.oob.preview, null)
+    assert.deepEqual(state.oob.previewFailure, {
+        kind: "preview-failed",
+        message: COMPRESS_PLAN_TIMEOUT_MESSAGE,
+    })
+
+    controller.requestOobRun()
+    await controller.runOob()
+    const compressCalls = fake.calls.filter((call) => call.method === "compress")
+    assert.equal(compressCalls.length, 1)
+    assert.equal((compressCalls[0]?.input as { dryRun?: boolean } | undefined)?.dryRun, true)
+})
+
+test("OOB confirmation is an explicit step after a preview", async () => {
+    const harness = await previewedHarness()
     const beforeConfirm = harness.notifications()
-    controller.requestOobRun()
-    assert.equal(controller.getState().oob.confirmPending, true)
+
+    harness.controller.requestOobRun()
+
+    assert.equal(harness.controller.getState().oob.confirmPending, true)
     assert.ok(harness.notifications() > beforeConfirm)
+})
 
-    controller.cancelOobConfirm()
-    assert.equal(controller.getState().oob.confirmPending, false)
+test("OOB dismisses a pending confirmation without running", async () => {
+    const harness = await previewedHarness()
+    harness.controller.requestOobRun()
 
-    const sameInputNotifications = harness.notifications()
-    controller.setOobInputs("changed", "120")
-    const changedNotifications = harness.notifications()
-    assert.ok(changedNotifications > sameInputNotifications)
-    controller.setOobInputs("changed", "120")
-    assert.equal(harness.notifications(), changedNotifications)
+    harness.controller.cancelOobConfirm()
 
-    controller.requestOobRun()
-    controller.setOobInputs("changed again", "120")
-    assert.equal(controller.getState().oob.preview, null)
-    assert.equal(controller.getState().oob.confirmPending, false)
+    const state = harness.controller.getState()
+    assert.equal(state.oob.confirmPending, false)
+    assert.equal(state.oob.preview !== null, true)
+    assert.equal(harness.fake.calls.filter((call) => call.method === "compress").length, 1)
+})
+
+test("OOB identical input edits keep the preview and confirmation", async () => {
+    const harness = await previewedHarness()
+    harness.controller.requestOobRun()
+    const confirmed = harness.notifications()
+
+    harness.controller.setOobInputs("  keep notes  ", "120")
+
+    const state = harness.controller.getState()
+    assert.equal(harness.notifications(), confirmed)
+    assert.equal(state.oob.preview !== null, true)
+    assert.equal(state.oob.confirmPending, true)
+})
+
+test("OOB input changes invalidate a pending confirmation", async () => {
+    const harness = await previewedHarness()
+    harness.controller.requestOobRun()
+    assert.equal(harness.controller.getState().oob.confirmPending, true)
+
+    harness.controller.setOobInputs("changed", "120")
+
+    const state = harness.controller.getState()
+    assert.equal(state.oob.preview, null)
+    assert.equal(state.oob.confirmPending, false)
 })
 
 test("OOB preview rejects an out-of-range timeout without an RPC", async () => {
@@ -1240,7 +1314,7 @@ test("OOB run failures before sending report not started; lost responses are unk
     )
 })
 
-test("OOB run responses from a replaced session are discarded and offline clears pending runs", async () => {
+test("OOB run responses from a replaced session are discarded", async () => {
     const harness = await previewedHarness()
     const { controller, fake } = harness
     controller.requestOobRun()
@@ -1248,16 +1322,86 @@ test("OOB run responses from a replaced session are discarded and offline clears
     const run = controller.runOob()
     assert.equal(controller.getState().oob.runPending, true)
 
-    await controller.connectionChanged(false)
-    const offline = controller.getState()
-    assert.equal(offline.phase, "offline")
-    assert.equal(offline.oob.runPending, false)
+    const otherStatus = fake.defer("status")
+    const other = controller.activate(activationFor(fake, { sessionId: "ses_other" }))
+    assert.equal(controller.getState().target?.sessionId, "ses_other")
+    assert.equal(controller.getState().oob.runPending, false)
 
     pending.resolve(liveResponse())
     await run
 
     const state = controller.getState()
+    assert.equal(state.target?.sessionId, "ses_other")
     assert.equal(state.oob.result, null)
+    assert.equal(state.oob.failure, null)
     assert.equal(state.oob.runPending, false)
-    assert.equal(state.phase, "offline")
+    assert.equal(state.phase, "loading")
+
+    otherStatus.resolve(okStatus())
+    fake.queue("snapshot", okSnapshot())
+    await other
+    assert.equal(controller.getState().phase, "ready")
+})
+
+test("an OOB run survives a same-target reconnect and shows the late result", async () => {
+    const harness = await previewedHarness()
+    const { controller, fake } = harness
+    controller.requestOobRun()
+    const reply = fake.defer("compress")
+    const run = controller.runOob()
+    assert.equal(controller.getState().oob.runPending, true)
+
+    await controller.connectionChanged(false)
+    assert.equal(controller.getState().phase, "offline")
+    assert.equal(controller.getState().oob.runPending, true)
+
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot())
+    await controller.connectionChanged(true)
+    assert.equal(controller.getState().phase, "ready")
+    assert.equal(controller.getState().oob.runPending, true)
+
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot({ context: { ...snapshotJson().context, liveTotal: 7000 } }))
+    reply.resolve(liveResponse())
+    await run
+
+    const state = controller.getState()
+    assert.deepEqual(state.oob.result, {
+        stopped: "completed",
+        before: 12000,
+        after: 8000,
+        chunks: 2,
+        rounds: 1,
+    })
+    assert.equal(state.oob.failure, null)
+    assert.equal(state.oob.runPending, false)
+    assert.equal(state.snapshot?.context.liveTotal, 7000)
+    assert.equal(fake.calls.filter((call) => call.method === "compress").length, 2)
+})
+
+test("an unrecoverable disconnect after sending reports unknown outcome without a retry", async () => {
+    const harness = await previewedHarness()
+    const { controller, fake } = harness
+    controller.requestOobRun()
+    const reply = fake.defer("compress")
+    const run = controller.runOob()
+
+    await controller.connectionChanged(false)
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot())
+    reply.resolve({ ok: false, status: 0, text: "connection reset" })
+    await run
+
+    const state = controller.getState()
+    assert.equal(state.oob.runPending, false)
+    assert.equal(state.oob.result, null)
+    assert.equal(state.oob.failure?.kind, "unknown-outcome")
+    assert.match(state.oob.failure?.message ?? "", /will not retry or resubmit/)
+    const liveCalls = fake.calls.filter(
+        (call) =>
+            call.method === "compress" &&
+            (call.input as { dryRun?: boolean } | undefined)?.dryRun === false,
+    )
+    assert.equal(liveCalls.length, 1)
 })
