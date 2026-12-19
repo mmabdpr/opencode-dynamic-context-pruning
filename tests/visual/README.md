@@ -38,16 +38,39 @@ The driver creates a temporary fixture package that:
   step is observable),
 - opens an isolated workspace and profile.
 
-Then it drives these journeys at 768 and 1128 logical pixels by default:
+Then it drives 16 retained steps across these journeys at 768 and 1128 logical
+pixels (7 `wide-ready-panel` and 9 `chat-switch-no-agent`):
 
-1. `wide-ready-panel` – before / action (Refresh) / after / OOB.
-2. `chat-switch-no-agent` – first session, second (agentless) session, warning
-   and enabled Refresh, then refresh recovery / OOB.
+1. `wide-ready-panel` – before / action (Refresh) / after at 768 and 1128, plus
+   OOB at 768.
+2. `chat-switch-no-agent` – before / action / after / refocus at 768 and 1128,
+   plus OOB at 768, then the extra `oob-banner` frame at 768x1200.
+
+Every `before` step drives the panel scroll back to the top with a real wheel
+gesture and asserts that the DCP header and Context title are visible, so a
+capture never inherits the scroll offset of a previous journey.
 
 The `oob` step scrolls the out-of-band card fully into view at 768 and asserts
 that the entire OOB and Manual cards are visible. For the ready panel it proves
 Manual mode and out-of-band compression are enabled; for the agentless panel it
-proves both are disabled and the missing-agent warning remains visible.
+proves both are disabled and the missing-agent warning remains visible. The
+agentless 768x800 frame scrolls the top banner out of view, so the adjacent
+`chat-switch-no-agent/768/oob-banner.png` capture uses a 768x1200 window and
+asserts that the top `No agent selected` banner, the Manual card, and the OOB
+card all share one frame with the same disabled controls. It is an extra frame,
+not a replacement, crop, or fabricated composite.
+
+## Current and historical evidence sets
+
+The current retained set is the 16-step 768/1128 matrix above plus the labeled
+`oob-banner` frame, captured in the isolated VM. A retained head directory is
+immutable once reviewed; a newer head directory supersedes older ones.
+
+The historical `e0ca142` set under
+`tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/` contains 14
+PNGs from an earlier matrix and the narrow-width limitation probes. It is
+superseded by the 16-step `555b076` set and by the current head; do not cite its
+PNG count as the current matrix.
 
 Real-host screenshots are supported at 768 and 1128 only. The 320 and 480
 matrix points are covered by the Layer A journey driver

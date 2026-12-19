@@ -58,6 +58,7 @@ const LAYER_A_ONLY_WIDTHS = [320, 480]
 const HOST_LIMITATION_EVIDENCE =
     "tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/layer-b/narrow-limitation/REPORT.md"
 const WIDE_WIDTH = 1128
+const AGENTLESS_BANNER_HEIGHT = 1200
 const EPSILON = 0.5
 
 function parseArgs(argv) {
@@ -276,6 +277,13 @@ function requireElement(elements, selector, description = JSON.stringify(selecto
     const element = findElement(elements, selector)
     assert(element, `could not find ${description}`)
     return element
+}
+
+function findInPanel(elements, panel, selector) {
+    return findElement(
+        elements.filter((element) => element.path.startsWith(`${panel.path}/`)),
+        selector,
+    )
 }
 
 function findElementByKeyPrefix(elements, prefix) {
@@ -1191,12 +1199,70 @@ async function scrollCardIntoView(context, sessionID, key) {
     return tree
 }
 
-async function captureOobStep(context, journey, session, width, expectAgentless) {
-    const tree = await scrollCardIntoView(context, session.id, "oob-card")
+/**
+ * Returns the tree after driving the DCP panel back to its scroll origin.
+ *
+ * The panel keeps its scroll offset across journeys and session switches, so a
+ * `before` capture after an `oob` step would otherwise start mid-panel. A real
+ * wheel gesture over the panel mirrors what a user does to scroll back up; the
+ * follow-up assertions prove the header and Context title are actually visible
+ * at the captured offset instead of trusting that the gesture moved the view.
+ */
+async function resetPanelToTop(context, sessionID) {
+    const { inspector } = context
+    let tree = await settleTrust(context, 300)
+    let panel = panelForSession(tree.elements, tree.viewport, sessionID)
+    assert(panel, `no visible panel for ${sessionID} before scrolling to the top`)
+    const point = center(panel.rect)
+    await inspector.request("input", {
+        events: [{ type: "wheel", x: point.x, y: point.y, dx: 0, dy: 100_000, momentum: false }],
+        awaitFrame: true,
+        timeout: 5,
+    })
+    await sleep(250)
+    tree = await readTree(inspector)
+    panel = panelForSession(tree.elements, tree.viewport, sessionID)
+    assert(panel, `no visible panel for ${sessionID} after scrolling to the top`)
+    const refresh = findInPanel(tree.elements, panel, { text: "Refresh" })
+    const contextCard = findInPanel(tree.elements, panel, { key: "context-card" })
+    assert(refresh, "the DCP header Refresh button is not in the panel after scrolling to the top")
+    assert(contextCard, "the Context card is not in the panel after scrolling to the top")
+    assert(
+        rectInside(refresh.rect, panel.rect),
+        `the DCP header is not visible after scrolling to the top ` +
+            `(${JSON.stringify(refresh.rect)} vs ${JSON.stringify(panel.rect)})`,
+    )
+    assert(
+        rectInside(contextCard.rect, panel.rect),
+        `the Context card is not visible after scrolling to the top ` +
+            `(${JSON.stringify(contextCard.rect)} vs ${JSON.stringify(panel.rect)})`,
+    )
+    const contextTitle = findInPanel(tree.elements, panel, { text: "Context" })
+    assert(
+        contextTitle && contextTitle.path.startsWith(`${contextCard.path}/`),
+        "the Context title is not visible after scrolling to the top",
+    )
+    for (const element of tree.elements) {
+        if (parentPath(element.path) !== panel.path || !Array.isArray(element.rect)) continue
+        assert(
+            element.rect[1] >= panel.rect[1] - EPSILON,
+            `the panel is still scrolled down: ${element.key ?? element.path} starts at ` +
+                `${element.rect[1]} above the panel top ${panel.rect[1]}`,
+        )
+    }
+    return tree
+}
+
+async function captureOobStep(context, journey, session, width, expectAgentless, options = {}) {
+    const step = options.step ?? "oob"
+    if (options.height) await resizeWindow(context, width, options.height)
+    let tree = await scrollCardIntoView(context, session.id, "oob-card")
+    if (options.resetToTop) tree = await resetPanelToTop(context, session.id)
     const panel = panelForSession(tree.elements, tree.viewport, session.id)
-    const manual = findElement(tree.elements, { key: "manual-card" })
-    const oob = findElement(tree.elements, { key: "oob-card" })
-    assert(panel && manual && oob, "the Manual and OOB cards are not visible in the panel")
+    assert(panel, `no visible panel for ${session.id} at ${JSON.stringify(tree.viewport)}`)
+    const manual = findInPanel(tree.elements, panel, { key: "manual-card" })
+    const oob = findInPanel(tree.elements, panel, { key: "oob-card" })
+    assert(manual && oob, "the Manual and OOB cards are not visible in the panel")
     assert(
         rectInside(manual.rect, panel.rect),
         `the entire Manual card is not visible (${JSON.stringify(manual.rect)} vs ` +
@@ -1207,16 +1273,26 @@ async function captureOobStep(context, journey, session, width, expectAgentless)
         `the entire OOB card is not visible (${JSON.stringify(oob.rect)} vs ` +
             `${JSON.stringify(panel.rect)})`,
     )
-    const manualSwitch = findElement(tree.elements, { role: "switch", label: "Manual mode" })
-    const instruction = findElement(tree.elements, { key: "oob-instruction" })
-    const timeout = findElement(tree.elements, { key: "oob-timeout" })
-    const preview = findElement(tree.elements, { key: "oob-preview" })
-    const run = findElement(tree.elements, { key: "oob-run" })
+    const manualSwitch = findInPanel(tree.elements, panel, {
+        role: "switch",
+        label: "Manual mode",
+    })
+    const instruction = findInPanel(tree.elements, panel, { key: "oob-instruction" })
+    const timeout = findInPanel(tree.elements, panel, { key: "oob-timeout" })
+    const preview = findInPanel(tree.elements, panel, { key: "oob-preview" })
+    const run = findInPanel(tree.elements, panel, { key: "oob-run" })
     assert(manualSwitch, "the Manual mode switch is missing")
     assert(instruction && timeout && preview && run, "the OOB controls are missing")
-    const warning = findElement(tree.elements, { key: "agent-warning" })
+    const warning = findInPanel(tree.elements, panel, { key: "agent-warning" })
     if (expectAgentless) {
         assert(warning, "the agentless panel lost its missing-agent warning")
+        if (options.requireBanner) {
+            assert(
+                rectInside(warning.rect, panel.rect),
+                `the top missing-agent banner is not fully visible ` +
+                    `(${JSON.stringify(warning.rect)} vs ${JSON.stringify(panel.rect)})`,
+            )
+        }
         for (const [name, control] of [
             ["Manual mode", manualSwitch],
             ["OOB preview", preview],
@@ -1230,15 +1306,45 @@ async function captureOobStep(context, journey, session, width, expectAgentless)
         assert(preview.disabled !== true, "OOB preview must be enabled for an agent session")
         assert(run.disabled === true, "OOB run stays disabled until a preview is confirmed")
     }
-    return captureStep(context, journey, "oob", tree, width, {
+    const capture = await captureStep(context, journey, step, tree, width, {
         entireOobVisible: rectInside(oob.rect, panel.rect),
         entireManualVisible: rectInside(manual.rect, panel.rect),
+        agentWarningVisible: Boolean(warning && rectInside(warning.rect, panel.rect)),
         manualDisabled: manualSwitch.disabled === true,
         oobPreviewDisabled: preview.disabled === true,
         oobRunDisabled: run.disabled === true,
         agentWarning: Boolean(warning),
-        scrolledWith: "scrollIntoView",
+        scrolledWith: options.resetToTop ? "wheel-to-top" : "scrollIntoView",
     })
+    if (options.requireBanner) {
+        const finalPanel = panelForSession(capture.tree.elements, capture.tree.viewport, session.id)
+        assert(finalPanel, `the agentless banner capture lost the visible panel for ${session.id}`)
+        const finalWarning = findInPanel(capture.tree.elements, finalPanel, {
+            key: "agent-warning",
+        })
+        const finalManual = findInPanel(capture.tree.elements, finalPanel, { key: "manual-card" })
+        const finalOob = findInPanel(capture.tree.elements, finalPanel, { key: "oob-card" })
+        assert(
+            finalWarning && finalManual && finalOob,
+            "the agentless banner capture lost the banner, Manual card, or OOB card",
+        )
+        for (const [name, element] of [
+            ["missing-agent banner", finalWarning],
+            ["Manual card", finalManual],
+            ["OOB card", finalOob],
+        ]) {
+            assert(
+                rectInside(element.rect, finalPanel.rect),
+                `the agentless banner capture clips the ${name} ` +
+                    `(${JSON.stringify(element.rect)} vs ${JSON.stringify(finalPanel.rect)})`,
+            )
+        }
+        assert(
+            finalWarning.rect[1] < finalManual.rect[1] && finalManual.rect[1] < finalOob.rect[1],
+            "the agentless banner capture does not stack banner, Manual, and OOB cards",
+        )
+    }
+    return capture
 }
 
 async function activateSession(context, session) {
@@ -1287,10 +1393,10 @@ async function prepareContextSessions(context) {
     context.sessions = { primary, agentless }
 }
 
-async function resizeWindow(context, width) {
+async function resizeWindow(context, width, height = context.height) {
     await context.inspector.request("window.resize", {
         width,
-        height: context.height,
+        height,
         awaitFrame: false,
         timeout: 5,
     })
@@ -1306,11 +1412,12 @@ async function journeyReadyPanel(context, width) {
     await activateSession(context, session)
     await resizeWindow(context, width)
     await ensurePanel(context, session.id)
-    const before = await waitForSessionPanelData(context, session.id)
+    const beforeTree = await waitForSessionPanelData(context, session.id)
     assert(
-        !findElement(before.elements, { key: "agent-warning" }),
+        !findElement(beforeTree.elements, { key: "agent-warning" }),
         "the ready panel belongs to an agent session, not the agentless warning state",
     )
+    const before = await resetPanelToTop(context, session.id)
     const beforeCapture = await captureStep(context, "wide-ready-panel", "before", before, width)
     await click(inspector, beforeCapture.tree.elements, { text: "Refresh" })
     const action = await waitForTreeWithTrust(
@@ -1353,7 +1460,8 @@ async function journeyChatSwitch(context, width) {
     await activateSession(context, primary)
     await resizeWindow(context, width)
     await ensurePanel(context, primary.id)
-    const before = await waitForSessionPanelData(context, primary.id)
+    await waitForSessionPanelData(context, primary.id)
+    const before = await resetPanelToTop(context, primary.id)
     await captureStep(context, "chat-switch-no-agent", "before", before, width)
     await resizeWindow(context, WIDE_WIDTH)
     await openSession(context, agentless)
@@ -1399,6 +1507,13 @@ async function journeyChatSwitch(context, width) {
     await captureStep(context, "chat-switch-no-agent", "refocus", refocus, width)
     if (width === 768) {
         await captureOobStep(context, "chat-switch-no-agent", agentless, width, true)
+        await captureOobStep(context, "chat-switch-no-agent", agentless, width, true, {
+            step: "oob-banner",
+            height: AGENTLESS_BANNER_HEIGHT,
+            resetToTop: true,
+            requireBanner: true,
+        })
+        await resizeWindow(context, width)
     }
 }
 
