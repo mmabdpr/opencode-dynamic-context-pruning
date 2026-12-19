@@ -386,6 +386,7 @@ test("cards, rows, wrapped copy and header text declare containment props", () =
 
     for (const key of ["context-card", "session-stats-card", "manual-card", "oob-card"]) {
         const card = byKey(root, key)
+        assert.equal(card.kind, "col", `${key} stacks its children vertically`)
         assert.equal(card.props.minW, 0, `${key} minW`)
         assert.equal(card.props.shrink, true, `${key} shrink`)
     }

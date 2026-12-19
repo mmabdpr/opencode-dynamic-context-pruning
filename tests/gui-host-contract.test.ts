@@ -396,7 +396,7 @@ function assertProgressBarsLiveInCards(text: string = read("gui/render.ts")): vo
     assert.ok(bars.length > 0, "the panel renders progress bars")
     const functions = functionsIn(source)
     const cardKey = (call: RenderCall): string | undefined => {
-        if (call.factory !== "box") {
+        if (call.factory !== "col") {
             return undefined
         }
         const key = optionalPropValue(call, "key")
@@ -428,12 +428,24 @@ function assertProgressBarsLiveInCards(text: string = read("gui/render.ts")): vo
 }
 
 function assertCardsContainChildren(text: string = read("gui/render.ts")): void {
-    const cards = renderUiCalls(renderSource(text)).filter((call) => {
+    const calls = renderUiCalls(renderSource(text))
+    const cards = calls.filter((call) => {
+        const key = optionalPropValue(call, "key")
+        return (
+            call.factory === "col" && typeof key === "string" && (key as string).endsWith("-card")
+        )
+    })
+    const boxCards = calls.filter((call) => {
         const key = optionalPropValue(call, "key")
         return (
             call.factory === "box" && typeof key === "string" && (key as string).endsWith("-card")
         )
     })
+    assert.equal(
+        boxCards.length,
+        0,
+        "cards must be vertical columns, not row boxes that lay children side by side",
+    )
     assert.ok(cards.length >= 4, "the panel renders its context, stats, manual and OOB cards")
     for (const card of cards) {
         assert.equal(optionalPropValue(card, "w"), "full", "cards span the panel width")
@@ -623,6 +635,12 @@ test("layer C AST guard requires cards and the panel to contain horizontal overf
         () => assertCardsContainChildren(cardMutation),
         /a card child cannot force overflow/,
     )
+    const boxMutation = source.replace(
+        'return ui.col(\n        {\n            key: "context-card",',
+        'return ui.box(\n        {\n            key: "context-card",',
+    )
+    assert.notEqual(boxMutation, source, "the mutation must make a card a row box")
+    assert.throws(() => assertCardsContainChildren(boxMutation), /cards must be vertical columns/)
     const panelMutation = source.replace(
         'key: "dcp-panel",\n            w: "full",\n            h: "full",\n            minW: 0,\n            shrink: true,',
         'key: "dcp-panel",\n            w: "full",\n            h: "full",',

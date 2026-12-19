@@ -222,7 +222,7 @@ function renderContextCard(ui: GuiUi, context: ContextViewModel, narrow: boolean
             }),
         )
     }
-    return ui.box(
+    return ui.col(
         {
             key: "context-card",
             w: "full",
@@ -263,7 +263,7 @@ function renderStatRow(ui: GuiUi, label: string, value: string): GuiChild {
 }
 
 function renderStatsCard(ui: GuiUi, stats: StatsViewModel, narrow: boolean): GuiChild {
-    return ui.box(
+    return ui.col(
         {
             key: "session-stats-card",
             w: "full",
@@ -339,7 +339,7 @@ function renderManualCard(
             }),
         )
     }
-    return ui.box(
+    return ui.col(
         {
             key: "manual-card",
             w: "full",
@@ -570,7 +570,7 @@ function renderOobCard(
     if (oob.result !== null) {
         children.push(renderOobResult(ui, oob.result))
     }
-    return ui.box(
+    return ui.col(
         {
             key: "oob-card",
             w: "full",
