@@ -60,6 +60,7 @@ export const DCP_COUNT_KEYS = [
     "parts",
     "tools",
     "tokens",
+    "afterTokens",
     "characters",
     "dropped",
 ] as const

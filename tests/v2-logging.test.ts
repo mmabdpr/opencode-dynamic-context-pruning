@@ -449,6 +449,35 @@ test("a failing RPC records a fixed internal reason without the raw error", asyn
     }
 })
 
+test("a refused compress RPC records its failure outcome, never completed", async () => {
+    const h = loggingHarness()
+    const logging = loggingRuntime()
+    const cleanup = await setup(h.ctx as never, setupOptions(logging))
+    try {
+        const refuse = h.rpcHandlers.compress as (
+            input: unknown,
+            context: { error: (type: string, message: string, data: unknown) => unknown },
+        ) => Promise<{ type?: string }>
+        const refusal = await refuse(
+            { sessionID: "ses_missing" },
+            { error: (type, message, data) => ({ type, message, data }) },
+        )
+        assert.equal(refusal.type, "runFailed")
+        await flush(logging)
+
+        const completes = logging.sink
+            .records()
+            .filter((record) => record.event === "dcp.rpc.complete")
+        assert.equal(completes.length, 1)
+        assert.equal(completes[0]?.opId, "op-rpc-compress")
+        assert.equal(completes[0]?.outcome, "failed")
+        assert.equal(completes[0]?.reason, "internal")
+        assert.equal(completes[0]?.sessionId, "ses_missing")
+    } finally {
+        await (cleanup as () => void)()
+    }
+})
+
 test("RPC boundaries emit nothing when info is disabled", async () => {
     const h = loggingHarness()
     const events: string[] = []

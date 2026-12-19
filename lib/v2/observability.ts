@@ -97,8 +97,34 @@ export function logRpcComplete(
 }
 
 /**
+ * Map a `compress` RPC handler result onto a non-completed boundary outcome.
+ * Refusals are returned to the host as failure values (`alreadyRunning`,
+ * `permissionDenied`, `runFailed`), so without this they would be recorded as
+ * `dcp.rpc.complete outcome=completed`. A successful envelope has no `type`
+ * and keeps the default completion.
+ */
+export function compressRpcOutcome(result: unknown): OobLogOutcome | undefined {
+    if (typeof result !== "object" || result === null) {
+        return undefined
+    }
+    switch ((result as { type?: unknown }).type) {
+        case "alreadyRunning":
+            return { outcome: "skipped", reason: "conflict" }
+        case "permissionDenied":
+            return { outcome: "skipped", reason: "permission" }
+        case "runFailed":
+            return { outcome: "failed", reason: "internal" }
+        default:
+            return undefined
+    }
+}
+
+/**
  * Observe one RPC method call. The wrapped handler's result and rejection are
- * returned unchanged; only the boundary metadata is recorded.
+ * returned unchanged; only the boundary metadata is recorded. A handler that
+ * reports refusals as returned values (rather than rejections) can pass
+ * `outcomeForResult` so the boundary event reflects the refusal instead of
+ * counting it as a completion.
  */
 export async function observeRpcCall<Result>(
     logger: BoundaryLogger | undefined,
@@ -106,11 +132,20 @@ export async function observeRpcCall<Result>(
     now: () => number,
     run: () => Promise<Result>,
     sessionId?: string,
+    outcomeForResult?: (result: Result) => OobLogOutcome | undefined,
 ): Promise<Result> {
     const startedAt = now()
     try {
         const result = await run()
-        logRpcComplete(logger, method, "completed", elapsedMs(now, startedAt), sessionId)
+        const classified = outcomeForResult?.(result)
+        logRpcComplete(
+            logger,
+            method,
+            classified?.outcome ?? "completed",
+            elapsedMs(now, startedAt),
+            sessionId,
+            classified?.reason,
+        )
         return result
     } catch (error) {
         logRpcComplete(logger, method, "failed", elapsedMs(now, startedAt), sessionId, "internal")
@@ -225,7 +260,7 @@ export async function observeOobRun(
             outcome: mapped.outcome,
             reason: mapped.reason,
             durationMs: elapsedMs(now, startedAt),
-            counts: { tokens: result.after },
+            counts: { afterTokens: result.after },
         })
         return result
     } catch (error) {

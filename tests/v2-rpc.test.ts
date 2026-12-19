@@ -683,7 +683,7 @@ test("a completed compress run logs metadata-only OOB boundaries", async () => {
         outcome: "completed",
         reason: undefined,
         durationMs: 0,
-        counts: { tokens: 40 },
+        counts: { afterTokens: 40 },
     })
     const encoded = JSON.stringify(calls)
     for (const forbidden of [

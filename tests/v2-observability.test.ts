@@ -11,6 +11,7 @@ import {
 import { OobLockedError } from "../lib/compress/oob-lock"
 import {
     RPC_OP_LABELS,
+    compressRpcOutcome,
     elapsedMs,
     logCompressionSkipped,
     logRpcComplete,
@@ -193,6 +194,80 @@ test("observeRpcCall is a silent pass-through when the logger is absent, disable
     )
 })
 
+test("compressRpcOutcome maps returned refusals and leaves success envelopes completed", () => {
+    assert.deepEqual(compressRpcOutcome({ type: "alreadyRunning" }), {
+        outcome: "skipped",
+        reason: "conflict",
+    })
+    assert.deepEqual(compressRpcOutcome({ type: "permissionDenied" }), {
+        outcome: "skipped",
+        reason: "permission",
+    })
+    assert.deepEqual(compressRpcOutcome({ type: "runFailed" }), {
+        outcome: "failed",
+        reason: "internal",
+    })
+    assert.equal(compressRpcOutcome({ type: "unknown-refusal" }), undefined)
+    assert.equal(compressRpcOutcome({ sessionID: SESSION_ID, dryRun: true }), undefined)
+    assert.equal(compressRpcOutcome("completed"), undefined)
+    assert.equal(compressRpcOutcome(null), undefined)
+})
+
+test("observeRpcCall records a returned refusal through its classifier", async () => {
+    const { logger, calls } = recordingLogger()
+    const refusal = { type: "permissionDenied", message: "denied" }
+    const output = await observeRpcCall(
+        logger,
+        "compress",
+        clock([10, 14]),
+        async () => refusal,
+        SESSION_ID,
+        compressRpcOutcome,
+    )
+
+    assert.equal(output, refusal)
+    assert.deepEqual(calls, [
+        {
+            level: "info",
+            event: "dcp.rpc.complete",
+            fields: {
+                opId: "op-rpc-compress",
+                sessionId: SESSION_ID,
+                outcome: "skipped",
+                reason: "permission",
+                durationMs: 4,
+            },
+        },
+    ])
+
+    const success = recordingLogger()
+    const result = { sessionID: SESSION_ID, dryRun: true }
+    assert.equal(
+        await observeRpcCall(
+            success.logger,
+            "compress",
+            clock([20, 25]),
+            async () => result,
+            SESSION_ID,
+            compressRpcOutcome,
+        ),
+        result,
+    )
+    assert.deepEqual(success.calls, [
+        {
+            level: "info",
+            event: "dcp.rpc.complete",
+            fields: {
+                opId: "op-rpc-compress",
+                sessionId: SESSION_ID,
+                outcome: "completed",
+                reason: undefined,
+                durationMs: 5,
+            },
+        },
+    ])
+})
+
 test("logCompressionSkipped emits only the session, skip outcome, and fixed reason", () => {
     const { logger, calls } = recordingLogger()
     logCompressionSkipped(logger, SESSION_ID, "timeout")
@@ -373,7 +448,7 @@ test("observeOobRun brackets a completed run with counts and no content", async 
                 outcome: "completed",
                 reason: undefined,
                 durationMs: 250,
-                counts: { tokens: 45 },
+                counts: { afterTokens: 45 },
             },
         },
     ])
@@ -412,7 +487,7 @@ test("observeOobRun maps each terminal result to the fixed end vocabulary", asyn
             outcome: "failed",
             reason,
             durationMs: 0,
-            counts: { tokens: 45 },
+            counts: { afterTokens: 45 },
         })
     }
 })

@@ -90,6 +90,7 @@ import { getPluginIdentity } from "../plugin-identity"
 import { registerV2CommandHost, type V2CommandHost } from "./command-host"
 import { resolvePluginLogging, type PluginLoggingOptions } from "../logging"
 import {
+    compressRpcOutcome,
     logCompressionSkipped,
     observeCompressionRun,
     observeOobRun,
@@ -2026,6 +2027,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 now,
                 () => compressRpc(input as CompressInput, context.error),
                 sessionID,
+                compressRpcOutcome,
             )
         },
     })
