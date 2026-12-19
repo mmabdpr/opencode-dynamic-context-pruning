@@ -444,7 +444,7 @@ function assertCardsContainChildren(text: string = read("gui/render.ts")): void 
     assert.equal(
         boxCards.length,
         0,
-        "cards must be vertical columns, not row boxes that lay children side by side",
+        "cards must declare ui.col so children stack vertically; a ui.box root does not guarantee a vertical stack",
     )
     assert.ok(cards.length >= 4, "the panel renders its context, stats, manual and OOB cards")
     for (const card of cards) {
@@ -640,7 +640,7 @@ test("layer C AST guard requires cards and the panel to contain horizontal overf
         'return ui.box(\n        {\n            key: "context-card",',
     )
     assert.notEqual(boxMutation, source, "the mutation must make a card a row box")
-    assert.throws(() => assertCardsContainChildren(boxMutation), /cards must be vertical columns/)
+    assert.throws(() => assertCardsContainChildren(boxMutation), /cards must declare ui\.col/)
     const panelMutation = source.replace(
         'key: "dcp-panel",\n            w: "full",\n            h: "full",\n            minW: 0,\n            shrink: true,',
         'key: "dcp-panel",\n            w: "full",\n            h: "full",',

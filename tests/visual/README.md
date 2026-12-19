@@ -38,11 +38,17 @@ The driver creates a temporary fixture package that:
   step is observable),
 - opens an isolated workspace and profile.
 
-Then it drives these journeys at 320, 480, 768, and 1128 logical pixels:
+Then it drives these journeys at 768 and 1128 logical pixels by default:
 
 1. `wide-ready-panel` – before / action (Refresh) / after.
 2. `chat-switch-no-agent` – first session, second (agentless) session, warning
    and enabled Refresh, then refresh recovery.
+
+The full acceptance matrix also includes 320 and 480 logical pixels. Pass
+`--widths 320,480,768,1128` on a host that keeps the plugin panel mounted below 768. OpenCode Desktop 2.6.4 on Linux clamps a requested 320px window to 420px
+and zeroes the side, split, and bottom panel regions in its narrow layout, so
+it cannot produce those two captures. The narrow-mode evidence is recorded in
+`narrow-limitation/`; do not substitute a wider capture for a missing width.
 
 Artifacts are written to:
 

@@ -22,7 +22,9 @@
  *   --plugin <path>        Built plugin package (default: repository root)
  *   --workspace <path>     Session workspace
  *   --artifacts <path>     Artifact directory
- *   --widths <list>        Comma-separated widths (default 320,480,768,1128)
+ *   --widths <list>        Comma-separated widths (default 768,1128; pass
+ *                          320,480 only on a host that keeps the panel mounted
+ *                          below 768 logical pixels)
  *   --height <px>          Window height (default 900)
  *   --service <url>        Desktop service URL (default http://127.0.0.1:49374)
  *   --keep                 Leave OpenCode running
@@ -50,7 +52,7 @@ import { fileURLToPath } from "node:url"
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(scriptDir, "..", "..")
 const DEFAULT_APP = "/Applications/OpenCode.app/Contents/MacOS/OpenCode"
-const DEFAULT_WIDTHS = [320, 480, 768, 1128]
+const DEFAULT_WIDTHS = [768, 1128]
 const WIDE_WIDTH = 1128
 const EPSILON = 0.5
 
@@ -360,7 +362,8 @@ function verticalOverflow(inner, outer, epsilon = EPSILON) {
  * - Every descendant must stay inside the panel's horizontal content box.
  * - Every clipping container under the panel must not horizontally clip a
  *   child; vertical clipping is only allowed inside explicit scroll owners.
- * - The panel's own horizontal scroll extent must be zero.
+ * - Horizontal overflow is measured from descendant bounds. The host tree does
+ *   not expose scroll extents, so there is no separate scrollWidth check.
  */
 export function checkPanelGeometry(tree, options = {}) {
     const elements = flatten(tree)

@@ -112,8 +112,9 @@ export function setupWindow(ctx: WindowContext): WindowRuntime {
         description: "Dynamic context pruning stats and controls",
         render(view, props) {
             // The panel can be mounted without a focus event, and the host
-            // session can arrive after a synthetic activation. Recover on every
-            // render, but keep the same target stable when it already agrees.
+            // session can arrive after a synthetic activation. Recover when the
+            // target changes, or when a synthetic activation is still missing
+            // its agent; never re-activate an already-correct target.
             // Only the host's session for this id may be used: borrowing the
             // routed session would leak another session's agent state.
             const target = `${props.sessionId}\u0000${props.directory}`
