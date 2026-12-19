@@ -318,6 +318,14 @@ function stateSaveFailure(error: unknown): { outcome: LogOutcome; reason?: LogRe
     if (error instanceof PublicationGuardTimeoutError) {
         return { outcome: "failed", reason: "timeout" }
     }
+    // Only a known errno code is treated as a more precise failure class; an
+    // unrecognized error keeps the generic `write_failed` category.
+    if (isErrnoCode(error, "EACCES") || isErrnoCode(error, "EPERM")) {
+        return { outcome: "failed", reason: "permission" }
+    }
+    if (isErrnoCode(error, "EBUSY") || isErrnoCode(error, "EEXIST")) {
+        return { outcome: "failed", reason: "conflict" }
+    }
     return { outcome: "failed", reason: "write_failed" }
 }
 

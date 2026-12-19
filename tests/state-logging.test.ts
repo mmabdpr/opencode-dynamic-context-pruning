@@ -371,6 +371,54 @@ test("a failed in-place save emits write_failed and preserves throwOnError", asy
     assert.equal(JSON.stringify(calls).includes("SECRET_WRITE_FAILURE"), false)
 })
 
+test("a permission save failure maps to failed/permission and keeps rethrowing", async () => {
+    for (const code of ["EACCES", "EPERM"]) {
+        const writeError = Object.assign(new Error(`SECRET_PERMISSION_${code}`), { code })
+        const { io } = memoryIo({ writeError })
+        const { log, calls } = recordingLog()
+
+        await assert.rejects(
+            saveSessionState(sessionState(), logger, undefined, {
+                ...storage({ io, log }),
+                throwOnError: true,
+            }),
+            (error: unknown) => error === writeError,
+        )
+        assert.deepEqual(stateEvents(calls, DCP_EVENTS.stateSave), [
+            {
+                level: "warn",
+                event: "dcp.state.save",
+                fields: { sessionId: SESSION_ID, outcome: "failed", reason: "permission" },
+            },
+        ])
+        assert.equal(JSON.stringify(calls).includes(`SECRET_PERMISSION_${code}`), false)
+    }
+})
+
+test("a busy or existing save target maps to failed/conflict", async () => {
+    for (const code of ["EBUSY", "EEXIST"]) {
+        const writeError = Object.assign(new Error(`SECRET_CONFLICT_${code}`), { code })
+        const { io } = memoryIo({ writeError })
+        const { log, calls } = recordingLog()
+
+        await assert.rejects(
+            saveSessionState(sessionState(), logger, undefined, {
+                ...storage({ io, log }),
+                throwOnError: true,
+            }),
+            (error: unknown) => error === writeError,
+        )
+        assert.deepEqual(stateEvents(calls, DCP_EVENTS.stateSave), [
+            {
+                level: "warn",
+                event: "dcp.state.save",
+                fields: { sessionId: SESSION_ID, outcome: "failed", reason: "conflict" },
+            },
+        ])
+        assert.equal(JSON.stringify(calls).includes(`SECRET_CONFLICT_${code}`), false)
+    }
+})
+
 test("a non-Error save failure is still classified as write_failed", async () => {
     const { io } = memoryIo({ writeError: "raw failure" })
     const { log, calls } = recordingLog()
@@ -704,6 +752,70 @@ test("fork migration skips without a fork, parent record, or parent messages", a
             },
         },
     ])
+})
+
+test("fork migration keeps not_found for a missing parent and unavailable for an unreadable one", async () => {
+    const missing = recordingLog()
+    const skippedMissing = await migrateForkStateForSession(
+        {
+            session: {
+                get: async () => ({ data: { fork: { sessionID: PARENT_ID } } }),
+                messages: async () => ({ data: [message("p1", "user", 1)] }),
+            },
+        },
+        "ses_state_logging_missing_parent",
+        [message("f1", "user", 1)],
+        logger,
+        storage({ io: memoryIo().io, log: missing.log }),
+    )
+    assert.equal(skippedMissing, null)
+    assert.deepEqual(stateEvents(missing.calls, DCP_EVENTS.stateMigrated), [
+        {
+            level: "info",
+            event: "dcp.state.migrated",
+            fields: {
+                sessionId: "ses_state_logging_missing_parent",
+                outcome: "skipped",
+                reason: "not_found",
+            },
+        },
+    ])
+
+    const readError = Object.assign(new Error("SECRET_PARENT_READ_FAILURE"), { code: "EACCES" })
+    const unreadable = recordingLog()
+    const skippedUnreadable = await migrateForkStateForSession(
+        {
+            session: {
+                get: async () => ({ data: { fork: { sessionID: PARENT_ID } } }),
+                messages: async () => ({ data: [message("p1", "user", 1)] }),
+            },
+        },
+        "ses_state_logging_unreadable_parent",
+        [message("f1", "user", 1)],
+        logger,
+        storage({ io: memoryIo({ readError }).io, log: unreadable.log }),
+    )
+    assert.equal(skippedUnreadable, null)
+    assert.deepEqual(stateEvents(unreadable.calls, DCP_EVENTS.stateMigrated), [
+        {
+            level: "info",
+            event: "dcp.state.migrated",
+            fields: {
+                sessionId: "ses_state_logging_unreadable_parent",
+                outcome: "skipped",
+                reason: "unavailable",
+            },
+        },
+    ])
+    // The leaf load still records its own failed read exactly once.
+    assert.deepEqual(stateEvents(unreadable.calls, DCP_EVENTS.stateLoad), [
+        {
+            level: "warn",
+            event: "dcp.state.load",
+            fields: { sessionId: PARENT_ID, outcome: "failed", reason: "internal" },
+        },
+    ])
+    assert.equal(JSON.stringify(unreadable.calls).includes("SECRET_PARENT_READ_FAILURE"), false)
 })
 
 test("fork migration skips when the parent prefix cannot be reconstructed", async () => {
