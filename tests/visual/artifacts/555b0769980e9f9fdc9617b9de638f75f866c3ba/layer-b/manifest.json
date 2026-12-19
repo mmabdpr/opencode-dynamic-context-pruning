@@ -1,0 +1,999 @@
+{
+  "head": "555b0769980e9f9fdc9617b9de638f75f866c3ba",
+  "app": "/home/mm/opencode-app/squashfs-root/usr/bin/opencode",
+  "plugin": "/home/mm/t0130-src4",
+  "profile": "/tmp/dcp-e2e-home-36234",
+  "service": "http://127.0.0.1:49374",
+  "vm": "Parallels Desktop fedora-kde",
+  "os": "Fedora Linux 44 KDE Plasma aarch64 kernel 7.2.15",
+  "desktop": "OpenCode Desktop 2.6.4 (opencode-rune 2.6.4 stable) Linux ARM64 AppImage",
+  "command": [
+    "--app",
+    "/home/mm/opencode-app/squashfs-root/usr/bin/opencode",
+    "--plugin",
+    "/home/mm/t0130-src4",
+    "--artifacts",
+    "/home/mm/t0130-artifacts/555b076/layer-b",
+    "--widths",
+    "768,1128",
+    "--height",
+    "800",
+    "--keep"
+  ],
+  "startedAt": "2026-12-19T07:50:58.453Z",
+  "finishedAt": "2026-12-19T07:51:47.771Z",
+  "widths": [
+    768,
+    1128
+  ],
+  "realHostWidths": [
+    768,
+    1128
+  ],
+  "layerAOnlyWidths": [
+    320,
+    480
+  ],
+  "hostLimitation": "tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/layer-b/narrow-limitation/REPORT.md",
+  "amendedAcceptance": "Real-host screenshots cover 768/1128; 320/480 are covered by Layer A only.",
+  "sessions": {
+    "primary": {
+      "id": "ses_d72b7a310ffeALHTerLfDo0dCz",
+      "title": "DCP primary e2e 36234",
+      "location": "/tmp/dcp-e2e-home-36234/Documents/Default Project",
+      "agent": "build"
+    },
+    "agentless": {
+      "id": "ses_d72b7479bffet3jU0e9bKDVwct",
+      "title": "DCP agentless e2e 36234"
+    }
+  },
+  "steps": [
+    {
+      "journey": "wide-ready-panel",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "before",
+      "png": "wide-ready-panel/768/before.png",
+      "tree": "wide-ready-panel/768/before.tree.json",
+      "panel": [
+        450.81,
+        93,
+        309.19,
+        699
+      ],
+      "viewport": [
+        768,
+        800
+      ],
+      "snap": {
+        "frame": 365,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666688957-768-before.png",
+        "width": 310,
+        "height": 699,
+        "scale": 1,
+        "bytes": 43915
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7a310ffeALHTerLfDo0dCz/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "role": "group",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "wide-ready-panel",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "action",
+      "png": "wide-ready-panel/768/action.png",
+      "tree": "wide-ready-panel/768/action.tree.json",
+      "panel": [
+        450.81,
+        93,
+        309.19,
+        699
+      ],
+      "viewport": [
+        768,
+        800
+      ],
+      "snap": {
+        "frame": 370,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666689438-768-action.png",
+        "width": 310,
+        "height": 699,
+        "scale": 1,
+        "bytes": 43752
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7a310ffeALHTerLfDo0dCz/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "role": "group",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "wide-ready-panel",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "after",
+      "png": "wide-ready-panel/768/after.png",
+      "tree": "wide-ready-panel/768/after.tree.json",
+      "panel": [
+        450.81,
+        93,
+        309.19,
+        699
+      ],
+      "viewport": [
+        768,
+        800
+      ],
+      "snap": {
+        "frame": 373,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666689928-768-after.png",
+        "width": 310,
+        "height": 699,
+        "scale": 1,
+        "bytes": 43949
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7a310ffeALHTerLfDo0dCz/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "role": "group",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "wide-ready-panel",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "oob",
+      "png": "wide-ready-panel/768/oob.png",
+      "tree": "wide-ready-panel/768/oob.tree.json",
+      "panel": [
+        450.81,
+        93,
+        309.19,
+        699
+      ],
+      "viewport": [
+        768,
+        800
+      ],
+      "snap": {
+        "frame": 377,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666690789-768-oob.png",
+        "width": 310,
+        "height": 699,
+        "scale": 1,
+        "bytes": 45711
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7a310ffeALHTerLfDo0dCz/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "role": "group",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      },
+      "assertions": {
+        "entireOobVisible": true,
+        "entireManualVisible": true,
+        "manualDisabled": false,
+        "oobPreviewDisabled": false,
+        "oobRunDisabled": true,
+        "agentWarning": false,
+        "scrolledWith": "scrollIntoView"
+      }
+    },
+    {
+      "journey": "chat-switch-no-agent",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "before",
+      "png": "chat-switch-no-agent/768/before.png",
+      "tree": "chat-switch-no-agent/768/before.tree.json",
+      "panel": [
+        450.81,
+        93,
+        309.19,
+        699
+      ],
+      "viewport": [
+        768,
+        800
+      ],
+      "snap": {
+        "frame": 384,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666692571-768-before.png",
+        "width": 310,
+        "height": 699,
+        "scale": 1,
+        "bytes": 46577
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7a310ffeALHTerLfDo0dCz/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "role": "group",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "chat-switch-no-agent",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "action",
+      "png": "chat-switch-no-agent/768/action.png",
+      "tree": "chat-switch-no-agent/768/action.tree.json",
+      "panel": [
+        450.81,
+        93,
+        309.19,
+        699
+      ],
+      "viewport": [
+        768,
+        800
+      ],
+      "snap": {
+        "frame": 436,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666695685-768-action.png",
+        "width": 310,
+        "height": 699,
+        "scale": 1,
+        "bytes": 45252
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7479bffet3jU0e9bKDVwct/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "role": "group",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "chat-switch-no-agent",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "after",
+      "png": "chat-switch-no-agent/768/after.png",
+      "tree": "chat-switch-no-agent/768/after.tree.json",
+      "panel": [
+        450.81,
+        93,
+        309.19,
+        699
+      ],
+      "viewport": [
+        768,
+        800
+      ],
+      "snap": {
+        "frame": 441,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666696171-768-after.png",
+        "width": 310,
+        "height": 699,
+        "scale": 1,
+        "bytes": 45252
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7479bffet3jU0e9bKDVwct/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "role": "group",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "chat-switch-no-agent",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "refocus",
+      "png": "chat-switch-no-agent/768/refocus.png",
+      "tree": "chat-switch-no-agent/768/refocus.tree.json",
+      "panel": [
+        450.81,
+        93,
+        309.19,
+        699
+      ],
+      "viewport": [
+        768,
+        800
+      ],
+      "snap": {
+        "frame": 445,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666696656-768-refocus.png",
+        "width": 310,
+        "height": 699,
+        "scale": 1,
+        "bytes": 45104
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7479bffet3jU0e9bKDVwct/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "role": "group",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "chat-switch-no-agent",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "oob",
+      "png": "chat-switch-no-agent/768/oob.png",
+      "tree": "chat-switch-no-agent/768/oob.tree.json",
+      "panel": [
+        450.81,
+        93,
+        309.19,
+        699
+      ],
+      "viewport": [
+        768,
+        800
+      ],
+      "snap": {
+        "frame": 449,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666697515-768-oob.png",
+        "width": 310,
+        "height": 699,
+        "scale": 1,
+        "bytes": 47353
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7479bffet3jU0e9bKDVwct/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "role": "group",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      },
+      "assertions": {
+        "entireOobVisible": true,
+        "entireManualVisible": true,
+        "manualDisabled": true,
+        "oobPreviewDisabled": true,
+        "oobRunDisabled": true,
+        "agentWarning": true,
+        "scrolledWith": "scrollIntoView"
+      }
+    },
+    {
+      "journey": "wide-ready-panel",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "before",
+      "png": "wide-ready-panel/1128/before.png",
+      "tree": "wide-ready-panel/1128/before.tree.json",
+      "panel": [
+        466,
+        93,
+        654,
+        699
+      ],
+      "viewport": [
+        1128,
+        800
+      ],
+      "snap": {
+        "frame": 499,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666700852-1128-before.png",
+        "width": 654,
+        "height": 699,
+        "scale": 1,
+        "bytes": 58264
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7a310ffeALHTerLfDo0dCz/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "role": "group",
+          "rect": [
+            466,
+            93,
+            654,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "wide-ready-panel",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "action",
+      "png": "wide-ready-panel/1128/action.png",
+      "tree": "wide-ready-panel/1128/action.tree.json",
+      "panel": [
+        466,
+        93,
+        654,
+        699
+      ],
+      "viewport": [
+        1128,
+        800
+      ],
+      "snap": {
+        "frame": 523,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666701352-1128-action.png",
+        "width": 654,
+        "height": 699,
+        "scale": 1,
+        "bytes": 58136
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7a310ffeALHTerLfDo0dCz/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "role": "group",
+          "rect": [
+            466,
+            93,
+            654,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "wide-ready-panel",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "after",
+      "png": "wide-ready-panel/1128/after.png",
+      "tree": "wide-ready-panel/1128/after.tree.json",
+      "panel": [
+        466,
+        93,
+        654,
+        699
+      ],
+      "viewport": [
+        1128,
+        800
+      ],
+      "snap": {
+        "frame": 525,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666701841-1128-after.png",
+        "width": 654,
+        "height": 699,
+        "scale": 1,
+        "bytes": 58295
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7a310ffeALHTerLfDo0dCz/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "role": "group",
+          "rect": [
+            466,
+            93,
+            654,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "chat-switch-no-agent",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "before",
+      "png": "chat-switch-no-agent/1128/before.png",
+      "tree": "chat-switch-no-agent/1128/before.tree.json",
+      "panel": [
+        466,
+        93,
+        654,
+        699
+      ],
+      "viewport": [
+        1128,
+        800
+      ],
+      "snap": {
+        "frame": 530,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666703625-1128-before.png",
+        "width": 654,
+        "height": 699,
+        "scale": 1,
+        "bytes": 58264
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7a310ffeALHTerLfDo0dCz/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "role": "group",
+          "rect": [
+            466,
+            93,
+            654,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7a310ffeALHTerLfDo0dCz:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "chat-switch-no-agent",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "action",
+      "png": "chat-switch-no-agent/1128/action.png",
+      "tree": "chat-switch-no-agent/1128/action.tree.json",
+      "panel": [
+        466,
+        93,
+        654,
+        699
+      ],
+      "viewport": [
+        1128,
+        800
+      ],
+      "snap": {
+        "frame": 579,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666706733-1128-action.png",
+        "width": 654,
+        "height": 699,
+        "scale": 1,
+        "bytes": 58198
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7479bffet3jU0e9bKDVwct/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "role": "group",
+          "rect": [
+            466,
+            93,
+            654,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "chat-switch-no-agent",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "after",
+      "png": "chat-switch-no-agent/1128/after.png",
+      "tree": "chat-switch-no-agent/1128/after.tree.json",
+      "panel": [
+        466,
+        93,
+        654,
+        699
+      ],
+      "viewport": [
+        1128,
+        800
+      ],
+      "snap": {
+        "frame": 584,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666707230-1128-after.png",
+        "width": 654,
+        "height": 699,
+        "scale": 1,
+        "bytes": 58198
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7479bffet3jU0e9bKDVwct/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "role": "group",
+          "rect": [
+            466,
+            93,
+            654,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    },
+    {
+      "journey": "chat-switch-no-agent",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "refocus",
+      "png": "chat-switch-no-agent/1128/refocus.png",
+      "tree": "chat-switch-no-agent/1128/refocus.tree.json",
+      "panel": [
+        466,
+        93,
+        654,
+        699
+      ],
+      "viewport": [
+        1128,
+        800
+      ],
+      "snap": {
+        "frame": 588,
+        "window": "window-d72b7a761ffexvGfRBb8U322Dn",
+        "path": "/tmp/dcp-e2e-snap-36234-1797666707729-1128-refocus.png",
+        "width": 654,
+        "height": 699,
+        "scale": 1,
+        "bytes": 58111
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d72b7479bffet3jU0e9bKDVwct/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "role": "group",
+          "rect": [
+            466,
+            93,
+            654,
+            699
+          ],
+          "opacity": 1,
+          "layerOpacity": 1,
+          "scale": 1,
+          "blur": 0,
+          "backdropBlur": 0,
+          "radius": 0,
+          "focusable": false,
+          "focused": false,
+          "focusVisible": false,
+          "inert": false,
+          "loopPhase": null,
+          "fill": "#ffffffff",
+          "key": "js:dcp:panel:main:ses_d72b7479bffet3jU0e9bKDVwct:",
+          "baseline": 125,
+          "clips": true
+        },
+        "failures": []
+      }
+    }
+  ]
+}
