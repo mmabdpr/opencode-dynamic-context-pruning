@@ -63,7 +63,21 @@ export interface ServerResponseLike<T> {
 export interface RpcOptionsLike {
     server?: string
     directory?: string
+    /** Request timeout in seconds, clamped by the host to 1..300. */
+    timeout?: number
 }
+
+/** The host bounds `RpcAsync` requests to 300 seconds. */
+export const RPC_MAX_TIMEOUT_SECONDS = 300
+
+/**
+ * A GUI-initiated out-of-band run is capped at 240 seconds so the live request
+ * stays inside the `RpcAsync` bound; longer runs belong to the CLI/tool paths.
+ */
+export const COMPRESS_MAX_TIMEOUT_SECONDS = 240
+
+export const COMPRESS_PLAN_TIMEOUT_MESSAGE =
+    "The compression plan's timeout is outside the GUI's 1–240 second limit. Preview again with a valid timeout; nothing was started."
 
 export interface RpcServerLike {
     IsLive(): boolean
@@ -96,6 +110,279 @@ export const RPC_MESSAGES = {
     fetch: "Couldn't reach DCP",
     invalid: "DCP returned an invalid response.",
 } as const
+
+export type CompressPermission = "ask" | "allow" | "deny"
+export type CompressStopReason = "completed" | "timeout" | "budget" | "no-progress" | "failed"
+
+/** The resolved plan a `dcp.compress` dry run returns. */
+export interface CompressPlanPayload {
+    sessionID: string
+    instruction: string
+    timeoutMinutes: number
+    permission: CompressPermission
+    before: number
+}
+
+/** The direct `dcp.compress` response. Broadcast events are advisory and unused here. */
+export interface CompressResultPayload {
+    sessionID: string
+    dryRun: boolean
+    plan?: CompressPlanPayload
+    stopped?: CompressStopReason
+    chunks?: number
+    rounds?: number
+    before?: number
+    after?: number
+    blocks?: number
+    blocksBefore?: number
+    runId?: string
+    childSessionID?: string
+}
+
+export interface CompressRequestPayload {
+    sessionID: string
+    instruction?: string
+    timeoutMinutes: number
+    dryRun: boolean
+}
+
+export type CompressFailureKind =
+    | RpcFailureKind
+    | "permission-denied"
+    | "already-running"
+    | "run-failed"
+
+export interface CompressFailure {
+    ok: false
+    kind: CompressFailureKind
+    message: string
+    /** True once the request was handed to the host transport. */
+    sent: boolean
+}
+
+export type CompressResult<T> = { ok: true; data: T } | CompressFailure
+
+export const COMPRESS_ERROR_MESSAGES = {
+    "permission-denied": "Out-of-band compression requires permission allow for this session.",
+    "already-running": "Another out-of-band compression is already running for this session.",
+    "run-failed": "The out-of-band compression run failed.",
+} as const
+
+type CompressTypedFailureKind = keyof typeof COMPRESS_ERROR_MESSAGES
+
+const COMPRESS_ERROR_TYPES: Readonly<Record<string, CompressTypedFailureKind>> = {
+    permissionDenied: "permission-denied",
+    alreadyRunning: "already-running",
+    runFailed: "run-failed",
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isFiniteNumber(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value)
+}
+
+function isPermission(value: unknown): value is CompressPermission {
+    return value === "ask" || value === "allow" || value === "deny"
+}
+
+function isStopReason(value: unknown): value is CompressStopReason {
+    return (
+        value === "completed" ||
+        value === "timeout" ||
+        value === "budget" ||
+        value === "no-progress" ||
+        value === "failed"
+    )
+}
+
+/** True when a plan timeout, in minutes, resolves to the GUI's 1..240 second bound. */
+export function isCompressTimeoutInRange(timeoutMinutes: number): boolean {
+    return (
+        isFiniteNumber(timeoutMinutes) &&
+        timeoutMinutes >= 1 / 60 &&
+        timeoutMinutes <= COMPRESS_MAX_TIMEOUT_SECONDS / 60
+    )
+}
+
+/** Validate the dry-run plan before the panel trusts it. */
+export function isCompressPlan(value: unknown): value is CompressPlanPayload {
+    return (
+        isRecord(value) &&
+        typeof value.sessionID === "string" &&
+        typeof value.instruction === "string" &&
+        isFiniteNumber(value.timeoutMinutes) &&
+        isCompressTimeoutInRange(value.timeoutMinutes) &&
+        isPermission(value.permission) &&
+        isFiniteNumber(value.before)
+    )
+}
+
+/** Validate a live result before the panel reports before/after numbers. */
+export function isCompressResult(value: unknown): value is CompressResultPayload {
+    if (!isRecord(value)) {
+        return false
+    }
+    if (typeof value.sessionID !== "string" || typeof value.dryRun !== "boolean") {
+        return false
+    }
+    if (value.dryRun) {
+        return isCompressPlan(value.plan)
+    }
+    if (
+        !isStopReason(value.stopped) ||
+        !isFiniteNumber(value.before) ||
+        !isFiniteNumber(value.after)
+    ) {
+        return false
+    }
+    if (value.chunks !== undefined && !isFiniteNumber(value.chunks)) {
+        return false
+    }
+    if (value.rounds !== undefined && !isFiniteNumber(value.rounds)) {
+        return false
+    }
+    return true
+}
+
+function parseJson(text: string | undefined): unknown {
+    if (text === undefined || text.length === 0) {
+        return null
+    }
+    try {
+        return JSON.parse(text)
+    } catch {
+        return null
+    }
+}
+
+/** A dry-run plan whose timeout alone is outside the GUI bound, for a distinct error. */
+function outOfRangePlanTimeout(value: unknown): boolean {
+    if (!isRecord(value) || value.dryRun !== true || !isRecord(value.plan)) {
+        return false
+    }
+    return (
+        isFiniteNumber(value.plan.timeoutMinutes) &&
+        !isCompressTimeoutInRange(value.plan.timeoutMinutes)
+    )
+}
+
+/**
+ * A typed RPC failure is a `Failure` body: `{ type, message, data }`. The direct
+ * response is authoritative; never infer a failure type from HTTP status alone.
+ */
+function readCompressFailureKind(
+    response: ServerResponseLike<unknown>,
+): CompressTypedFailureKind | null {
+    for (const candidate of [response.json, parseJson(response.text)]) {
+        if (!isRecord(candidate) || typeof candidate.type !== "string") {
+            continue
+        }
+        const kind = COMPRESS_ERROR_TYPES[candidate.type]
+        if (kind !== undefined) {
+            return kind
+        }
+    }
+    return null
+}
+
+function compressFailure(
+    kind: CompressFailureKind,
+    message: string,
+    sent: boolean,
+): CompressFailure {
+    return { ok: false, kind, message, sent }
+}
+
+async function invokeCompress(
+    server: RpcServerLike,
+    target: GuiTarget,
+    input: CompressRequestPayload,
+): Promise<CompressResult<CompressResultPayload>> {
+    if (!server.IsLive()) {
+        return compressFailure("offline", RPC_MESSAGES.offline, false)
+    }
+
+    let response: ServerResponseLike<unknown>
+    try {
+        response = await server.RpcAsync("dcp", "compress", input, {
+            server: target.server,
+            directory: target.directory,
+            timeout: RPC_MAX_TIMEOUT_SECONDS,
+        })
+    } catch {
+        return compressFailure("fetch", RPC_MESSAGES.fetch, true)
+    }
+
+    if (response.status === 0) {
+        return compressFailure("offline", RPC_MESSAGES.offline, true)
+    }
+
+    if (!response.ok) {
+        if (response.status === 404) {
+            return compressFailure("unavailable", RPC_MESSAGES.unavailable, true)
+        }
+        const typed = readCompressFailureKind(response)
+        if (typed !== null) {
+            return compressFailure(typed, COMPRESS_ERROR_MESSAGES[typed], true)
+        }
+        return compressFailure("response", httpFailureMessage(response.status), true)
+    }
+
+    if (!isCompressResult(response.json)) {
+        if (outOfRangePlanTimeout(response.json)) {
+            return compressFailure("invalid", COMPRESS_PLAN_TIMEOUT_MESSAGE, true)
+        }
+        return compressFailure("invalid", RPC_MESSAGES.invalid, true)
+    }
+    return { ok: true, data: response.json }
+}
+
+export function compressRequest(
+    sessionID: string,
+    instruction: string,
+    timeoutMinutes: number,
+    dryRun: boolean,
+): CompressRequestPayload {
+    const trimmed = instruction.trim()
+    return {
+        sessionID,
+        ...(trimmed.length > 0 ? { instruction } : {}),
+        timeoutMinutes,
+        dryRun,
+    }
+}
+
+export function requestCompressDryRun(
+    server: RpcServerLike,
+    target: GuiTarget,
+    instruction: string,
+    timeoutMinutes: number,
+): Promise<CompressResult<CompressResultPayload>> {
+    return invokeCompress(
+        server,
+        target,
+        compressRequest(target.sessionId, instruction, timeoutMinutes, true),
+    )
+}
+
+export function requestCompressRun(
+    server: RpcServerLike,
+    target: GuiTarget,
+    instruction: string,
+    timeoutMinutes: number,
+): Promise<CompressResult<CompressResultPayload>> {
+    if (!isCompressTimeoutInRange(timeoutMinutes)) {
+        return Promise.resolve(compressFailure("invalid", COMPRESS_PLAN_TIMEOUT_MESSAGE, false))
+    }
+    return invokeCompress(
+        server,
+        target,
+        compressRequest(target.sessionId, instruction, timeoutMinutes, false),
+    )
+}
 
 type DcpMethod = "status" | "snapshot" | "manual"
 

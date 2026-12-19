@@ -5,6 +5,7 @@ import {
     buildContextModel,
     buildManualModel,
     buildNotice,
+    buildOobViewModel,
     buildPanelViewModel,
     buildStatsModel,
     COMPRESSION_UNAVAILABLE_TEXT,
@@ -33,9 +34,11 @@ import {
     VERIFY_FAILED_TEXT,
     canMutateManual,
     canRefreshPanel,
+    oobGateFor,
 } from "../gui/model.ts"
 import type { PanelState } from "../gui/model.ts"
 import type { DcpContext, DcpSnapshot, DcpStatus, GuiTarget } from "../gui/rpc.ts"
+import type { OobPreview, OobState } from "../gui/oob.ts"
 import { RPC_MESSAGES } from "../gui/rpc.ts"
 
 const target: GuiTarget = {
@@ -584,4 +587,235 @@ test("buildPanelViewModel covers body states and guards", () => {
         ).body,
         { kind: "message", tone: "danger", text: "DCP request failed (HTTP 500)." },
     )
+})
+
+function oobFixture(overrides: Partial<OobState> = {}): OobState {
+    return { ...createInitialState().oob, ...overrides }
+}
+
+function previewFixture(overrides: Partial<OobPreview> = {}): OobPreview {
+    return {
+        instruction: "Keep the API notes",
+        timeoutMinutes: 4,
+        permission: "allow",
+        before: 12000,
+        ...overrides,
+    }
+}
+
+test("oobGateFor reflects readiness, snapshot eligibility and known blocks", () => {
+    assert.deepEqual(oobGateFor(readyState()), {
+        ready: true,
+        hasTarget: true,
+        hasSnapshot: true,
+        agentMissing: false,
+        refreshing: false,
+        stale: false,
+        canCompress: true,
+        blockedReason: null,
+    })
+    assert.deepEqual(oobGateFor(stateFixture()), {
+        ready: false,
+        hasTarget: false,
+        hasSnapshot: false,
+        agentMissing: false,
+        refreshing: false,
+        stale: false,
+        canCompress: false,
+        blockedReason: null,
+    })
+    const blocked = oobGateFor(
+        readyState({
+            snapshot: snapshotFixture({ canCompress: false, blockedReason: "waiting" }),
+            stale: true,
+        }),
+    )
+    assert.equal(blocked.canCompress, false)
+    assert.equal(blocked.blockedReason, "waiting")
+    assert.equal(blocked.stale, true)
+})
+
+test("buildOobViewModel defaults to an available, non-running card", () => {
+    const view = buildOobViewModel(readyState())
+    assert.deepEqual(view, {
+        blockedText: null,
+        inputsDisabled: false,
+        inputError: null,
+        canPreview: true,
+        previewPending: false,
+        preview: null,
+        previewFailure: null,
+        canRequestRun: false,
+        confirmPending: false,
+        canRun: false,
+        runPending: false,
+        failure: null,
+        result: null,
+    })
+})
+
+test("buildOobViewModel describes preview permission, timeout and projected context", () => {
+    const allow = buildOobViewModel(readyState({ oob: oobFixture({ preview: previewFixture() }) }))
+    assert.deepEqual(allow.preview, {
+        instruction: "Keep the API notes",
+        timeout: "4m 0s",
+        permission: "allow",
+        permissionText: "Permission: allow — this panel can start a run after confirmation.",
+        before: "~12,000",
+    })
+    assert.equal(allow.canRequestRun, true)
+    assert.equal(allow.canRun, false)
+
+    const ask = buildOobViewModel(
+        readyState({ oob: oobFixture({ preview: previewFixture({ permission: "ask" }) }) }),
+    )
+    assert.equal(ask.canRequestRun, false)
+    assert.equal(
+        ask.preview?.permissionText,
+        'Permission: ask — out-of-band runs need "allow"; this panel will not prompt or override it.',
+    )
+
+    const deny = buildOobViewModel(
+        readyState({ oob: oobFixture({ preview: previewFixture({ permission: "deny" }) }) }),
+    )
+    assert.equal(deny.canRequestRun, false)
+    assert.equal(
+        deny.preview?.permissionText,
+        "Permission: deny — out-of-band runs cannot start for this session.",
+    )
+})
+
+test("buildOobViewModel exposes explicit confirm, pending and blocked states", () => {
+    const confirm = buildOobViewModel(
+        readyState({ oob: oobFixture({ preview: previewFixture(), confirmPending: true }) }),
+    )
+    assert.equal(confirm.confirmPending, true)
+    assert.equal(confirm.canRequestRun, false)
+    assert.equal(confirm.canRun, true)
+
+    const previewing = buildOobViewModel(readyState({ oob: oobFixture({ previewPending: true }) }))
+    assert.equal(previewing.inputsDisabled, true)
+    assert.equal(previewing.canPreview, false)
+
+    const running = buildOobViewModel(
+        readyState({ oob: oobFixture({ preview: previewFixture(), runPending: true }) }),
+    )
+    assert.equal(running.inputsDisabled, true)
+    assert.equal(running.canPreview, false)
+    assert.equal(running.canRun, false)
+
+    const invalid = buildOobViewModel(
+        readyState({ oob: oobFixture({ inputError: "Enter 1 to 240." }) }),
+    )
+    assert.equal(invalid.inputError, "Enter 1 to 240.")
+
+    const blocked = buildOobViewModel(
+        readyState({
+            snapshot: snapshotFixture({ canCompress: false, blockedReason: "waiting for input" }),
+        }),
+    )
+    assert.equal(
+        blocked.blockedText,
+        "Out-of-band compression is unavailable for this session: waiting for input",
+    )
+    assert.equal(blocked.inputsDisabled, true)
+})
+
+test("buildOobViewModel maps failure kinds to warning and danger tones", () => {
+    const denied = buildOobViewModel(
+        readyState({
+            oob: oobFixture({
+                failure: {
+                    kind: "permission-denied",
+                    message: "Permission denied.",
+                },
+            }),
+        }),
+    )
+    assert.deepEqual(denied.failure, {
+        kind: "permission-denied",
+        message: "Permission denied.",
+        tone: "danger",
+    })
+
+    const running = buildOobViewModel(
+        readyState({
+            oob: oobFixture({
+                failure: {
+                    kind: "already-running",
+                    message: "Another run holds the lock.",
+                },
+            }),
+        }),
+    )
+    assert.equal(running.failure?.tone, "warning")
+
+    const unknown = buildOobViewModel(
+        readyState({
+            oob: oobFixture({
+                previewFailure: { kind: "unknown-outcome", message: "Outcome unknown." },
+            }),
+        }),
+    )
+    assert.equal(unknown.previewFailure?.tone, "warning")
+})
+
+test("buildOobViewModel reports before, after, delta and only returned rounds and chunks", () => {
+    const completed = buildOobViewModel(
+        readyState({
+            oob: oobFixture({
+                result: {
+                    stopped: "completed",
+                    before: 12000,
+                    after: 8000,
+                    chunks: 2,
+                    rounds: 1,
+                },
+            }),
+        }),
+    )
+    assert.deepEqual(completed.result, {
+        stopText: "Completed",
+        tone: "success",
+        before: "~12,000",
+        after: "~8,000",
+        delta: "−4,000 tokens",
+        rounds: "1",
+        chunks: "2",
+    })
+
+    const increased = buildOobViewModel(
+        readyState({
+            oob: oobFixture({
+                result: {
+                    stopped: "timeout",
+                    before: 8000,
+                    after: 8500,
+                    chunks: null,
+                    rounds: null,
+                },
+            }),
+        }),
+    )
+    assert.equal(increased.result?.delta, "+500 tokens")
+    assert.equal(increased.result?.rounds, null)
+    assert.equal(increased.result?.chunks, null)
+    assert.equal(increased.result?.tone, "warning")
+    assert.equal(increased.result?.stopText, "Stopped at the time limit (partial result)")
+
+    const failed = buildOobViewModel(
+        readyState({
+            oob: oobFixture({
+                result: {
+                    stopped: "failed",
+                    before: 10,
+                    after: 10,
+                    chunks: 0,
+                    rounds: 0,
+                },
+            }),
+        }),
+    )
+    assert.equal(failed.result?.tone, "danger")
+    assert.equal(failed.result?.delta, "−0 tokens")
 })

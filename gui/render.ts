@@ -2,14 +2,22 @@ import type {
     ContextBarViewModel,
     ContextViewModel,
     ManualViewModel,
+    OobResultViewModel,
+    OobViewModel,
     PanelMessageViewModel,
     PanelViewModel,
     StatsViewModel,
 } from "./model"
+import { MAX_OOB_TIMEOUT_SECONDS } from "./oob"
 
 export type GuiProps = Record<string, unknown>
 export type GuiNode = unknown
 export type GuiChild = unknown
+
+/** The host editor object `ui.field` needs. The renderer never reads its text. */
+export interface GuiEditor {
+    Text(): string
+}
 
 export interface GuiUi {
     col(props: GuiProps, children?: GuiChild[]): GuiNode
@@ -19,6 +27,7 @@ export interface GuiUi {
     badge(props: GuiProps): GuiNode
     button(props: GuiProps): GuiNode
     switch(props: GuiProps): GuiNode
+    field(props: GuiProps): GuiNode
     progressBar(props: GuiProps): GuiNode
     collapsible(props: GuiProps, children?: GuiChild[]): GuiNode
 }
@@ -26,7 +35,16 @@ export interface GuiUi {
 export interface PanelActions {
     refresh(): unknown
     setManualMode(enabled: boolean): unknown
+    previewOob(): unknown
+    requestOobRun(): unknown
+    cancelOobConfirm(): unknown
+    runOob(): unknown
     setAllTimeOpen(open: boolean): unknown
+}
+
+export interface PanelEditors {
+    instruction: GuiEditor
+    timeout: GuiEditor
 }
 
 /** The payload `ui.switch` sends on `onChange` (contract 1.22 `UiEvent`). */
@@ -242,6 +260,210 @@ function renderManualCard(
     )
 }
 
+function oobResultColor(tone: OobResultViewModel["tone"]): string {
+    if (tone === "success") {
+        return "status-success"
+    }
+    return tone === "danger" ? "status-danger" : "status-warning"
+}
+
+function renderOobResult(ui: GuiUi, result: OobResultViewModel): GuiChild {
+    const children: GuiChild[] = [
+        ui.text("Last out-of-band result", { size: 12, weight: "bold", color: "text-strong" }),
+        ui.text(result.stopText, {
+            size: 11,
+            color: oobResultColor(result.tone),
+            wrap: true,
+            label: "Stop reason",
+        }),
+        renderStatRow(ui, "Context before", result.before),
+        renderStatRow(ui, "Context after", result.after),
+        renderStatRow(ui, "Token delta", result.delta),
+    ]
+    if (result.rounds !== null) {
+        children.push(renderStatRow(ui, "Rounds", result.rounds))
+    }
+    if (result.chunks !== null) {
+        children.push(renderStatRow(ui, "Chunks", result.chunks))
+    }
+    children.push(
+        ui.text("The context snapshot is refreshed separately after a run.", {
+            size: 11,
+            color: "text-weak",
+            wrap: true,
+        }),
+    )
+    return ui.col({ key: "oob-result", w: "full", gap: 4 }, children)
+}
+
+function renderOobCard(
+    ui: GuiUi,
+    oob: OobViewModel,
+    actions: PanelActions,
+    editors: PanelEditors,
+    narrow: boolean,
+): GuiChild {
+    const children: GuiChild[] = [
+        ui.text("Compress out of band", { size: 14, weight: "bold", color: "text-strong" }),
+        ui.text(
+            "Runs inside the DCP plugin process. This panel sends at most a 240-second run, never queues or retries, and cannot cancel a run once it starts. The host's own compaction action is separate.",
+            { size: 11, color: "text-weak", wrap: true },
+        ),
+    ]
+    if (oob.blockedText !== null) {
+        children.push(ui.text(oob.blockedText, { size: 11, color: "status-warning", wrap: true }))
+    }
+    children.push(
+        ui.field({
+            key: "oob-instruction",
+            editor: editors.instruction,
+            label: "Instruction (optional)",
+            placeholder: "Instruction for the compression agent",
+            disabled: oob.inputsDisabled,
+        }),
+        ui.field({
+            key: "oob-timeout",
+            editor: editors.timeout,
+            label: `Timeout in seconds (1–${MAX_OOB_TIMEOUT_SECONDS})`,
+            disabled: oob.inputsDisabled,
+            invalid: oob.inputError !== null,
+        }),
+    )
+    if (oob.inputError !== null) {
+        children.push(ui.text(oob.inputError, { size: 11, color: "status-danger", wrap: true }))
+    }
+    const buttons: GuiChild[] = [
+        ui.button({
+            key: "oob-preview",
+            text: "Preview",
+            variant: "neutral",
+            size: "small",
+            disabled: !oob.canPreview,
+            onPress: () => {
+                void actions.previewOob()
+            },
+        }),
+    ]
+    if (oob.confirmPending) {
+        buttons.push(
+            ui.button({
+                key: "oob-confirm-back",
+                text: "Back",
+                variant: "ghost",
+                size: "small",
+                onPress: () => {
+                    actions.cancelOobConfirm()
+                },
+            }),
+            ui.button({
+                key: "oob-confirm",
+                text: "Confirm run",
+                variant: "danger",
+                size: "small",
+                disabled: !oob.canRun,
+                onPress: () => {
+                    void actions.runOob()
+                },
+            }),
+        )
+    } else {
+        buttons.push(
+            ui.button({
+                key: "oob-run",
+                text: "Run compression",
+                variant: "primary",
+                size: "small",
+                disabled: !oob.canRequestRun,
+                onPress: () => {
+                    actions.requestOobRun()
+                },
+            }),
+        )
+    }
+    children.push(ui.row({ w: "full", gap: 8, align: "center", wrap: true }, buttons))
+    if (oob.previewPending) {
+        children.push(ui.text("Resolving the compression plan…", { size: 11, color: "text-muted" }))
+    }
+    if (oob.preview !== null) {
+        children.push(
+            ui.col({ key: "oob-preview-details", w: "full", gap: 4 }, [
+                ui.text("Preview only — nothing has run yet.", {
+                    size: 11,
+                    color: "text-weak",
+                    wrap: true,
+                }),
+                ui.text(`Resolved instruction: ${oob.preview.instruction}`, {
+                    size: 11,
+                    color: "text-base",
+                    wrap: true,
+                }),
+                ui.text(`Timeout: ${oob.preview.timeout}`, {
+                    size: 11,
+                    color: "text-base",
+                }),
+                ui.text(`Projected context before: ${oob.preview.before}`, {
+                    size: 11,
+                    color: "text-base",
+                }),
+                ui.text(oob.preview.permissionText, {
+                    size: 11,
+                    color: oob.preview.permission === "allow" ? "text-weak" : "status-warning",
+                    wrap: true,
+                }),
+            ]),
+        )
+    }
+    if (oob.previewFailure !== null) {
+        children.push(
+            ui.text(oob.previewFailure.message, {
+                size: 11,
+                color: oob.previewFailure.tone === "warning" ? "status-warning" : "status-danger",
+                wrap: true,
+            }),
+        )
+    }
+    if (oob.runPending) {
+        children.push(
+            ui.progressBar({
+                key: "oob-progress",
+                indeterminate: true,
+                tone: "accent",
+                height: 6,
+                label: "Out-of-band compression running",
+            }),
+            ui.text(
+                "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run.",
+                { size: 11, color: "text-weak", wrap: true },
+            ),
+        )
+    }
+    if (oob.failure !== null) {
+        children.push(
+            ui.text(oob.failure.message, {
+                size: 11,
+                color: oob.failure.tone === "warning" ? "status-warning" : "status-danger",
+                wrap: true,
+            }),
+        )
+    }
+    if (oob.result !== null) {
+        children.push(renderOobResult(ui, oob.result))
+    }
+    return ui.box(
+        {
+            key: "oob-card",
+            w: "full",
+            pad: narrow ? 8 : 12,
+            gap: 8,
+            fill: "surface-1",
+            border: "border-base",
+            borderWidth: 1,
+            radius: 6,
+        },
+        children,
+    )
+}
+
 function renderAllTime(
     ui: GuiUi,
     allTime: StatsViewModel["allTime"],
@@ -326,6 +548,7 @@ function renderDataBody(
     body: Extract<PanelViewModel["body"], { kind: "data" }>,
     view: PanelViewModel,
     actions: PanelActions,
+    editors: PanelEditors,
     narrow: boolean,
 ): GuiChild[] {
     const children: GuiChild[] = []
@@ -347,6 +570,7 @@ function renderDataBody(
     children.push(renderContextCard(ui, body.context, narrow))
     children.push(renderStatsCard(ui, body.stats, narrow))
     children.push(renderManualCard(ui, body.manual, actions, narrow))
+    children.push(renderOobCard(ui, body.oob, actions, editors, narrow))
     children.push(renderAllTime(ui, body.stats.allTime, view.allTimeOpen, actions, narrow))
     return children
 }
@@ -355,6 +579,7 @@ export function renderPanel(
     ui: GuiUi,
     view: PanelViewModel,
     actions: PanelActions,
+    editors: PanelEditors,
     width: number,
 ): GuiNode {
     const narrow = width < 280
@@ -373,7 +598,7 @@ export function renderPanel(
             children.push(renderMessage(ui, view.body, narrow, "panel-message"))
             break
         case "data":
-            children.push(...renderDataBody(ui, view.body, view, actions, narrow))
+            children.push(...renderDataBody(ui, view.body, view, actions, editors, narrow))
             break
     }
     return ui.col(

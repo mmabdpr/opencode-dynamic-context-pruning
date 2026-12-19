@@ -43,6 +43,7 @@ function createFakeUi(): { ui: unknown; nodes: TestNode[] } {
         badge: (props: Record<string, unknown>) => make("badge", props, props.text),
         button: (props: Record<string, unknown>) => make("button", props, props.text),
         switch: (props: Record<string, unknown>) => make("switch", props),
+        field: (props: Record<string, unknown>) => make("field", props),
         progressBar: (props: Record<string, unknown>) => make("progressBar", props),
         collapsible: (props: Record<string, unknown>, children: TestNode[] = []) =>
             make("collapsible", props, undefined, children),
@@ -264,6 +265,18 @@ function createFixture(): {
     layout: { openCalls: string[]; toggleCalls: string[] }
     system: { now: number; calls: number }
     updates: ReturnType<typeof createSignal<[]>>
+    editors: {
+        instruction: {
+            Text: () => string
+            Changed: { Connect: (callback: (text: string) => void) => unknown }
+            SetText: (text: string) => void
+        }
+        timeout: {
+            Text: () => string
+            Changed: { Connect: (callback: (text: string) => void) => unknown }
+            SetText: (text: string) => void
+        }
+    }
     serviceCalls: string[]
     render: (
         sessionId?: string,
@@ -375,12 +388,29 @@ function createFixture(): {
             },
         },
     }
+    const editorFor = (initial: string) => {
+        const changed = createSignal<[string]>()
+        let text = initial
+        return {
+            Text: () => text,
+            Changed: changed.signal,
+            SetText: (next: string) => {
+                text = next
+                changed.signal.Fire(next)
+            },
+        }
+    }
+    const editors = {
+        instruction: editorFor(""),
+        timeout: editorFor("240"),
+    }
     const ctx = {
         GetService: (name: string) => {
             serviceCalls.push(name)
             return (services as Record<string, unknown>)[name]
         },
         CreateSignal: () => updates.signal,
+        CreateEditor: (initial = "") => (initial === "240" ? editors.timeout : editors.instruction),
         AddPanel: (spec: CapturedPanel) => {
             panelSpecs.push(spec)
             return {}
@@ -444,6 +474,7 @@ function createFixture(): {
         layout: state.layout,
         system: state.system,
         updates,
+        editors,
         serviceCalls,
         render,
     }
@@ -732,4 +763,198 @@ test("rendered actions refresh, toggle manual mode after verification and toggle
     const afterToggle = fixture.render("ses_act", "/work/a")
     assert.equal(findKind(afterToggle.node, "collapsible")[0]?.props.open, true)
     assert.ok(findKey(afterToggle.node, "all-time"))
+})
+
+test("editor inputs drive preview, confirm and a bounded out-of-band run", async () => {
+    const fixture = createFixture()
+    fixture.setup()
+    const session: TestSession = {
+        id: "ses_oob",
+        serverId: "srv-a",
+        directory: "/work/oob",
+        agent: "build",
+    }
+    fixture.sessions.getResult = session
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.panel().onFocus({
+        sessionId: "ses_oob",
+        directory: "/work/oob",
+        width: 320,
+        height: 600,
+    })
+    await flush()
+
+    const firesBeforeTyping = fixture.updates.fires()
+    fixture.editors.instruction.SetText("  keep notes  ")
+    fixture.editors.timeout.SetText("120")
+    assert.ok(fixture.updates.fires() > firesBeforeTyping)
+
+    const fields = findKind(fixture.render("ses_oob", "/work/oob").node, "field")
+    assert.equal(fields.length, 2)
+    assert.strictEqual(fields[0]?.props.editor, fixture.editors.instruction)
+    assert.strictEqual(fields[1]?.props.editor, fixture.editors.timeout)
+
+    fixture.server.queue("compress", {
+        ok: true,
+        status: 200,
+        json: {
+            sessionID: "ses_oob",
+            dryRun: true,
+            plan: {
+                sessionID: "ses_oob",
+                instruction: "keep notes",
+                timeoutMinutes: 2,
+                permission: "allow",
+                before: 12000,
+            },
+        },
+    })
+    const beforePreview = fixture.render("ses_oob", "/work/oob")
+    ;(findKey(beforePreview.node, "oob-preview")?.props.onPress as () => void)()
+    await flush()
+
+    const compressCalls = fixture.server.calls.filter((call) => call.method === "compress")
+    assert.equal(compressCalls.length, 1)
+    assert.deepEqual(compressCalls[0]?.input, {
+        sessionID: "ses_oob",
+        instruction: "keep notes",
+        timeoutMinutes: 2,
+        dryRun: true,
+    })
+
+    const previewed = fixture.render("ses_oob", "/work/oob")
+    const previewTexts = texts(previewed.node)
+    assert.ok(previewTexts.includes("Resolved instruction: keep notes"))
+    assert.ok(previewTexts.includes("Timeout: 2m 0s"))
+    assert.ok(previewTexts.includes("Projected context before: ~12,000"))
+    ;(findKey(previewed.node, "oob-run")?.props.onPress as () => void)()
+    const confirming = fixture.render("ses_oob", "/work/oob")
+    assert.equal(findKey(confirming.node, "oob-confirm")?.props.text, "Confirm run")
+    ;(findKey(confirming.node, "oob-confirm-back")?.props.onPress as () => void)()
+    const backed = fixture.render("ses_oob", "/work/oob")
+    assert.equal(findKey(backed.node, "oob-confirm") === undefined, true)
+    ;(findKey(backed.node, "oob-run")?.props.onPress as () => void)()
+    fixture.server.queue("compress", {
+        ok: true,
+        status: 200,
+        json: {
+            sessionID: "ses_oob",
+            dryRun: false,
+            stopped: "completed",
+            chunks: 2,
+            rounds: 1,
+            before: 12000,
+            after: 8000,
+        },
+    })
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    ;(
+        findKey(fixture.render("ses_oob", "/work/oob").node, "oob-confirm")?.props
+            .onPress as () => void
+    )()
+    await flush()
+
+    const runCalls = fixture.server.calls.filter((call) => call.method === "compress")
+    assert.deepEqual(runCalls.at(-1)?.input, {
+        sessionID: "ses_oob",
+        instruction: "keep notes",
+        timeoutMinutes: 2,
+        dryRun: false,
+    })
+    assert.deepEqual(
+        fixture.server.calls.slice(-2).map((call) => call.method),
+        ["status", "snapshot"],
+    )
+    const done = texts(fixture.render("ses_oob", "/work/oob").node)
+    assert.ok(done.includes("Last out-of-band result"))
+    assert.ok(done.includes("Completed"))
+    assert.ok(done.includes("−4,000 tokens"))
+})
+
+test("switching targets keeps the visible editors and controller inputs in sync", async () => {
+    const fixture = createFixture()
+    fixture.setup()
+    const first: TestSession = {
+        id: "ses_one",
+        serverId: "srv-a",
+        directory: "/work/one",
+        agent: "build",
+    }
+    fixture.sessions.getResult = first
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.panel().onFocus({
+        sessionId: "ses_one",
+        directory: "/work/one",
+        width: 320,
+        height: 600,
+    })
+    await flush()
+
+    fixture.editors.instruction.SetText("  displayed instruction  ")
+    fixture.editors.timeout.SetText("90")
+
+    const second: TestSession = {
+        id: "ses_two",
+        serverId: "srv-b",
+        directory: "/work/two",
+        agent: "build",
+    }
+    fixture.sessions.getResult = second
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.panel().onFocus({
+        sessionId: "ses_two",
+        directory: "/work/two",
+        width: 320,
+        height: 600,
+    })
+    await flush()
+
+    fixture.server.queue("compress", {
+        ok: true,
+        status: 200,
+        json: {
+            sessionID: "ses_two",
+            dryRun: true,
+            plan: {
+                sessionID: "ses_two",
+                instruction: "displayed instruction",
+                timeoutMinutes: 1.5,
+                permission: "allow",
+                before: 12000,
+            },
+        },
+    })
+    const view = fixture.render("ses_two", "/work/two")
+    ;(findKey(view.node, "oob-preview")?.props.onPress as () => void)()
+    await flush()
+
+    assert.deepEqual(
+        fixture.server.calls.filter((call) => call.method === "compress").at(-1)?.input,
+        {
+            sessionID: "ses_two",
+            instruction: "displayed instruction",
+            timeoutMinutes: 1.5,
+            dryRun: true,
+        },
+    )
 })

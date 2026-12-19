@@ -24,6 +24,8 @@ interface UiLibrary {
     button(props: UiButtonProps): UiNode
     /** The app's own switch. */
     switch(props: UiSwitchProps): UiNode
+    /** The app's own text field. */
+    field(props: UiFieldProps): UiNode
     /** A themed linear progress track. */
     progressBar(props: UiProgressBarProps): UiNode
     /** An expandable disclosure section. */
