@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { rpc } from "../lib/v2/rpc.ts"
+import { statusSecondary } from "../gui/model.ts"
 import {
     compressRequest,
     COMPRESS_ERROR_MESSAGES,
@@ -11,6 +12,8 @@ import {
     isCompressPlan,
     isCompressResult,
     isCompressTimeoutInRange,
+    isDcpSnapshot,
+    isDcpStatus,
     requestCompressDryRun,
     requestCompressRun,
     RPC_MAX_TIMEOUT_SECONDS,
@@ -257,6 +260,135 @@ test("an ok response without a valid output envelope maps to the invalid failure
     }
 })
 
+test("status and snapshot payloads must type every field the model reads", async () => {
+    const invalid = { ok: false, kind: "invalid", message: RPC_MESSAGES.invalid }
+
+    const wrongEnabled = fakeServer({
+        ok: true,
+        status: 200,
+        json: { output: { ...statusFixture(), enabled: "yes" } },
+    })
+    assert.deepEqual(await fetchStatus(wrongEnabled, target), invalid)
+
+    const statusWithExtras = { ...statusFixture(), extra: { nested: true } }
+    const extraStatus = fakeServer({ ok: true, status: 200, json: { output: statusWithExtras } })
+    assert.deepEqual(await fetchStatus(extraStatus, target), {
+        ok: true,
+        data: statusWithExtras,
+    })
+
+    const wrongManual = fakeServer({
+        ok: true,
+        status: 200,
+        json: { output: { ...snapshotFixture(), manualMode: "false" } },
+    })
+    assert.deepEqual(await fetchSnapshot(wrongManual, target), invalid)
+
+    const wrongContext = fakeServer({
+        ok: true,
+        status: 200,
+        json: {
+            output: {
+                ...snapshotFixture(),
+                context: { ...snapshotFixture().context, total: "999" },
+            },
+        },
+    })
+    assert.deepEqual(await fetchSnapshot(wrongContext, target), invalid)
+
+    const snapshotWithExtras = { ...snapshotFixture(), extra: 1 }
+    const extraSnapshot = fakeServer({
+        ok: true,
+        status: 200,
+        json: { output: snapshotWithExtras },
+    })
+    assert.deepEqual(await fetchSnapshot(extraSnapshot, target), {
+        ok: true,
+        data: snapshotWithExtras,
+    })
+})
+
+test("missing or wrong-typed status metadata keeps the stable header fallback", async () => {
+    const versionOnlyPayload = { enabled: true, version: "4.0.0" }
+    const versionOnly = await fetchStatus(
+        fakeServer({ ok: true, status: 200, json: { output: versionOnlyPayload } }),
+        target,
+    )
+    assert.deepEqual(versionOnly, { ok: true, data: versionOnlyPayload })
+    assert.equal(statusSecondary(versionOnly.ok ? versionOnly.data : null), "v4.0.0")
+
+    const barePayload = { enabled: true }
+    const bare = await fetchStatus(
+        fakeServer({ ok: true, status: 200, json: { output: barePayload } }),
+        target,
+    )
+    assert.deepEqual(bare, { ok: true, data: barePayload })
+    assert.equal(statusSecondary(bare.ok ? bare.data : null), "DCP")
+
+    for (const commit of [null, "", 4187]) {
+        const payload = { enabled: true, version: "4.0.0", commit }
+        const result = await fetchStatus(
+            fakeServer({ ok: true, status: 200, json: { output: payload } }),
+            target,
+        )
+        assert.deepEqual(result, { ok: true, data: payload })
+        assert.equal(statusSecondary(result.ok ? result.data : null), "v4.0.0")
+    }
+
+    for (const version of [null, "", 4]) {
+        const payload = { enabled: true, version, commit: "4f87ac8" }
+        const result = await fetchStatus(
+            fakeServer({ ok: true, status: 200, json: { output: payload } }),
+            target,
+        )
+        assert.deepEqual(result, { ok: true, data: payload })
+        assert.equal(statusSecondary(result.ok ? result.data : null), "DCP")
+    }
+})
+
+test("isDcpStatus requires enabled while isDcpSnapshot rejects wrong-typed fields", () => {
+    assert.equal(isDcpStatus(statusFixture()), true)
+    assert.equal(isDcpStatus({ ...statusFixture(), extra: true }), true)
+    assert.equal(isDcpStatus(null), false)
+    assert.equal(isDcpStatus({ version: "4.0.0", commit: "4f87ac8" }), false)
+    assert.equal(isDcpStatus({ ...statusFixture(), enabled: "yes" }), false)
+    assert.equal(isDcpStatus({ enabled: true }), true)
+    assert.equal(isDcpStatus({ ...statusFixture(), version: 4 }), true)
+    assert.equal(isDcpStatus({ ...statusFixture(), commit: null }), true)
+
+    const snapshot = snapshotFixture()
+    assert.equal(isDcpSnapshot(snapshot), true)
+    assert.equal(isDcpSnapshot({ ...snapshot, blockedReason: "awaiting user decision" }), true)
+    assert.equal(isDcpSnapshot({ ...snapshot, extra: { nested: true } }), true)
+    assert.equal(isDcpSnapshot(null), false)
+    assert.equal(isDcpSnapshot({ ...snapshot, manualMode: "false" }), false)
+    assert.equal(isDcpSnapshot({ ...snapshot, canCompress: 1 }), false)
+    assert.equal(isDcpSnapshot({ ...snapshot, blockedReason: 7 }), false)
+
+    for (const context of [
+        null,
+        { ...snapshot.context, system: "100" },
+        { ...snapshot.context, liveTotal: Number.NaN },
+        { ...snapshot.context, systemKnown: "true" },
+        { ...snapshot.context, reportedFresh: 1 },
+    ]) {
+        assert.equal(isDcpSnapshot({ ...snapshot, context }), false)
+    }
+
+    for (const stats of [
+        null,
+        { ...snapshot.stats, sessionTokens: "1" },
+        { ...snapshot.stats, allTime: null },
+        { ...snapshot.stats, allTime: { ...snapshot.stats.allTime, totalTokens: "1" } },
+        {
+            ...snapshot.stats,
+            allTime: { ...snapshot.stats.allTime, sessionCount: Number.POSITIVE_INFINITY },
+        },
+    ]) {
+        assert.equal(isDcpSnapshot({ ...snapshot, stats }), false)
+    }
+})
+
 function planFixture(overrides: Partial<CompressPlanPayload> = {}): CompressPlanPayload {
     return {
         sessionID: target.sessionId,
@@ -440,6 +572,32 @@ test("typed compress failures also map from a JSON text body", async () => {
     const result = await requestCompressDryRun(server, target, "", 4)
 
     assert.deepEqual(result, {
+        ok: false,
+        kind: "already-running",
+        message: COMPRESS_ERROR_MESSAGES["already-running"],
+        sent: true,
+    })
+})
+
+test("typed compress failures are also read from a wrapped output body", async () => {
+    const wrappedJson = fakeServer({
+        ok: false,
+        status: 409,
+        json: { output: { type: "permissionDenied", message: "raw" } },
+    })
+    assert.deepEqual(await requestCompressRun(wrappedJson, target, "", 4), {
+        ok: false,
+        kind: "permission-denied",
+        message: COMPRESS_ERROR_MESSAGES["permission-denied"],
+        sent: true,
+    })
+
+    const wrappedText = fakeServer({
+        ok: false,
+        status: 400,
+        text: '{"output":{"type":"alreadyRunning"}}',
+    })
+    assert.deepEqual(await requestCompressDryRun(wrappedText, target, "", 4), {
         ok: false,
         kind: "already-running",
         message: COMPRESS_ERROR_MESSAGES["already-running"],
