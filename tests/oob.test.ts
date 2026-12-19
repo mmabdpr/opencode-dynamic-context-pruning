@@ -1143,6 +1143,13 @@ test("a stalled prompt is bounded by the wall clock and releases the lock", asyn
         sessionID,
         directory: "/tmp/project",
         instruction: "compress",
+        // Freeze the monotonic clock over the pre-round budget checks and put
+        // the absolute deadline inside the first round. The surviving prompt
+        // is bounded only by the round's own deadline timer, so a loaded CI
+        // runner can no longer expire the budget before round 1 starts
+        // (which reported zero rounds and zero prompts).
+        deadlineAt: 20,
+        now: () => 0,
         timeoutMs: 20,
         lock: scriptedLock(
             async () => true,

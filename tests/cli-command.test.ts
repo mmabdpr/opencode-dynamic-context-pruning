@@ -18,6 +18,7 @@ import { fetchSession, loadTarget } from "../cli/target"
 import type { LogClock, LoggingRuntime, StructuredLogger } from "../lib/logging"
 import {
     createLoggerHarness,
+    fixedClock,
     flushMicrotasks,
     manualScheduler,
     mutableClock,
@@ -1277,13 +1278,26 @@ test("CLI logging never changes help, version, JSON, or RPC output and exit code
         ["--json", "ses_1", "--instruction", "top secret"],
         ["--verbose", "ses_1"],
     ]
+    // `elapsedMs` is the only wall-clock field in the CLI output. Both runs
+    // share one injected clock so the result JSON can still be compared
+    // byte-for-byte; without the shared clock a real-clock tick can land
+    // between the two runs and differ by a millisecond.
+    const clock = fixedClock()
+    const loggingOffConfig = () => config({ logging: { ...config().logging, level: "off" } })
     for (const argv of cases) {
-        const plain = makeDeps()
-        const logged = fakeCliLogging()
+        // The plain run keeps a logging config in `deps` only to share the
+        // injected clock; its policy is off, so the runtime must never start.
+        const plainLogging = fakeCliLogging({ clock })
+        const plain = makeDeps({
+            logging: plainLogging.logging,
+            loadConfig: async () => loggingOffConfig(),
+        })
+        const logged = fakeCliLogging({ clock })
         const instrumented = makeDeps({ logging: logged.logging })
         const expectedCode = await cli.runCli(argv, plain.deps)
         const actualCode = await cli.runCli(argv, instrumented.deps)
         assert.equal(actualCode, expectedCode, argv.join(" "))
+        assert.equal(plainLogging.policies.length, 0, argv.join(" "))
         assert.deepEqual(instrumented.out, plain.out, argv.join(" "))
         assert.deepEqual(instrumented.err, plain.err, argv.join(" "))
     }
