@@ -2,6 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import {
     AGENT_REQUIRED_TEXT,
+    AGENT_WARNING_TEXT,
     buildContextModel,
     buildManualModel,
     buildNotice,
@@ -169,7 +170,7 @@ test("canMutateManual requires a ready snapshot without pending work or stalenes
 test("canRefreshPanel requires a target and allows refresh through state changes", () => {
     assert.equal(canRefreshPanel(readyState()), true)
     assert.equal(canRefreshPanel(readyState({ target: null })), false)
-    assert.equal(canRefreshPanel(readyState({ agentMissing: true })), false)
+    assert.equal(canRefreshPanel(readyState({ agentMissing: true })), true)
     assert.equal(canRefreshPanel(readyState({ refreshing: true })), false)
     assert.equal(canRefreshPanel(readyState({ manualPending: true })), false)
 })
@@ -225,6 +226,28 @@ test("statusSecondary includes a short commit when present", () => {
     assert.equal(statusSecondary(undefined), null)
     assert.equal(statusSecondary(rawStatus()), "v4.0.0 · 4f87ac8")
     assert.equal(statusSecondary({ version: "4.0.0", commit: "" }), "v4.0.0")
+    assert.equal(
+        statusSecondary(rawStatus({ commit: "4f87ac8123456789abcdef0123456789abcdef01" })),
+        "v4.0.0 · 4f87ac8",
+    )
+    assert.equal(statusSecondary(rawStatus({ commit: " 4F87AC8 " })), "v4.0.0 · 4F87AC8")
+})
+
+test("statusSecondary treats an unknown or non-hash commit as absent", () => {
+    for (const commit of [
+        "unknown",
+        "UNKNOWN",
+        "n/a",
+        "abc123",
+        "4f87ac",
+        "4f87ac8-not-a-hash",
+        "zzzzzzz",
+        "4f87ac8123456789abcdef0123456789abcdef012",
+    ]) {
+        assert.equal(statusSecondary(rawStatus({ commit })), "v4.0.0", `commit ${commit}`)
+    }
+    assert.equal(statusSecondary({ version: "4.0.0", commit: null }), "v4.0.0")
+    assert.equal(statusSecondary({ version: "4.0.0", commit: "unknown" }), "v4.0.0")
 })
 
 test("statusSecondary omits missing, null, empty and non-string commits", () => {
@@ -554,6 +577,21 @@ test("buildPanelViewModel covers body states and guards", () => {
         ).body,
         { kind: "message", tone: "neutral", text: AGENT_REQUIRED_TEXT },
     )
+    const agentlessReady = buildPanelViewModel(readyState({ agentMissing: true }))
+    assert.equal(agentlessReady.body.kind, "data")
+    assert.equal(agentlessReady.agentWarning, AGENT_WARNING_TEXT)
+    assert.equal(agentlessReady.canRefresh, true)
+    assert.equal(agentlessReady.header.badge?.text, "DCP available")
+    if (agentlessReady.body.kind === "data") {
+        assert.equal(agentlessReady.body.manual.disabled, true)
+        assert.equal(agentlessReady.body.oob.inputsDisabled, true)
+        assert.equal(agentlessReady.body.oob.canPreview, false)
+        assert.equal(
+            agentlessReady.body.oob.blockedText,
+            "Select an agent to compress out of band.",
+        )
+    }
+    assert.equal(buildPanelViewModel(readyState()).agentWarning, null)
     assert.deepEqual(
         buildPanelViewModel(stateFixture({ phase: "idle", target: null, agentMissing: true })).body,
         { kind: "message", tone: "neutral", text: IDLE_TEXT },

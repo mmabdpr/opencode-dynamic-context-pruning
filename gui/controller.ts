@@ -219,7 +219,7 @@ export function createController(deps: ControllerDependencies): PanelController 
     }
 
     function refresh(): Promise<void> {
-        if (state.target === null || state.agentMissing) {
+        if (state.target === null) {
             return Promise.resolve()
         }
         if (state.manualPending) {
@@ -238,29 +238,22 @@ export function createController(deps: ControllerDependencies): PanelController 
     }
 
     function activate(activation: Activation | null): Promise<void> {
-        if (activation === null || activation.agentMissing) {
+        if (activation === null) {
             cancelActiveRun()
             pendingRun = null
             inputRevision += 1
-            if (activation === null) {
-                current = null
-                state = { ...createInitialState(state.generation + 1), phase: "no-session" }
-            } else {
-                current = { target: activation.target, server: activation.server }
-                state = {
-                    ...createInitialState(state.generation + 1),
-                    target: activation.target,
-                    agentMissing: true,
-                }
-            }
+            current = null
+            state = { ...createInitialState(state.generation + 1), phase: "no-session" }
             notify()
             return Promise.resolve()
         }
         current = { target: activation.target, server: activation.server }
         if (sameTarget(state.target, activation.target)) {
-            if (state.agentMissing) {
-                state = { ...state, agentMissing: false }
-            }
+            // A focused or re-routed panel re-reads its data. A session that is
+            // still an agent-less draft may leave Manual/OOB unavailable, but
+            // status and snapshot only need the session id, so its stats stay
+            // visible and Refresh stays available.
+            state = { ...state, agentMissing: activation.agentMissing }
             return refresh()
         }
         cancelActiveRun()
@@ -269,6 +262,7 @@ export function createController(deps: ControllerDependencies): PanelController 
         state = {
             ...createInitialState(state.generation + 1),
             target: activation.target,
+            agentMissing: activation.agentMissing,
         }
         return refresh()
     }
@@ -543,12 +537,12 @@ export function createController(deps: ControllerDependencies): PanelController 
 
     function connectionChanged(connected: boolean): Promise<void> {
         if (connected) {
-            if (state.target === null || state.agentMissing) {
+            if (state.target === null) {
                 return Promise.resolve()
             }
             return refresh()
         }
-        if (state.target === null || state.agentMissing) {
+        if (state.target === null) {
             return Promise.resolve()
         }
         cancelActiveRun()

@@ -4,6 +4,7 @@ import { registerHooks } from "node:module"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { DcpSnapshot } from "../gui/rpc.ts"
+import { AGENT_WARNING_TEXT } from "../gui/model.ts"
 
 interface TestSession {
     id: string
@@ -504,7 +505,7 @@ test("defineWindow registers panel and command descriptions with host services",
     assert.deepEqual(fixture.layout.toggleCalls, [])
 })
 
-test("panel onFocus resolves the session from Get, falls back to Routed, and loads stats", async () => {
+test("panel onFocus resolves the session from Get without borrowing the routed session", async () => {
     const fixture = createFixture()
     fixture.setup()
     const session: TestSession = {
@@ -533,7 +534,7 @@ test("panel onFocus resolves the session from Get, falls back to Routed, and loa
     })
     await flush()
     assert.deepEqual(fixture.sessions.getCalls, ["ses_abc"])
-    assert.equal(fixture.sessions.routedCalls, 0)
+    assert.ok(fixture.sessions.routedCalls > 0)
     assert.equal(fixture.server.calls.length, 2)
     assert.deepEqual(fixture.server.calls[0], {
         rpcId: "dcp",
@@ -553,19 +554,20 @@ test("panel onFocus resolves the session from Get, falls back to Routed, and loa
     assert.ok(ready.version !== idle.version)
     assert.equal(ready.key, "dcp-panel")
 
-    const fallback: TestSession = {
+    const routedElsewhere: TestSession = {
         id: "ses_routed",
         serverId: "srv-r",
         directory: "/work/r",
         agent: "build",
     }
     fixture.sessions.getResult = null
-    fixture.sessions.routedResult = fallback
+    fixture.sessions.routedResult = routedElsewhere
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { output: { enabled: false, version: "4.0.0", commit: "4f87ac8" } },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     fixture.panel().onFocus({
         sessionId: "ses_missing",
         directory: "/work/missing",
@@ -573,27 +575,162 @@ test("panel onFocus resolves the session from Get, falls back to Routed, and loa
         height: 600,
     })
     await flush()
-    assert.equal(fixture.sessions.routedCalls, 1)
+    assert.ok(fixture.sessions.routedCalls > 0, "the panel checks the routed session")
+    assert.equal(
+        (fixture.server.calls[2]?.options as { server?: string } | undefined)?.server,
+        "local",
+        "a panel never borrows another session",
+    )
+    assert.ok(fixture.sessions.getCalls.includes("ses_missing"))
     assert.deepEqual(fixture.server.calls[2], {
         rpcId: "dcp",
         method: "status",
         input: {},
-        options: { server: "srv-r", directory: "/work/r" },
+        options: { server: "local", directory: "/work/missing" },
     })
-    const disabled = fixture.render("ses_missing", "/work/missing")
-    assert.ok(texts(disabled.node).includes("DCP controls are disabled."))
+    assert.deepEqual(fixture.server.calls[3], {
+        rpcId: "dcp",
+        method: "snapshot",
+        input: { sessionID: "ses_missing" },
+        options: { server: "local", directory: "/work/missing" },
+    })
+    const synthetic = fixture.render("ses_missing", "/work/missing")
+    assert.ok(texts(synthetic.node).includes("This session"))
+    assert.ok(texts(synthetic.node).includes(AGENT_WARNING_TEXT))
+})
 
+test("panel onFocus keeps the agent of its own routed session", async () => {
+    const fixture = createFixture()
+    fixture.setup()
+    const routed: TestSession = {
+        id: "ses_own",
+        serverId: "srv-own",
+        directory: "/work/own",
+        agent: "build",
+    }
     fixture.sessions.getResult = null
-    fixture.sessions.routedResult = null
+    fixture.sessions.routedResult = routed
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     fixture.panel().onFocus({
-        sessionId: "ses_missing",
-        directory: "/work/missing",
-        width: 320,
-        height: 600,
+        sessionId: "ses_own",
+        directory: "/work/own",
+        width: 480,
+        height: 700,
     })
     await flush()
-    const noSession = fixture.render("ses_missing", "/work/missing")
-    assert.ok(texts(noSession.node).includes("Open a session to see DCP stats."))
+    assert.deepEqual(fixture.sessions.getCalls, [])
+    assert.equal(fixture.sessions.routedCalls, 1)
+    assert.deepEqual(fixture.server.calls[0]?.options, {
+        server: "srv-own",
+        directory: "/work/own",
+    })
+    const view = fixture.render("ses_own", "/work/own")
+    assert.equal(texts(view.node).includes(AGENT_WARNING_TEXT), false)
+})
+
+test("render recovers the agent when the host session arrives for the same target", async () => {
+    const fixture = createFixture()
+    fixture.setup()
+    fixture.sessions.getResult = null
+    fixture.sessions.routedResult = null
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
+    fixture.panel().onFocus({
+        sessionId: "ses_own",
+        directory: "/work/own",
+        width: 480,
+        height: 700,
+    })
+    await flush()
+    assert.ok(texts(fixture.render("ses_own", "/work/own").node).includes(AGENT_WARNING_TEXT))
+
+    fixture.sessions.routedResult = {
+        id: "ses_own",
+        serverId: "srv-own",
+        directory: "/work/own",
+        agent: "build",
+    }
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
+    fixture.render("ses_own", "/work/own")
+    await flush()
+    assert.equal(
+        texts(fixture.render("ses_own", "/work/own").node).includes(AGENT_WARNING_TEXT),
+        false,
+    )
+    assert.equal(fixture.server.calls.length, 4)
+})
+
+test("render with a new session id uses its own routed session when Get is empty", async () => {
+    const fixture = createFixture()
+    fixture.setup()
+    const routed: TestSession = {
+        id: "ses_b",
+        serverId: "srv-b",
+        directory: "/work/b",
+        agent: "build",
+    }
+    fixture.sessions.getResult = null
+    fixture.sessions.routedResult = routed
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
+
+    fixture.render("ses_a", "/work/a")
+    fixture.render("ses_b", "/work/b")
+    await flush()
+    assert.deepEqual(fixture.server.calls[0]?.options, {
+        server: "srv-b",
+        directory: "/work/b",
+    })
+    assert.equal(texts(fixture.render("ses_b", "/work/b").node).includes(AGENT_WARNING_TEXT), false)
+})
+
+test("render with a new session id activates the host session without a focus event", async () => {
+    const fixture = createFixture()
+    fixture.setup()
+    const session: TestSession = {
+        id: "ses_b",
+        serverId: "srv-b",
+        directory: "/work/b",
+        agent: "build",
+    }
+    fixture.sessions.getResult = session
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
+    })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
+
+    fixture.render("ses_a", "/work/a")
+    assert.equal(fixture.server.calls.length, 0, "the first render waits for focus or routing")
+    fixture.render("ses_b", "/work/b")
+    await flush()
+    assert.ok(fixture.sessions.getCalls.includes("ses_b"))
+    assert.deepEqual(fixture.server.calls[0]?.options, {
+        server: "srv-b",
+        directory: "/work/b",
+    })
+    assert.equal(fixture.server.calls[1]?.method, "snapshot")
+    assert.ok(texts(fixture.render("ses_b", "/work/b").node).includes("This session"))
+    assert.ok(fixture.sessions.routedCalls > 0)
 })
 
 test("routed changes activate, handle missing agents and clear sessions", async () => {
@@ -628,14 +765,35 @@ test("routed changes activate, handle missing agents and clear sessions", async 
         serverId: "srv-c",
         directory: "/work/c",
     }
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
+    })
+    fixture.server.queue("snapshot", {
+        ok: true,
+        status: 200,
+        json: {
+            output: snapshotJson({
+                context: { ...snapshotJson().context, liveTotal: 1200 },
+            }),
+        },
+    })
     routed(noAgent)
     await flush()
-    assert.equal(fixture.server.calls.length, 2)
-    assert.ok(
-        texts(fixture.render("ses_no_agent", "/work/c").node).includes(
-            "Select an agent to see DCP stats",
-        ),
-    )
+    assert.equal(fixture.server.calls.length, 4)
+    assert.deepEqual(fixture.server.calls[2]?.options, {
+        server: "srv-c",
+        directory: "/work/c",
+    })
+    assert.deepEqual(fixture.server.calls[3]?.input, { sessionID: "ses_no_agent" })
+    const agentlessView = fixture.render("ses_no_agent", "/work/c")
+    const agentlessTexts = texts(agentlessView.node)
+    assert.ok(agentlessTexts.includes("This session"))
+    assert.ok(agentlessTexts.includes(AGENT_WARNING_TEXT))
+    assert.equal(agentlessTexts.includes("Select an agent to see DCP stats"), false)
+    assert.equal(findKind(agentlessView.node, "switch")[0]?.props.disabled, true)
+    assert.equal(findKind(agentlessView.node, "button")[0]?.props.disabled, false)
 
     routed(undefined)
     await flush()

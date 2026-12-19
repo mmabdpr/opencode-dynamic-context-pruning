@@ -112,7 +112,7 @@ export function oobBlockedReason(gate: OobGate): string | null {
         return "Open a session with DCP available to compress out of band."
     }
     if (gate.agentMissing) {
-        return "Select an agent to see DCP stats."
+        return "Select an agent to compress out of band."
     }
     if (gate.refreshing) {
         return "Refreshing DCP stats…"

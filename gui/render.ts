@@ -88,24 +88,44 @@ function renderMessage(
         {
             key,
             w: "full",
+            minW: 0,
+            shrink: true,
             pad: narrow ? 8 : 12,
             radius: 6,
             fill: colors.fill,
             border: colors.border,
             borderWidth: 1,
         },
-        [ui.text(message.text, { size: 12, color: colors.color, wrap: true })],
+        [ui.text(message.text, { w: "full", size: 12, color: colors.color, wrap: true })],
     )
 }
 
 function renderBar(ui: GuiUi, bar: ContextBarViewModel, narrow: boolean): GuiChild {
     const detail = narrow ? bar.valueText : bar.detail
-    return ui.col({ key: `bar-${bar.key}`, w: "full", gap: 3 }, [
-        ui.row({ w: "full", justify: "between", gap: 8 }, [
-            ui.text(bar.label, { size: 12, color: "text-base" }),
-            ui.text(detail, { size: 11, color: "text-weak", mono: true, tabular: true }),
+    return ui.col({ key: `bar-${bar.key}`, w: "full", minW: 0, shrink: true, gap: 3 }, [
+        ui.row({ w: "full", minW: 0, shrink: true, justify: "between", gap: 8 }, [
+            ui.text(bar.label, {
+                size: 12,
+                color: "text-base",
+                minW: 0,
+                shrink: true,
+                noWrap: true,
+                truncate: true,
+            }),
+            ui.text(detail, {
+                size: 11,
+                color: "text-weak",
+                mono: true,
+                tabular: true,
+                minW: 0,
+                shrink: true,
+                noWrap: true,
+                truncate: true,
+            }),
         ]),
         ui.progressBar({
+            w: "full",
+            minW: 0,
             value: bar.percent === null ? 0 : bar.percent,
             max: 100,
             tone: bar.tone,
@@ -118,53 +138,96 @@ function renderBar(ui: GuiUi, bar: ContextBarViewModel, narrow: boolean): GuiChi
 function renderContextCard(ui: GuiUi, context: ContextViewModel, narrow: boolean): GuiChild {
     const children: GuiChild[] = [
         ui.text("Context", { size: 14, weight: "bold", color: "text-strong" }),
-        ui.text(context.headline, { size: 12, color: "text-base", wrap: true }),
+        ui.text(context.headline, { w: "full", size: 12, color: "text-base", wrap: true }),
     ]
     if (context.systemNote !== null) {
         children.push(
-            ui.text(context.systemNote, { size: 11, color: "status-warning", wrap: true }),
+            ui.text(context.systemNote, {
+                w: "full",
+                size: 11,
+                color: "status-warning",
+                wrap: true,
+            }),
         )
     }
     children.push(
         ui.col(
-            { w: "full", gap: 8 },
+            { w: "full", minW: 0, shrink: true, gap: 8 },
             context.bars.map((bar) => renderBar(ui, bar, narrow)),
         ),
     )
     if (!narrow) {
         children.push(
-            ui.col({ w: "full", gap: 4 }, [
-                ui.row({ w: "full", justify: "between", gap: 8 }, [
-                    ui.text(context.toolCounts.inContextLabel, { size: 11, color: "text-weak" }),
+            ui.col({ w: "full", minW: 0, shrink: true, gap: 4 }, [
+                ui.row({ w: "full", minW: 0, shrink: true, justify: "between", gap: 8 }, [
+                    ui.text(context.toolCounts.inContextLabel, {
+                        size: 11,
+                        color: "text-weak",
+                        minW: 0,
+                        shrink: true,
+                        noWrap: true,
+                        truncate: true,
+                    }),
                     ui.text(context.toolCounts.inContextValue, {
                         size: 11,
                         color: "text-base",
                         mono: true,
                         tabular: true,
+                        minW: 0,
+                        shrink: true,
+                        noWrap: true,
+                        truncate: true,
                     }),
                 ]),
-                ui.row({ w: "full", justify: "between", gap: 8 }, [
-                    ui.text(context.toolCounts.seenLabel, { size: 11, color: "text-weak" }),
+                ui.row({ w: "full", minW: 0, shrink: true, justify: "between", gap: 8 }, [
+                    ui.text(context.toolCounts.seenLabel, {
+                        size: 11,
+                        color: "text-weak",
+                        minW: 0,
+                        shrink: true,
+                        noWrap: true,
+                        truncate: true,
+                    }),
                     ui.text(context.toolCounts.seenValue, {
                         size: 11,
                         color: "text-base",
                         mono: true,
                         tabular: true,
+                        minW: 0,
+                        shrink: true,
+                        noWrap: true,
+                        truncate: true,
                     }),
                 ]),
             ]),
         )
     }
     if (context.reportedLabel !== null) {
-        children.push(ui.text(context.reportedLabel, { size: 11, color: "text-weak", wrap: true }))
+        children.push(
+            ui.text(context.reportedLabel, {
+                w: "full",
+                size: 11,
+                color: "text-weak",
+                wrap: true,
+            }),
+        )
     }
     if (context.historyLabel !== null) {
-        children.push(ui.text(context.historyLabel, { size: 11, color: "text-weak", wrap: true }))
+        children.push(
+            ui.text(context.historyLabel, {
+                w: "full",
+                size: 11,
+                color: "text-weak",
+                wrap: true,
+            }),
+        )
     }
-    return ui.box(
+    return ui.col(
         {
             key: "context-card",
             w: "full",
+            minW: 0,
+            shrink: true,
             pad: narrow ? 8 : 12,
             gap: 8,
             fill: "surface-1",
@@ -177,17 +240,35 @@ function renderContextCard(ui: GuiUi, context: ContextViewModel, narrow: boolean
 }
 
 function renderStatRow(ui: GuiUi, label: string, value: string): GuiChild {
-    return ui.row({ w: "full", justify: "between", gap: 8 }, [
-        ui.text(label, { size: 12, color: "text-weak" }),
-        ui.text(value, { size: 12, color: "text-strong", mono: true, tabular: true }),
+    return ui.row({ w: "full", minW: 0, shrink: true, justify: "between", gap: 8 }, [
+        ui.text(label, {
+            size: 12,
+            color: "text-weak",
+            minW: 0,
+            shrink: true,
+            noWrap: true,
+            truncate: true,
+        }),
+        ui.text(value, {
+            size: 12,
+            color: "text-strong",
+            mono: true,
+            tabular: true,
+            minW: 0,
+            shrink: true,
+            noWrap: true,
+            truncate: true,
+        }),
     ])
 }
 
 function renderStatsCard(ui: GuiUi, stats: StatsViewModel, narrow: boolean): GuiChild {
-    return ui.box(
+    return ui.col(
         {
             key: "session-stats-card",
             w: "full",
+            minW: 0,
+            shrink: true,
             pad: narrow ? 8 : 12,
             gap: 6,
             fill: "surface-1",
@@ -213,13 +294,25 @@ function renderManualCard(
     narrow: boolean,
 ): GuiChild {
     const children: GuiChild[] = [
-        ui.row({ w: "full", justify: "between", align: "center", gap: 8 }, [
-            ui.row({ gap: 6, align: "center", wrap: true }, [
-                ui.text("Manual mode", { size: 14, weight: "bold", color: "text-strong" }),
+        ui.row({ w: "full", minW: 0, shrink: true, justify: "between", align: "center", gap: 8 }, [
+            ui.row({ minW: 0, shrink: true, grow: 1, gap: 6, align: "center", wrap: true }, [
+                ui.text("Manual mode", {
+                    size: 14,
+                    weight: "bold",
+                    color: "text-strong",
+                    minW: 0,
+                    shrink: true,
+                    noWrap: true,
+                    truncate: true,
+                }),
                 ui.text(manual.stateText, {
                     size: 11,
                     color: "text-weak",
                     label: "Manual mode state",
+                    minW: 0,
+                    shrink: true,
+                    noWrap: true,
+                    truncate: true,
                 }),
             ]),
             ui.switch({
@@ -231,7 +324,7 @@ function renderManualCard(
                 },
             }),
         ]),
-        ui.text(manual.help, { size: 11, color: "text-weak", wrap: true }),
+        ui.text(manual.help, { w: "full", size: 11, color: "text-weak", wrap: true }),
     ]
     if (manual.pending) {
         children.push(ui.text("Saving…", { size: 11, color: "text-muted" }))
@@ -239,16 +332,19 @@ function renderManualCard(
     if (manual.failure !== null) {
         children.push(
             ui.text(manual.failure.message, {
+                w: "full",
                 size: 11,
                 color: manual.failure.tone === "warning" ? "status-warning" : "status-danger",
                 wrap: true,
             }),
         )
     }
-    return ui.box(
+    return ui.col(
         {
             key: "manual-card",
             w: "full",
+            minW: 0,
+            shrink: true,
             pad: narrow ? 8 : 12,
             gap: 8,
             fill: "surface-1",
@@ -271,6 +367,7 @@ function renderOobResult(ui: GuiUi, result: OobResultViewModel): GuiChild {
     const children: GuiChild[] = [
         ui.text("Last out-of-band result", { size: 12, weight: "bold", color: "text-strong" }),
         ui.text(result.stopText, {
+            w: "full",
             size: 11,
             color: oobResultColor(result.tone),
             wrap: true,
@@ -288,12 +385,13 @@ function renderOobResult(ui: GuiUi, result: OobResultViewModel): GuiChild {
     }
     children.push(
         ui.text("The context snapshot is refreshed separately after a run.", {
+            w: "full",
             size: 11,
             color: "text-weak",
             wrap: true,
         }),
     )
-    return ui.col({ key: "oob-result", w: "full", gap: 4 }, children)
+    return ui.col({ key: "oob-result", w: "full", minW: 0, shrink: true, gap: 4 }, children)
 }
 
 function renderOobCard(
@@ -307,15 +405,25 @@ function renderOobCard(
         ui.text("Compress out of band", { size: 14, weight: "bold", color: "text-strong" }),
         ui.text(
             "Runs inside the DCP plugin process. This panel sends at most a 240-second run, never queues or retries, and cannot cancel a run once it starts. The host's own compaction action is separate.",
-            { size: 11, color: "text-weak", wrap: true },
+            { w: "full", size: 11, color: "text-weak", wrap: true },
         ),
     ]
     if (oob.blockedText !== null) {
-        children.push(ui.text(oob.blockedText, { size: 11, color: "status-warning", wrap: true }))
+        children.push(
+            ui.text(oob.blockedText, {
+                w: "full",
+                size: 11,
+                color: "status-warning",
+                wrap: true,
+            }),
+        )
     }
     children.push(
         ui.field({
             key: "oob-instruction",
+            w: "full",
+            minW: 0,
+            shrink: true,
             editor: editors.instruction,
             label: "Instruction (optional)",
             placeholder: "Instruction for the compression agent",
@@ -323,6 +431,9 @@ function renderOobCard(
         }),
         ui.field({
             key: "oob-timeout",
+            w: "full",
+            minW: 0,
+            shrink: true,
             editor: editors.timeout,
             label: `Timeout in seconds (${MIN_OOB_TIMEOUT_SECONDS}–${MAX_OOB_TIMEOUT_SECONDS})`,
             disabled: oob.inputsDisabled,
@@ -330,7 +441,14 @@ function renderOobCard(
         }),
     )
     if (oob.inputError !== null) {
-        children.push(ui.text(oob.inputError, { size: 11, color: "status-danger", wrap: true }))
+        children.push(
+            ui.text(oob.inputError, {
+                w: "full",
+                size: 11,
+                color: "status-danger",
+                wrap: true,
+            }),
+        )
     }
     const buttons: GuiChild[] = [
         ui.button({
@@ -380,19 +498,23 @@ function renderOobCard(
             }),
         )
     }
-    children.push(ui.row({ w: "full", gap: 8, align: "center", wrap: true }, buttons))
+    children.push(
+        ui.row({ w: "full", minW: 0, shrink: true, gap: 8, align: "center", wrap: true }, buttons),
+    )
     if (oob.previewPending) {
         children.push(ui.text("Resolving the compression plan…", { size: 11, color: "text-muted" }))
     }
     if (oob.preview !== null) {
         children.push(
-            ui.col({ key: "oob-preview-details", w: "full", gap: 4 }, [
+            ui.col({ key: "oob-preview-details", w: "full", minW: 0, shrink: true, gap: 4 }, [
                 ui.text("Preview only — nothing has run yet.", {
+                    w: "full",
                     size: 11,
                     color: "text-weak",
                     wrap: true,
                 }),
                 ui.text(`Resolved instruction: ${oob.preview.instruction}`, {
+                    w: "full",
                     size: 11,
                     color: "text-base",
                     wrap: true,
@@ -406,6 +528,7 @@ function renderOobCard(
                     color: "text-base",
                 }),
                 ui.text(oob.preview.permissionText, {
+                    w: "full",
                     size: 11,
                     color: oob.preview.permission === "allow" ? "text-weak" : "status-warning",
                     wrap: true,
@@ -416,6 +539,7 @@ function renderOobCard(
     if (oob.previewFailure !== null) {
         children.push(
             ui.text(oob.previewFailure.message, {
+                w: "full",
                 size: 11,
                 color: oob.previewFailure.tone === "warning" ? "status-warning" : "status-danger",
                 wrap: true,
@@ -426,6 +550,8 @@ function renderOobCard(
         children.push(
             ui.progressBar({
                 key: "oob-progress",
+                w: "full",
+                minW: 0,
                 indeterminate: true,
                 tone: "accent",
                 height: 6,
@@ -433,13 +559,14 @@ function renderOobCard(
             }),
             ui.text(
                 "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run.",
-                { size: 11, color: "text-weak", wrap: true },
+                { w: "full", size: 11, color: "text-weak", wrap: true },
             ),
         )
     }
     if (oob.failure !== null) {
         children.push(
             ui.text(oob.failure.message, {
+                w: "full",
                 size: 11,
                 color: oob.failure.tone === "warning" ? "status-warning" : "status-danger",
                 wrap: true,
@@ -449,10 +576,12 @@ function renderOobCard(
     if (oob.result !== null) {
         children.push(renderOobResult(ui, oob.result))
     }
-    return ui.box(
+    return ui.col(
         {
             key: "oob-card",
             w: "full",
+            minW: 0,
+            shrink: true,
             pad: narrow ? 8 : 12,
             gap: 8,
             fill: "surface-1",
@@ -475,6 +604,8 @@ function renderAllTime(
         {
             key: "all-time",
             w: "full",
+            minW: 0,
+            shrink: true,
             title: "All-time DCP stats",
             open,
             onToggle: (event: ToggleEvent) => {
@@ -482,7 +613,7 @@ function renderAllTime(
             },
         },
         [
-            ui.col({ w: "full", gap: 4, pad: narrow ? 4 : 0 }, [
+            ui.col({ w: "full", minW: 0, shrink: true, gap: 4, pad: narrow ? 4 : 0 }, [
                 renderStatRow(ui, "Estimated tokens pruned", allTime.tokens),
                 renderStatRow(ui, "Tools pruned", allTime.tools),
                 renderStatRow(ui, "Messages pruned", allTime.messages),
@@ -497,13 +628,15 @@ function renderLoading(ui: GuiUi, text: string, narrow: boolean): GuiChild {
         {
             key: "panel-loading",
             w: "full",
+            minW: 0,
+            shrink: true,
             pad: narrow ? 8 : 12,
             radius: 6,
             fill: "surface-1",
             border: "border-base",
             borderWidth: 1,
         },
-        [ui.text(text, { size: 12, color: "text-weak", wrap: true })],
+        [ui.text(text, { w: "full", size: 12, color: "text-weak", wrap: true })],
     )
 }
 
@@ -514,7 +647,15 @@ function renderHeader(
     narrow: boolean,
 ): GuiChild {
     const titleChildren: GuiChild[] = [
-        ui.text("DCP", { size: 16, weight: "bold", color: "text-strong" }),
+        ui.text("DCP", {
+            size: 16,
+            weight: "bold",
+            color: "text-strong",
+            minW: 0,
+            shrink: true,
+            noWrap: true,
+            truncate: true,
+        }),
     ]
     if (view.header.badge !== null) {
         titleChildren.push(
@@ -522,25 +663,37 @@ function renderHeader(
         )
     }
     const headerChildren: GuiChild[] = [
-        ui.row({ gap: 8, align: "center", wrap: true }, titleChildren),
+        ui.row({ minW: 0, shrink: true, gap: 8, align: "center", wrap: true }, titleChildren),
     ]
     if (!narrow && view.header.secondary !== null) {
         headerChildren.push(
-            ui.text(view.header.secondary, { size: 11, color: "text-weak", mono: true }),
+            ui.text(view.header.secondary, {
+                w: "full",
+                size: 11,
+                color: "text-weak",
+                mono: true,
+                minW: 0,
+                shrink: true,
+                noWrap: true,
+                truncate: true,
+            }),
         )
     }
-    return ui.row({ w: "full", justify: "between", align: "center", gap: 8 }, [
-        ui.col({ gap: 4 }, headerChildren),
-        ui.button({
-            text: "Refresh",
-            variant: "neutral",
-            size: "small",
-            disabled: !view.canRefresh,
-            onPress: () => {
-                void actions.refresh()
-            },
-        }),
-    ])
+    return ui.row(
+        { w: "full", minW: 0, shrink: true, justify: "between", align: "center", gap: 8 },
+        [
+            ui.col({ minW: 0, shrink: true, grow: 1, gap: 4 }, headerChildren),
+            ui.button({
+                text: "Refresh",
+                variant: "neutral",
+                size: "small",
+                disabled: !view.canRefresh,
+                onPress: () => {
+                    void actions.refresh()
+                },
+            }),
+        ],
+    )
 }
 
 function renderDataBody(
@@ -585,10 +738,27 @@ export function renderPanel(
     const narrow = width < 280
     const children: GuiChild[] = [renderHeader(ui, view, actions, narrow)]
     if (view.staleLabel !== null) {
-        children.push(ui.text(view.staleLabel, { size: 11, color: "status-warning", wrap: true }))
+        children.push(
+            ui.text(view.staleLabel, {
+                w: "full",
+                size: 11,
+                color: "status-warning",
+                wrap: true,
+            }),
+        )
     }
     if (view.notice !== null) {
         children.push(renderMessage(ui, view.notice, narrow, "panel-notice"))
+    }
+    if (view.agentWarning !== null) {
+        children.push(
+            renderMessage(
+                ui,
+                { tone: "warning", text: view.agentWarning },
+                narrow,
+                "agent-warning",
+            ),
+        )
     }
     switch (view.body.kind) {
         case "loading":
@@ -606,6 +776,8 @@ export function renderPanel(
             key: "dcp-panel",
             w: "full",
             h: "full",
+            minW: 0,
+            shrink: true,
             fill: "bg-base",
             scrollY: true,
             pad: narrow ? 10 : 16,

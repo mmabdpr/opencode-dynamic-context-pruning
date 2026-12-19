@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import {
+    AGENT_WARNING_TEXT,
     buildPanelViewModel,
     EMPTY_DATA_TEXT,
     MANUAL_HELP_TEXT,
@@ -256,6 +257,8 @@ test("wide ready panel renders stats, context breakdown, manual controls and col
     assert.equal(root.props.key, "dcp-panel")
     assert.equal(root.props.w, "full")
     assert.equal(root.props.h, "full")
+    assert.equal(root.props.minW, 0)
+    assert.equal(root.props.shrink, true)
     assert.equal(root.props.scrollY, true)
     assert.equal("scrollX" in root.props, false)
     assert.equal(root.props.fill, "bg-base")
@@ -349,6 +352,89 @@ test("wide ready panel renders stats, context breakdown, manual controls and col
     ;(collapsible?.props.onToggle as (event: { open?: boolean }) => void)({ open: true })
     ;(collapsible?.props.onToggle as (event: { open?: boolean }) => void)({ open: false })
     assert.deepEqual(calls.allTime, [true, false])
+})
+
+test("agentless ready panel keeps stats, warns, and disables only agent-gated mutations", () => {
+    const { ui } = createFakeUi()
+    const { actions } = createActions()
+    const root = render(
+        ui,
+        buildPanelViewModel(readyState({ agentMissing: true })),
+        actions,
+        320,
+    ) as TestNode
+
+    const text = texts(root)
+    assert.ok(text.includes("This session"))
+    assert.ok(text.includes("~1,500 tokens · current estimate"))
+    assert.ok(text.includes(AGENT_WARNING_TEXT))
+    assert.equal(text.includes("Select an agent to see DCP stats"), false)
+    assert.ok(byKey(root, "agent-warning"))
+    assert.equal(byKey(root, "agent-warning").props.fill, "status-warning-bg")
+    assert.equal(byKind(root, "button")[0]?.props.disabled, false)
+    assert.equal(byKind(root, "switch")[0]?.props.disabled, true)
+    assert.equal(byKey(root, "oob-instruction").props.disabled, true)
+    assert.equal(byKey(root, "oob-timeout").props.disabled, true)
+    assert.equal(byKey(root, "oob-preview").props.disabled, true)
+    assert.equal(byKey(root, "oob-instruction").props.w, "full")
+    assert.equal(byKey(root, "oob-instruction").props.minW, 0)
+    assert.equal(byKey(root, "oob-instruction").props.shrink, true)
+    assert.equal(byKey(root, "oob-timeout").props.w, "full")
+    assert.equal(byKey(root, "oob-timeout").props.minW, 0)
+    assert.equal(byKey(root, "oob-timeout").props.shrink, true)
+})
+
+test("cards, rows, wrapped copy and header text declare containment props", () => {
+    const { ui } = createFakeUi()
+    const { actions } = createActions()
+    const root = render(ui, buildPanelViewModel(readyState()), actions, 320) as TestNode
+    const all = [root, ...children(root)]
+
+    for (const key of ["context-card", "session-stats-card", "manual-card", "oob-card"]) {
+        const card = byKey(root, key)
+        assert.equal(card.kind, "col", `${key} stacks its children vertically`)
+        assert.equal(card.props.minW, 0, `${key} minW`)
+        assert.equal(card.props.shrink, true, `${key} shrink`)
+    }
+
+    for (const bar of byKind(root, "progressBar")) {
+        assert.equal(bar.props.w, "full")
+        assert.equal(bar.props.minW, 0)
+    }
+
+    for (const node of all) {
+        if (node.kind !== "text") {
+            continue
+        }
+        if (node.props.wrap === true) {
+            assert.equal(node.props.w, "full", `wrapped text ${String(node.content)} is full width`)
+        }
+        if (node.props.mono === true) {
+            assert.equal(node.props.shrink, true, `mono text ${String(node.content)} shrinks`)
+            assert.equal(node.props.minW, 0, `mono text ${String(node.content)} has minW 0`)
+            assert.equal(node.props.noWrap, true, `mono text ${String(node.content)} is one line`)
+            assert.equal(node.props.truncate, true, `mono text ${String(node.content)} truncates`)
+        }
+    }
+
+    const headerRow = byKind(root, "row").find(
+        (row) => row.props.justify === "between" && row.props.gap === 8,
+    )
+    assert.ok(headerRow)
+    const headerTexts = byKind(headerRow!, "text")
+    assert.ok(headerTexts.some((node) => node.content === "DCP"))
+    assert.ok(headerTexts.some((node) => node.content === "v4.0.0 · 4f87ac8"))
+    for (const node of headerTexts) {
+        assert.equal(node.props.shrink, true)
+        assert.equal(node.props.minW, 0)
+        assert.equal(node.props.noWrap, true)
+        assert.equal(node.props.truncate, true)
+    }
+
+    const manualTexts = byKind(byKey(root, "manual-card"), "text")
+    const help = manualTexts.find((node) => node.content === MANUAL_HELP_TEXT)
+    assert.equal(help?.props.w, "full")
+    assert.equal(help?.props.wrap, true)
 })
 
 test("narrow panel hides secondary details, keeps bars without percentages and adapts spacing", () => {
@@ -608,7 +694,7 @@ test("message and loading states render distinct semantic colors and placeholder
         320,
     ) as TestNode
     assert.ok(texts(agentRoot).includes("Select an agent to see DCP stats"))
-    assert.equal(byKind(agentRoot, "button")[0]?.props.disabled, true)
+    assert.equal(byKind(agentRoot, "button")[0]?.props.disabled, false)
 
     const loadingRoot = render(
         ui,

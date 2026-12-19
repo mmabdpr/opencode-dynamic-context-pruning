@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { createController, runFailure } from "../gui/controller.ts"
 import type { Activation } from "../gui/controller.ts"
 import {
+    AGENT_WARNING_TEXT,
     buildManualModel,
     buildPanelViewModel,
     DISABLED_TEXT,
@@ -226,58 +227,156 @@ test("refresh, reconnect and manual guards are no-ops before a session target", 
     assert.equal(state.agentMissing, false)
 })
 
-test("agentMissing sessions activate without RPC and show the agent guidance", async () => {
+test("agentless sessions load stats through their session id and stay read-only", async () => {
     const { controller, fake, activation } = makeHarness()
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot())
     await controller.activate(activation({ agentMissing: true }))
 
     const state = controller.getState()
-    assert.equal(state.phase, "idle")
+    assert.equal(state.phase, "ready")
     assert.equal(state.agentMissing, true)
     assert.equal(state.target?.sessionId, "ses_abc")
     assert.equal(state.generation, 1)
-    assert.deepEqual(fake.calls, [])
-    assert.deepEqual(buildPanelViewModel(state).body, {
-        kind: "message",
-        tone: "neutral",
-        text: "Select an agent to see DCP stats",
-    })
-    assert.equal(buildPanelViewModel(state).canRefresh, false)
+    assert.equal(state.snapshot?.context.liveTotal, 1500)
+    assert.deepEqual(fake.calls, [
+        {
+            rpcId: "dcp",
+            method: "status",
+            input: {},
+            options: { server: "srv-a", directory: "/work/project" },
+        },
+        {
+            rpcId: "dcp",
+            method: "snapshot",
+            input: { sessionID: "ses_abc" },
+            options: { server: "srv-a", directory: "/work/project" },
+        },
+    ])
 
+    const view = buildPanelViewModel(state)
+    assert.equal(view.body.kind, "data")
+    assert.equal(view.agentWarning, AGENT_WARNING_TEXT)
+    assert.equal(view.canRefresh, true)
+    if (view.body.kind === "data") {
+        assert.equal(view.body.manual.disabled, true)
+        assert.equal(view.body.oob.canPreview, false)
+        assert.equal(view.body.oob.blockedText, "Select an agent to compress out of band.")
+    }
+
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot({ manualMode: true }))
     await controller.refresh()
-    await controller.connectionChanged(true)
-    await controller.connectionChanged(false)
-    assert.deepEqual(fake.calls, [])
-    assert.equal(controller.getState().phase, "idle")
-})
-
-test("same-target activation after a session gains an agent loads stats", async () => {
-    const { controller, fake, activation } = makeHarness()
-    await controller.activate(activation({ agentMissing: true }))
-    const generation = controller.getState().generation
+    assert.equal(fake.calls.length, 4)
+    assert.equal(controller.getState().snapshot?.manualMode, true)
 
     fake.queue("status", okStatus())
     fake.queue("snapshot", okSnapshot())
+    await controller.connectionChanged(true)
+    assert.equal(fake.calls.length, 6)
+    await controller.connectionChanged(false)
+    assert.equal(controller.getState().phase, "offline")
+    assert.equal(controller.getState().agentMissing, true)
+    assert.equal(buildPanelViewModel(controller.getState()).canRefresh, true)
+})
+
+test("same-target activation after a session gains an agent reloads stats without a reset", async () => {
+    const { controller, fake, activation } = makeHarness()
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot())
+    await controller.activate(activation({ agentMissing: true }))
+    const generation = controller.getState().generation
+    assert.equal(controller.getState().agentMissing, true)
+
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot({ manualMode: true }))
     const loading = controller.activate(activation())
-    assert.equal(controller.getState().phase, "loading")
+    assert.equal(controller.getState().phase, "ready")
     assert.equal(controller.getState().refreshing, true)
     assert.equal(controller.getState().generation, generation)
 
     await loading
     assert.equal(controller.getState().phase, "ready")
+    assert.equal(controller.getState().agentMissing, false)
     assert.equal(controller.getState().snapshot?.context.liveTotal, 1500)
-    assert.equal(fake.calls.length, 2)
-    assert.deepEqual(fake.calls[0], {
+    assert.equal(controller.getState().snapshot?.manualMode, true)
+    assert.equal(fake.calls.length, 4)
+    assert.deepEqual(fake.calls[2], {
         rpcId: "dcp",
         method: "status",
         input: {},
         options: { server: "srv-a", directory: "/work/project" },
     })
-    assert.deepEqual(fake.calls[1], {
+    assert.deepEqual(fake.calls[3], {
         rpcId: "dcp",
         method: "snapshot",
         input: { sessionID: "ses_abc" },
         options: { server: "srv-a", directory: "/work/project" },
     })
+})
+
+test("agentless activation recovers on refocus and does not leak another session's data", async () => {
+    const { controller, fake } = makeHarness()
+    const sessionA: Activation = {
+        target: { server: "srv-a", directory: "/work/a", sessionId: "ses_a" },
+        server: fake.server,
+        agentMissing: false,
+    }
+    const sessionB: Activation = {
+        target: { server: "srv-b", directory: "/work/b", sessionId: "ses_b" },
+        server: fake.server,
+        agentMissing: true,
+    }
+    const sessionBWithAgent: Activation = {
+        ...sessionB,
+        agentMissing: false,
+    }
+
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot({ context: { ...snapshotJson().context, liveTotal: 1111 } }))
+    await controller.activate(sessionA)
+    assert.equal(controller.getState().snapshot?.context.liveTotal, 1111)
+
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot({ context: { ...snapshotJson().context, liveTotal: 2222 } }))
+    await controller.activate(sessionB)
+    let state = controller.getState()
+    assert.equal(state.phase, "ready")
+    assert.equal(state.agentMissing, true)
+    assert.equal(state.snapshot?.context.liveTotal, 2222)
+    assert.equal(state.target?.sessionId, "ses_b")
+    assert.equal(
+        (fake.calls.at(-1)?.input as { sessionID: string } | undefined)?.sessionID,
+        "ses_b",
+    )
+
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot({ context: { ...snapshotJson().context, liveTotal: 3333 } }))
+    await controller.activate(sessionB)
+    assert.equal(controller.getState().snapshot?.context.liveTotal, 3333)
+    assert.equal(controller.getState().agentMissing, true)
+    assert.equal(fake.calls.length, 6)
+
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot({ context: { ...snapshotJson().context, liveTotal: 4444 } }))
+    await controller.activate(sessionBWithAgent)
+    state = controller.getState()
+    assert.equal(state.agentMissing, false)
+    assert.equal(state.snapshot?.context.liveTotal, 4444)
+    assert.equal(buildPanelViewModel(state).agentWarning, null)
+
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot({ context: { ...snapshotJson().context, liveTotal: 5555 } }))
+    await controller.activate(sessionA)
+    state = controller.getState()
+    assert.equal(state.target?.sessionId, "ses_a")
+    assert.equal(state.agentMissing, false)
+    assert.equal(state.snapshot?.context.liveTotal, 5555)
+    assert.equal(fake.calls.length, 10)
+    assert.equal(
+        (fake.calls.at(-1)?.input as { sessionID: string } | undefined)?.sessionID,
+        "ses_a",
+    )
 })
 
 test("successful activation loads status then snapshot and updates timestamps", async () => {
