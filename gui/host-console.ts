@@ -108,6 +108,7 @@ const SEVERITY: Record<HostDiagnosticLevel, number> = {
     error: 40,
 }
 
+const LEVEL_SET: ReadonlySet<string> = new Set(HOST_DIAGNOSTIC_LEVELS)
 const EVENT_SET: ReadonlySet<string> = new Set(HOST_DIAGNOSTIC_EVENTS)
 const OUTCOME_SET: ReadonlySet<string> = new Set(HOST_DIAGNOSTIC_OUTCOMES)
 const REASON_SET: ReadonlySet<string> = new Set(HOST_DIAGNOSTIC_REASONS)
@@ -142,6 +143,30 @@ function encodeFields(fields: HostDiagnosticFields | undefined): string {
 }
 
 /**
+ * Wrap any diagnostic port behind the adapter's no-throw guarantee. Call sites
+ * treat diagnostics as a side channel: an injected port that throws must never
+ * escape an `emit` call and change a refresh, setup, or command outcome.
+ */
+export function guardHostDiagnostics(port: HostDiagnosticPort): HostDiagnosticPort {
+    let enabled = false
+    try {
+        enabled = port.enabled
+    } catch {
+        // A port that cannot report its flag is treated as disabled.
+    }
+    return {
+        enabled,
+        emit(level, event, fields) {
+            try {
+                port.emit(level, event, fields)
+            } catch {
+                // The port is outside our control; diagnostics stay best effort.
+            }
+        },
+    }
+}
+
+/**
  * Adapt the host console to the owned port. `level` is fixed by the
  * composition root: both host halves default to `warn`, so successful refreshes
  * stay off the console and only failures are visible.
@@ -151,23 +176,25 @@ export function createHostConsoleAdapter(options: HostConsoleAdapterOptions): Ho
         const level = options.level
         const host = isHostConsole(options.console) ? options.console : null
         const threshold = level === "off" ? null : SEVERITY[level]
-        return {
+        return guardHostDiagnostics({
             enabled: host !== null && threshold !== null,
             emit(target, event, fields) {
-                try {
-                    if (host === null || threshold === null || SEVERITY[target] < threshold) {
-                        return
-                    }
-                    if (!EVENT_SET.has(event)) {
-                        return
-                    }
-                    host[target](`[dcp] ${target} ${event}${encodeFields(fields)}`)
-                } catch {
-                    // The host console is outside our control; diagnostics stay
-                    // best effort and never reach the caller.
+                // An unknown target level must never reach the host: without
+                // this gate `SEVERITY[target]` is undefined and the severity
+                // comparison silently passes, letting the value select an
+                // arbitrary property on the host object.
+                if (host === null || threshold === null || !LEVEL_SET.has(target)) {
+                    return
                 }
+                if (SEVERITY[target] < threshold) {
+                    return
+                }
+                if (!EVENT_SET.has(event)) {
+                    return
+                }
+                host[target](`[dcp] ${target} ${event}${encodeFields(fields)}`)
             },
-        }
+        })
     } catch {
         // Inspecting a hostile console must not break plugin setup either.
         return DISABLED_HOST_DIAGNOSTICS
