@@ -12,6 +12,7 @@ import type {
     DcpStatus,
     GuiTarget,
     RpcFailure,
+    RpcFailureKind,
     RpcServerLike,
 } from "./rpc"
 import {
@@ -31,6 +32,8 @@ import {
     resolveOobTimeout,
 } from "./oob"
 import type { OobFailure } from "./oob"
+import { DISABLED_HOST_DIAGNOSTICS } from "./host-console"
+import type { HostDiagnosticPort, HostDiagnosticReason } from "./host-console"
 
 export interface Activation {
     target: GuiTarget
@@ -41,6 +44,8 @@ export interface Activation {
 export interface ControllerDependencies {
     now: () => number
     onChange: () => void
+    /** Best-effort host-console diagnostics; omitted in pure unit harnesses. */
+    diagnostics?: HostDiagnosticPort
 }
 
 export interface PanelController {
@@ -79,7 +84,24 @@ export function runFailure(failure: CompressFailure): OobFailure {
     }
 }
 
+/**
+ * Map a transport failure to the fixed diagnostic reason vocabulary. The
+ * failure message can contain host text, so it is never copied.
+ */
+export function refreshFailureReason(kind: RpcFailureKind): HostDiagnosticReason {
+    switch (kind) {
+        case "offline":
+        case "unavailable":
+        case "fetch":
+            return "unavailable"
+        case "response":
+        case "invalid":
+            return "internal"
+    }
+}
+
 export function createController(deps: ControllerDependencies): PanelController {
+    const diagnostics = deps.diagnostics ?? DISABLED_HOST_DIAGNOSTICS
     let state = createInitialState()
     let current: { target: GuiTarget; server: RpcServerLike } | null = null
     let activeRun: Promise<void> | null = null
@@ -111,6 +133,10 @@ export function createController(deps: ControllerDependencies): PanelController 
             error,
             manualFailure: null,
         }
+        diagnostics.emit("warn", "dcp.gui.refresh", {
+            outcome: "failed",
+            reason: refreshFailureReason(failure.kind),
+        })
         notify()
     }
 
@@ -125,6 +151,10 @@ export function createController(deps: ControllerDependencies): PanelController 
             error: null,
             manualFailure: null,
         }
+        diagnostics.emit("info", "dcp.gui.refresh", {
+            outcome: "skipped",
+            reason: "disabled",
+        })
         notify()
     }
 
@@ -139,6 +169,7 @@ export function createController(deps: ControllerDependencies): PanelController 
             error: null,
             manualFailure: null,
         }
+        diagnostics.emit("info", "dcp.gui.refresh", { outcome: "completed" })
         notify()
     }
 

@@ -2,6 +2,7 @@ import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { createController } from "./controller"
 import type { Activation } from "./controller"
+import { createHostConsoleAdapter, DEFAULT_HOST_CONSOLE_LEVEL } from "./host-console"
 import { buildPanelViewModel } from "./model"
 import { DEFAULT_OOB_TIMEOUT_SECONDS } from "./oob"
 import { renderPanel } from "./render"
@@ -13,11 +14,16 @@ export default plugin.defineWindow((ctx) => {
     const layout = ctx.GetService("Layout")
     const system = ctx.GetService("System")
     const updates = ctx.CreateSignal<[]>()
+    const diagnostics = createHostConsoleAdapter({
+        level: DEFAULT_HOST_CONSOLE_LEVEL,
+        console: globalThis.console,
+    })
     const controller = createController({
         now: () => system.Now(),
         onChange: () => {
             updates.Fire()
         },
+        diagnostics,
     })
     const instructionEditor = ctx.CreateEditor("")
     const timeoutEditor = ctx.CreateEditor(String(DEFAULT_OOB_TIMEOUT_SECONDS))
