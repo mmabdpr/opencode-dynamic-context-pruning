@@ -135,6 +135,41 @@ function renderUiCalls(): RenderCall[] {
     return calls
 }
 
+function findTypeAlias(name: string): ts.TypeAliasDeclaration {
+    const source = parse("gui/host-plugin.d.ts")
+    let found: ts.TypeAliasDeclaration | undefined
+    const visit = (node: ts.Node): void => {
+        if (found === undefined && ts.isTypeAliasDeclaration(node) && node.name.text === name) {
+            found = node
+        }
+        ts.forEachChild(node, visit)
+    }
+    visit(source)
+    assert.ok(found, `type alias ${name} is missing`)
+    return found
+}
+
+/** Every literal the renderer can use as a color: color/fill/border props and status-* ink. */
+function renderedColorLiterals(): string[] {
+    const source = parse("gui/render.ts")
+    const literals: string[] = []
+    const visit = (node: ts.Node): void => {
+        if (
+            ts.isPropertyAssignment(node) &&
+            ["color", "fill", "border"].includes(node.name.getText(source)) &&
+            ts.isStringLiteral(node.initializer)
+        ) {
+            literals.push(node.initializer.text)
+        }
+        if (ts.isStringLiteral(node) && node.text.startsWith("status-")) {
+            literals.push(node.text)
+        }
+        ts.forEachChild(node, visit)
+    }
+    visit(source)
+    return literals
+}
+
 function handlerEventFields(call: RenderCall, handler: string): string[] {
     const property = call.props.get(handler)
     assert.ok(property !== undefined && ts.isPropertyAssignment(property))
@@ -208,6 +243,23 @@ test("every ui factory and prop the panel renders is declared for contract 1.22"
                 )
             }
         }
+    }
+})
+
+test("every color the renderer draws is a declared contract 1.22 semantic token", () => {
+    const alias = findTypeAlias("SemanticToken")
+    assert.ok(ts.isUnionTypeNode(alias.type), "SemanticToken must be a union")
+    const tokens = new Set<string>()
+    for (const member of alias.type.types) {
+        assert.ok(ts.isLiteralTypeNode(member), "SemanticToken members must be literal types")
+        assert.ok(ts.isStringLiteral(member.literal), "SemanticToken members must be strings")
+        tokens.add(member.literal.text)
+    }
+
+    const literals = new Set(renderedColorLiterals())
+    assert.ok(literals.size > 0, "the renderer must draw at least one semantic color")
+    for (const literal of literals) {
+        assert.ok(tokens.has(literal), `gui/render.ts renders unknown semantic token ${literal}`)
     }
 })
 

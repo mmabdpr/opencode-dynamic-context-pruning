@@ -522,9 +522,9 @@ test("panel onFocus resolves the session from Get, falls back to Routed, and loa
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
-    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     fixture.panel().onFocus({
         sessionId: "ses_abc",
         directory: "/work/project",
@@ -564,7 +564,7 @@ test("panel onFocus resolves the session from Get, falls back to Routed, and loa
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: false, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: false, version: "4.0.0", commit: "4f87ac8" } },
     })
     fixture.panel().onFocus({
         sessionId: "ses_missing",
@@ -611,9 +611,9 @@ test("routed changes activate, handle missing agents and clear sessions", async 
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
-    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     routed(sessionB)
     await flush()
     assert.deepEqual(fixture.server.calls[0]?.options, {
@@ -666,9 +666,9 @@ test("connected changes drive offline and reconnect refresh through the controll
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
-    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     fixture.panel().onFocus({
         sessionId: "ses_conn",
         directory: "/work/a",
@@ -687,12 +687,12 @@ test("connected changes drive offline and reconnect refresh through the controll
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
     fixture.server.queue("snapshot", {
         ok: true,
         status: 200,
-        json: snapshotJson({ manualMode: true }),
+        json: { output: snapshotJson({ manualMode: true }) },
     })
     connected(true)
     await flush()
@@ -712,9 +712,9 @@ test("rendered actions refresh, toggle manual mode after verification and toggle
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
-    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     fixture.panel().onFocus({
         sessionId: "ses_act",
         directory: "/work/a",
@@ -729,9 +729,9 @@ test("rendered actions refresh, toggle manual mode after verification and toggle
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
-    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     const firesBeforeRefresh = fixture.updates.fires()
     ;(refreshButton.props.onPress as () => void)()
     await flush()
@@ -741,11 +741,11 @@ test("rendered actions refresh, toggle manual mode after verification and toggle
 
     const toggle = findKind(afterRefresh.node, "switch")[0]
     assert.ok(toggle)
-    fixture.server.queue("manual", { ok: true, status: 200, json: {} })
+    fixture.server.queue("manual", { ok: true, status: 200, json: { output: {} } })
     fixture.server.queue("snapshot", {
         ok: true,
         status: 200,
-        json: snapshotJson({ manualMode: true, canCompress: false }),
+        json: { output: snapshotJson({ manualMode: true, canCompress: false }) },
     })
     ;(toggle.props.onChange as (event: { checked?: boolean }) => void)({ checked: true })
     await flush()
@@ -778,9 +778,9 @@ test("editor inputs drive preview, confirm and a bounded out-of-band run", async
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
-    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     fixture.panel().onFocus({
         sessionId: "ses_oob",
         directory: "/work/oob",
@@ -803,14 +803,16 @@ test("editor inputs drive preview, confirm and a bounded out-of-band run", async
         ok: true,
         status: 200,
         json: {
-            sessionID: "ses_oob",
-            dryRun: true,
-            plan: {
+            output: {
                 sessionID: "ses_oob",
-                instruction: "keep notes",
-                timeoutMinutes: 2,
-                permission: "allow",
-                before: 12000,
+                dryRun: true,
+                plan: {
+                    sessionID: "ses_oob",
+                    instruction: "keep notes",
+                    timeoutMinutes: 2,
+                    permission: "allow",
+                    before: 12000,
+                },
             },
         },
     })
@@ -843,21 +845,23 @@ test("editor inputs drive preview, confirm and a bounded out-of-band run", async
         ok: true,
         status: 200,
         json: {
-            sessionID: "ses_oob",
-            dryRun: false,
-            stopped: "completed",
-            chunks: 2,
-            rounds: 1,
-            before: 12000,
-            after: 8000,
+            output: {
+                sessionID: "ses_oob",
+                dryRun: false,
+                stopped: "completed",
+                chunks: 2,
+                rounds: 1,
+                before: 12000,
+                after: 8000,
+            },
         },
     })
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
-    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     ;(
         findKey(fixture.render("ses_oob", "/work/oob").node, "oob-confirm")?.props
             .onPress as () => void
@@ -894,9 +898,9 @@ test("switching targets keeps the visible editors and controller inputs in sync"
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
-    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     fixture.panel().onFocus({
         sessionId: "ses_one",
         directory: "/work/one",
@@ -918,9 +922,9 @@ test("switching targets keeps the visible editors and controller inputs in sync"
     fixture.server.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "4.0.0", commit: "4f87ac8" },
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
     })
-    fixture.server.queue("snapshot", { ok: true, status: 200, json: snapshotJson() })
+    fixture.server.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
     fixture.panel().onFocus({
         sessionId: "ses_two",
         directory: "/work/two",
@@ -933,14 +937,16 @@ test("switching targets keeps the visible editors and controller inputs in sync"
         ok: true,
         status: 200,
         json: {
-            sessionID: "ses_two",
-            dryRun: true,
-            plan: {
+            output: {
                 sessionID: "ses_two",
-                instruction: "displayed instruction",
-                timeoutMinutes: 1.5,
-                permission: "allow",
-                before: 12000,
+                dryRun: true,
+                plan: {
+                    sessionID: "ses_two",
+                    instruction: "displayed instruction",
+                    timeoutMinutes: 1.5,
+                    permission: "allow",
+                    before: 12000,
+                },
             },
         },
     })

@@ -124,7 +124,7 @@ test("fixtures match the dcp RPC schema shapes", () => {
 })
 
 test("fetchStatus calls dcp status with target location options", async () => {
-    const server = fakeServer({ ok: true, status: 200, json: statusFixture() })
+    const server = fakeServer({ ok: true, status: 200, json: { output: statusFixture() } })
     const result = await fetchStatus(server, target)
 
     assert.deepEqual(result, { ok: true, data: statusFixture() })
@@ -135,7 +135,7 @@ test("fetchStatus calls dcp status with target location options", async () => {
 
 test("fetchSnapshot sends sessionID and location options", async () => {
     const fixture = snapshotFixture()
-    const server = fakeServer({ ok: true, status: 200, json: fixture })
+    const server = fakeServer({ ok: true, status: 200, json: { output: fixture } })
     const result = await fetchSnapshot(server, target)
 
     assert.deepEqual(result, { ok: true, data: fixture })
@@ -150,7 +150,7 @@ test("fetchSnapshot sends sessionID and location options", async () => {
 })
 
 test("setManualMode sends the explicit desired value and reports success", async () => {
-    const server = fakeServer({ ok: true, status: 200, json: {} })
+    const server = fakeServer({ ok: true, status: 200, json: { output: {} } })
 
     assert.deepEqual(await setManualMode(server, target, true), { ok: true, data: {} })
     assert.deepEqual(await setManualMode(server, target, false), { ok: true, data: {} })
@@ -172,7 +172,10 @@ test("setManualMode sends the explicit desired value and reports success", async
 })
 
 test("offline server skips RpcAsync and returns the offline failure", async () => {
-    const server = fakeServer({ ok: true, status: 200, json: statusFixture() }, { live: false })
+    const server = fakeServer(
+        { ok: true, status: 200, json: { output: statusFixture() } },
+        { live: false },
+    )
     const result = await fetchStatus(server, target)
 
     assert.deepEqual(result, { ok: false, kind: "offline", message: RPC_MESSAGES.offline })
@@ -183,7 +186,7 @@ test("HTTP status zero is reported as offline without reading json", async () =>
     const server = fakeServer({
         ok: true,
         status: 0,
-        json: statusFixture(),
+        json: { output: statusFixture() },
         text: "raw transport body",
     })
     const result = await fetchStatus(server, target)
@@ -233,20 +236,25 @@ test("rejected RpcAsync maps to the fetch failure without leaking the exception"
     assert.deepEqual(result, { ok: false, kind: "fetch", message: RPC_MESSAGES.fetch })
 })
 
-test("an ok response without json maps to the invalid failure", async () => {
+test("an ok response without a valid output envelope maps to the invalid failure", async () => {
+    const expected = { ok: false, kind: "invalid", message: RPC_MESSAGES.invalid }
     const undefinedServer = fakeServer({ ok: true, status: 200 })
     const nullServer = fakeServer({ ok: true, status: 200, json: null })
+    const directPayload = fakeServer({ ok: true, status: 200, json: statusFixture() })
+    const nullOutput = fakeServer({ ok: true, status: 200, json: { output: null } })
+    const scalarOutput = fakeServer({ ok: true, status: 200, json: { output: "4.0.0" } })
+    const arrayOutput = fakeServer({ ok: true, status: 200, json: { output: [] } })
 
-    assert.deepEqual(await fetchStatus(undefinedServer, target), {
-        ok: false,
-        kind: "invalid",
-        message: RPC_MESSAGES.invalid,
-    })
-    assert.deepEqual(await fetchStatus(nullServer, target), {
-        ok: false,
-        kind: "invalid",
-        message: RPC_MESSAGES.invalid,
-    })
+    for (const server of [
+        undefinedServer,
+        nullServer,
+        directPayload,
+        nullOutput,
+        scalarOutput,
+        arrayOutput,
+    ]) {
+        assert.deepEqual(await fetchStatus(server, target), expected)
+    }
 })
 
 function planFixture(overrides: Partial<CompressPlanPayload> = {}): CompressPlanPayload {
@@ -315,7 +323,7 @@ test("dry-run and live responses validate against the published compress schemas
 
 test("requestCompressDryRun sends the dry-run payload with the host request bound", async () => {
     const data = { sessionID: target.sessionId, dryRun: true, plan: planFixture() }
-    const server = fakeServer({ ok: true, status: 200, json: data })
+    const server = fakeServer({ ok: true, status: 200, json: { output: data } })
 
     const result = await requestCompressDryRun(server, target, " keep notes ", 4)
 
@@ -337,7 +345,7 @@ test("requestCompressDryRun sends the dry-run payload with the host request boun
 
 test("requestCompressRun sends the resolved instruction and dryRun false", async () => {
     const data = liveResultFixture()
-    const server = fakeServer({ ok: true, status: 200, json: data })
+    const server = fakeServer({ ok: true, status: 200, json: { output: data } })
 
     const result = await requestCompressRun(server, target, "Keep the API notes", 4)
 
@@ -358,7 +366,11 @@ test("requestCompressRun sends the resolved instruction and dryRun false", async
 })
 
 test("requestCompressRun enforces the 240 second cap before RpcAsync", async () => {
-    const server = fakeServer({ ok: true, status: 200, json: liveResultFixture() })
+    const server = fakeServer({
+        ok: true,
+        status: 200,
+        json: { output: liveResultFixture() },
+    })
 
     const result = await requestCompressRun(server, target, "instruction", 5)
 
@@ -384,14 +396,14 @@ test("compress responses whose dryRun flag disagrees with the request are reject
     const liveRenderedAsDryRun = fakeServer({
         ok: true,
         status: 200,
-        json: { sessionID: target.sessionId, dryRun: false },
+        json: { output: { sessionID: target.sessionId, dryRun: false } },
     })
     assert.deepEqual(await requestCompressDryRun(liveRenderedAsDryRun, target, "", 4), expected)
 
     const dryRenderedAsLiveRun = fakeServer({
         ok: true,
         status: 200,
-        json: { sessionID: target.sessionId, dryRun: true, plan: planFixture() },
+        json: { output: { sessionID: target.sessionId, dryRun: true, plan: planFixture() } },
     })
     assert.deepEqual(await requestCompressRun(dryRenderedAsLiveRun, target, "", 4), expected)
 })
@@ -477,7 +489,7 @@ test("non-typed compress failures use the status message and never leak bodies",
 })
 
 test("compress transport failures record whether the request reached the host", async () => {
-    const offline = fakeServer({ ok: true, status: 200, json: {} }, { live: false })
+    const offline = fakeServer({ ok: true, status: 200, json: { output: {} } }, { live: false })
     assert.deepEqual(await requestCompressRun(offline, target, "", 4), {
         ok: false,
         kind: "offline",
@@ -486,7 +498,7 @@ test("compress transport failures record whether the request reached the host", 
     })
     assert.deepEqual(offline.calls, [])
 
-    const statusZero = fakeServer({ ok: true, status: 0, json: {} })
+    const statusZero = fakeServer({ ok: true, status: 0, json: { output: {} } })
     assert.deepEqual(await requestCompressRun(statusZero, target, "", 4), {
         ok: false,
         kind: "offline",
@@ -530,7 +542,7 @@ test("invalid compress payloads fail closed instead of reporting invented number
         liveResultFixture({ after: undefined }),
     ]
     for (const json of invalidPayloads) {
-        const server = fakeServer({ ok: true, status: 200, json })
+        const server = fakeServer({ ok: true, status: 200, json: { output: json } })
         assert.deepEqual(await requestCompressRun(server, target, "", 4), {
             ok: false,
             kind: "invalid",
@@ -542,7 +554,7 @@ test("invalid compress payloads fail closed instead of reporting invented number
     const invalidChunks = fakeServer({
         ok: true,
         status: 200,
-        json: { ...liveResultFixture(), chunks: "two" },
+        json: { output: { ...liveResultFixture(), chunks: "two" } },
     })
     assert.deepEqual(await requestCompressRun(invalidChunks, target, "", 4), {
         ok: false,
@@ -554,7 +566,7 @@ test("invalid compress payloads fail closed instead of reporting invented number
     const invalidRounds = fakeServer({
         ok: true,
         status: 200,
-        json: { ...liveResultFixture(), rounds: null },
+        json: { output: { ...liveResultFixture(), rounds: null } },
     })
     assert.deepEqual(await requestCompressRun(invalidRounds, target, "", 4), {
         ok: false,
@@ -567,9 +579,11 @@ test("invalid compress payloads fail closed instead of reporting invented number
         ok: true,
         status: 200,
         json: {
-            sessionID: "ses_abc",
-            dryRun: true,
-            plan: { ...planFixture(), timeoutMinutes: 5 },
+            output: {
+                sessionID: "ses_abc",
+                dryRun: true,
+                plan: { ...planFixture(), timeoutMinutes: 5 },
+            },
         },
     })
     assert.deepEqual(await requestCompressDryRun(overCapPlan, target, "", 4), {
@@ -578,6 +592,28 @@ test("invalid compress payloads fail closed instead of reporting invented number
         message: COMPRESS_PLAN_TIMEOUT_MESSAGE,
         sent: true,
     })
+})
+
+test("compress rejects a body without the host output envelope", async () => {
+    const expected = {
+        ok: false,
+        kind: "invalid",
+        message: RPC_MESSAGES.invalid,
+        sent: true,
+    }
+    const directPayload = fakeServer({ ok: true, status: 200, json: liveResultFixture() })
+    const missingOutput = fakeServer({ ok: true, status: 200, json: {} })
+    const nullOutput = fakeServer({ ok: true, status: 200, json: { output: null } })
+    const dryDirectPlan = fakeServer({
+        ok: true,
+        status: 200,
+        json: { sessionID: target.sessionId, dryRun: true, plan: planFixture() },
+    })
+
+    for (const server of [directPayload, missingOutput, nullOutput, dryDirectPlan]) {
+        assert.deepEqual(await requestCompressRun(server, target, "", 4), expected)
+    }
+    assert.deepEqual(await requestCompressDryRun(dryDirectPlan, target, "", 4), expected)
 })
 
 test("isCompressPlan and isCompressResult reject every malformed field", () => {

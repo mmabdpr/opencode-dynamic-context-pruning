@@ -180,6 +180,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
+/**
+ * Read the Desktop host's RPC result envelope. `Server.RpcAsync` wraps every
+ * method result as `{ output: T }` (the protocol's `RpcOutput`); a body without
+ * a record envelope is malformed and must never be trusted as the payload.
+ */
+function readRpcEnvelope(payload: unknown): unknown {
+    if (!isRecord(payload)) {
+        return undefined
+    }
+    return payload.output
+}
+
 function isFiniteNumber(value: unknown): value is number {
     return typeof value === "number" && Number.isFinite(value)
 }
@@ -332,8 +344,9 @@ async function invokeCompress(
         return compressFailure("response", httpFailureMessage(response.status), true)
     }
 
-    if (!isCompressResult(response.json)) {
-        if (requestDryRun && outOfRangePlanTimeout(response.json)) {
+    const output = readRpcEnvelope(response.json)
+    if (!isCompressResult(output)) {
+        if (requestDryRun && outOfRangePlanTimeout(output)) {
             return compressFailure("invalid", COMPRESS_PLAN_TIMEOUT_MESSAGE, true)
         }
         return compressFailure("invalid", RPC_MESSAGES.invalid, true)
@@ -341,10 +354,10 @@ async function invokeCompress(
     // A response whose dryRun flag disagrees with the request is a protocol
     // mismatch: reject it here so no caller reads plan, stopped, before or after
     // from the wrong shape.
-    if (response.json.dryRun !== requestDryRun) {
+    if (output.dryRun !== requestDryRun) {
         return compressFailure("invalid", RPC_MESSAGES.invalid, true)
     }
-    return { ok: true, data: response.json }
+    return { ok: true, data: output }
 }
 
 export function compressRequest(
@@ -409,9 +422,9 @@ async function invokeRpc<T>(
         return { ok: false, kind: "offline", message: RPC_MESSAGES.offline }
     }
 
-    let response: ServerResponseLike<T>
+    let response: ServerResponseLike<unknown>
     try {
-        response = await server.RpcAsync<T, unknown>("dcp", method, input, {
+        response = await server.RpcAsync<unknown, unknown>("dcp", method, input, {
             server: target.server,
             directory: target.directory,
         })
@@ -430,11 +443,12 @@ async function invokeRpc<T>(
         return { ok: false, kind: "response", message: httpFailureMessage(response.status) }
     }
 
-    if (response.json === undefined || response.json === null) {
+    const output = readRpcEnvelope(response.json)
+    if (!isRecord(output)) {
         return { ok: false, kind: "invalid", message: RPC_MESSAGES.invalid }
     }
 
-    return { ok: true, data: response.json }
+    return { ok: true, data: output as unknown as T }
 }
 
 export function fetchStatus(
