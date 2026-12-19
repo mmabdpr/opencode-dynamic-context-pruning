@@ -114,15 +114,20 @@ npm ci --legacy-peer-deps
 npm run build
 ```
 
-Then install the built plugin into a global plugin directory:
+Then install the complete package into the global plugin directory:
 
 ```sh
-mkdir -p ~/.config/opencode/plugins/opencode-dcp
-cp package.json README.md LICENSE ~/.config/opencode/plugins/opencode-dcp/
-cp -R dist ~/.config/opencode/plugins/opencode-dcp/
-cd ~/.config/opencode/plugins/opencode-dcp
-npm install --omit=dev --legacy-peer-deps
+node scripts/install-local.mjs
 ```
+
+The installer copies `package.json`, `dist/`, `gui/`, `README.md`, and `LICENSE`,
+installs the runtime dependencies, writes the
+`node_modules/@mmabdpr/opencode-dcp -> ../..` self-link, and verifies that
+`@mmabdpr/opencode-dcp/gui-experimental` resolves from the installed directory. It
+defaults to `~/.config/opencode/plugins/opencode-dcp`
+(`$XDG_CONFIG_HOME/opencode/plugins/opencode-dcp` when `XDG_CONFIG_HOME` is set), and
+`OPENCODE_PLUGIN_DIR` or `--target <dir>` overrides it. A partial copy, such as `dist/`
+present but `gui/` missing, cannot load the GUI.
 
 Add the installed directory to your OpenCode V2 `plugins` configuration using its
 absolute path as the `package` value (for example
@@ -143,8 +148,13 @@ npm install --omit=dev --legacy-peer-deps
 Register the extracted directory in your `plugins` configuration as described above.
 `--omit=dev` installs only production dependencies, and `--legacy-peer-deps` avoids
 resolving the `@opencode/plugin` peer dependency because OpenCode supplies that peer
-itself; do not install `@opencode/plugin` manually. OpenCode applies config and plugin
-changes live; run `/reload` to force a reload after installing or changing the plugin.
+itself; do not install `@opencode/plugin` manually.
+
+Adding or updating the plugin directory requires a full OpenCode Desktop restart. Quit
+OpenCode Desktop completely and reopen it: `/reload` restarts the session but not the
+plugin process, and a failed GUI resolution stays cached for the lifetime of that
+process. Configuration option changes inside `dcp.jsonc` still apply live; use `/reload`
+for those.
 
 The legacy V1 `plugin` entry and `tui.json` installation are removed; V1 hosts are
 not supported.
