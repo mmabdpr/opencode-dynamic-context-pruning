@@ -11,13 +11,11 @@ function read(relativePath: string): string {
 }
 
 function parse(relativePath: string): ts.SourceFile {
-    return ts.createSourceFile(
-        relativePath,
-        read(relativePath),
-        ts.ScriptTarget.Latest,
-        true,
-        ts.ScriptKind.TS,
-    )
+    return parseText(relativePath, read(relativePath))
+}
+
+function parseText(relativePath: string, text: string): ts.SourceFile {
+    return ts.createSourceFile(relativePath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 }
 
 type InterfaceMember = ts.PropertySignature | ts.MethodSignature
@@ -149,25 +147,88 @@ function findTypeAlias(name: string): ts.TypeAliasDeclaration {
     return found
 }
 
-/** Every literal the renderer can use as a color: color/fill/border props and status-* ink. */
-function renderedColorLiterals(): string[] {
-    const source = parse("gui/render.ts")
+/**
+ * The static text of a string or template literal. Template expressions join
+ * their pieces so `status-${tone}` is still visible as an unverifiable token.
+ */
+function literalText(node: ts.Node): string | undefined {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+        return node.text
+    }
+    if (ts.isTemplateExpression(node)) {
+        return [node.head.text, ...node.templateSpans.map((span) => span.literal.text)].join("")
+    }
+    return undefined
+}
+
+/**
+ * Collect literals from a color-valued expression: direct strings and template
+ * text, both conditional branches, and call arguments (a token may be passed
+ * positionally to a color helper).
+ */
+function collectColorValueLiterals(node: ts.Node, literals: string[]): void {
+    const text = literalText(node)
+    if (text !== undefined) {
+        if (text.length > 0) {
+            literals.push(text)
+        }
+        return
+    }
+    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)) {
+        collectColorValueLiterals(node.expression, literals)
+        return
+    }
+    if (ts.isConditionalExpression(node)) {
+        collectColorValueLiterals(node.whenTrue, literals)
+        collectColorValueLiterals(node.whenFalse, literals)
+        return
+    }
+    if (ts.isCallExpression(node)) {
+        for (const argument of node.arguments) {
+            collectColorValueLiterals(argument, literals)
+        }
+    }
+}
+
+/** Every literal the renderer can use as a color: color/fill/border values and status-* ink. */
+function renderedColorLiterals(source: ts.SourceFile = parse("gui/render.ts")): string[] {
     const literals: string[] = []
     const visit = (node: ts.Node): void => {
         if (
             ts.isPropertyAssignment(node) &&
-            ["color", "fill", "border"].includes(node.name.getText(source)) &&
-            ts.isStringLiteral(node.initializer)
+            ["color", "fill", "border"].includes(node.name.getText(source))
         ) {
-            literals.push(node.initializer.text)
+            collectColorValueLiterals(node.initializer, literals)
         }
-        if (ts.isStringLiteral(node) && node.text.startsWith("status-")) {
-            literals.push(node.text)
+        const text = literalText(node)
+        if (text !== undefined && text.startsWith("status-")) {
+            literals.push(text)
         }
         ts.forEachChild(node, visit)
     }
     visit(source)
     return literals
+}
+
+function semanticTokens(): Set<string> {
+    const alias = findTypeAlias("SemanticToken")
+    assert.ok(ts.isUnionTypeNode(alias.type), "SemanticToken must be a union")
+    const tokens = new Set<string>()
+    for (const member of alias.type.types) {
+        assert.ok(ts.isLiteralTypeNode(member), "SemanticToken members must be literal types")
+        assert.ok(ts.isStringLiteral(member.literal), "SemanticToken members must be strings")
+        tokens.add(member.literal.text)
+    }
+    return tokens
+}
+
+function assertRenderedColorsAreSemantic(source: ts.SourceFile = parse("gui/render.ts")): void {
+    const tokens = semanticTokens()
+    const literals = new Set(renderedColorLiterals(source))
+    assert.ok(literals.size > 0, "the renderer must draw at least one semantic color")
+    for (const literal of literals) {
+        assert.ok(tokens.has(literal), `gui/render.ts renders unknown semantic token ${literal}`)
+    }
 }
 
 function handlerEventFields(call: RenderCall, handler: string): string[] {
@@ -247,19 +308,21 @@ test("every ui factory and prop the panel renders is declared for contract 1.22"
 })
 
 test("every color the renderer draws is a declared contract 1.22 semantic token", () => {
-    const alias = findTypeAlias("SemanticToken")
-    assert.ok(ts.isUnionTypeNode(alias.type), "SemanticToken must be a union")
-    const tokens = new Set<string>()
-    for (const member of alias.type.types) {
-        assert.ok(ts.isLiteralTypeNode(member), "SemanticToken members must be literal types")
-        assert.ok(ts.isStringLiteral(member.literal), "SemanticToken members must be strings")
-        tokens.add(member.literal.text)
-    }
+    assertRenderedColorsAreSemantic()
+})
 
-    const literals = new Set(renderedColorLiterals())
-    assert.ok(literals.size > 0, "the renderer must draw at least one semantic color")
-    for (const literal of literals) {
-        assert.ok(tokens.has(literal), `gui/render.ts renders unknown semantic token ${literal}`)
+test("the color guard catches invalid tokens in call arguments and template text", () => {
+    const source = read("gui/render.ts")
+    const mutations = [
+        source.replace('color: "text-base"', 'color: pickColor("text-bse")'),
+        source.replace('color: "text-base"', "color: `status-warning-strong`"),
+    ]
+    for (const mutated of mutations) {
+        assert.notEqual(mutated, source, "the mutation must change gui/render.ts")
+        assert.throws(
+            () => assertRenderedColorsAreSemantic(parseText("gui/render.ts", mutated)),
+            /unknown semantic token/,
+        )
     }
 })
 

@@ -232,6 +232,89 @@ export function isCompressPlan(value: unknown): value is CompressPlanPayload {
     )
 }
 
+const DCP_CONTEXT_NUMBER_FIELDS = [
+    "system",
+    "user",
+    "assistant",
+    "tools",
+    "summaries",
+    "toolCount",
+    "toolsInContextCount",
+    "prunedTokens",
+    "prunedToolCount",
+    "prunedMessageCount",
+    "total",
+    "reportedTotal",
+    "liveTotal",
+] as const
+
+const DCP_STATS_NUMBER_FIELDS = [
+    "sessionTokens",
+    "sessionSummaryTokens",
+    "sessionDurationMs",
+    "sessionTools",
+    "sessionMessages",
+] as const
+
+const DCP_ALL_TIME_NUMBER_FIELDS = [
+    "totalTokens",
+    "totalTools",
+    "totalMessages",
+    "sessionCount",
+] as const
+
+function hasFiniteNumbers(value: Record<string, unknown>, keys: readonly string[]): boolean {
+    return keys.every((key) => isFiniteNumber(value[key]))
+}
+
+/** Validate the `dcp.status` payload before the panel reads its header fields. */
+export function isDcpStatus(value: unknown): value is DcpStatus {
+    return (
+        isRecord(value) &&
+        typeof value.enabled === "boolean" &&
+        typeof value.version === "string" &&
+        typeof value.commit === "string"
+    )
+}
+
+function isDcpAllTimeStats(value: unknown): value is DcpAllTimeStats {
+    return isRecord(value) && hasFiniteNumbers(value, DCP_ALL_TIME_NUMBER_FIELDS)
+}
+
+function isDcpStats(value: unknown): value is DcpStats {
+    return (
+        isRecord(value) &&
+        hasFiniteNumbers(value, DCP_STATS_NUMBER_FIELDS) &&
+        isDcpAllTimeStats(value.allTime)
+    )
+}
+
+function isDcpContext(value: unknown): value is DcpContext {
+    return (
+        isRecord(value) &&
+        hasFiniteNumbers(value, DCP_CONTEXT_NUMBER_FIELDS) &&
+        typeof value.systemKnown === "boolean" &&
+        typeof value.reportedFresh === "boolean"
+    )
+}
+
+/**
+ * Validate the `dcp.snapshot` payload before the model reads any field. Unknown
+ * extra fields are allowed; every field the model consumes must be typed.
+ */
+export function isDcpSnapshot(value: unknown): value is DcpSnapshot {
+    if (!isRecord(value)) {
+        return false
+    }
+    if (typeof value.manualMode !== "boolean" || typeof value.canCompress !== "boolean") {
+        return false
+    }
+    if (value.blockedReason !== undefined && typeof value.blockedReason !== "string") {
+        return false
+    }
+    return isDcpContext(value.context) && isDcpStats(value.stats)
+}
+
 /** Validate a live result before the panel reports before/after numbers. */
 export function isCompressResult(value: unknown): value is CompressResultPayload {
     if (!isRecord(value)) {
@@ -282,19 +365,25 @@ function outOfRangePlanTimeout(value: unknown): boolean {
 }
 
 /**
- * A typed RPC failure is a `Failure` body: `{ type, message, data }`. The direct
- * response is authoritative; never infer a failure type from HTTP status alone.
+ * A typed RPC failure is a raw `Failure` body: `{ type, message, data }`.
+ * Failure bodies are deliberately not unwrapped like success output: they match
+ * the `_tag: "RpcError"` body `cli/rpc-client.ts` maps, not the `{ output }`
+ * result envelope. An enveloped failure body is still accepted because the
+ * Desktop host has wrapped results before. The direct response is authoritative;
+ * never infer a failure type from HTTP status alone.
  */
 function readCompressFailureKind(
     response: ServerResponseLike<unknown>,
 ): CompressTypedFailureKind | null {
-    for (const candidate of [response.json, parseJson(response.text)]) {
-        if (!isRecord(candidate) || typeof candidate.type !== "string") {
-            continue
-        }
-        const kind = COMPRESS_ERROR_TYPES[candidate.type]
-        if (kind !== undefined) {
-            return kind
+    for (const body of [response.json, parseJson(response.text)]) {
+        for (const candidate of [body, isRecord(body) ? body.output : undefined]) {
+            if (!isRecord(candidate) || typeof candidate.type !== "string") {
+                continue
+            }
+            const kind = COMPRESS_ERROR_TYPES[candidate.type]
+            if (kind !== undefined) {
+                return kind
+            }
         }
     }
     return null
@@ -417,6 +506,7 @@ async function invokeRpc<T>(
     method: DcpMethod,
     input: unknown,
     target: GuiTarget,
+    isValidOutput: (value: unknown) => boolean,
 ): Promise<RpcResult<T>> {
     if (!server.IsLive()) {
         return { ok: false, kind: "offline", message: RPC_MESSAGES.offline }
@@ -444,7 +534,7 @@ async function invokeRpc<T>(
     }
 
     const output = readRpcEnvelope(response.json)
-    if (!isRecord(output)) {
+    if (!isValidOutput(output)) {
         return { ok: false, kind: "invalid", message: RPC_MESSAGES.invalid }
     }
 
@@ -455,14 +545,20 @@ export function fetchStatus(
     server: RpcServerLike,
     target: GuiTarget,
 ): Promise<RpcResult<DcpStatus>> {
-    return invokeRpc<DcpStatus>(server, "status", {}, target)
+    return invokeRpc<DcpStatus>(server, "status", {}, target, isDcpStatus)
 }
 
 export function fetchSnapshot(
     server: RpcServerLike,
     target: GuiTarget,
 ): Promise<RpcResult<DcpSnapshot>> {
-    return invokeRpc<DcpSnapshot>(server, "snapshot", { sessionID: target.sessionId }, target)
+    return invokeRpc<DcpSnapshot>(
+        server,
+        "snapshot",
+        { sessionID: target.sessionId },
+        target,
+        isDcpSnapshot,
+    )
 }
 
 export function setManualMode(
@@ -475,5 +571,6 @@ export function setManualMode(
         "manual",
         { sessionID: target.sessionId, enabled },
         target,
+        isRecord,
     )
 }
