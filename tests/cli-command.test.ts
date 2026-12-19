@@ -15,8 +15,13 @@ import {
     toCompressEvent,
 } from "../cli/rpc-client"
 import { fetchSession, loadTarget } from "../cli/target"
-import type { LoggingRuntime, StructuredLogger } from "../lib/logging"
-import { createLoggerHarness, flushMicrotasks, manualScheduler } from "./helpers/logging"
+import type { LogClock, LoggingRuntime, StructuredLogger } from "../lib/logging"
+import {
+    createLoggerHarness,
+    flushMicrotasks,
+    manualScheduler,
+    mutableClock,
+} from "./helpers/logging"
 import type {
     CliConfig,
     CompressEvent,
@@ -236,6 +241,7 @@ function fakeCliLogging(
         enabled?: boolean
         throwOnCreate?: boolean
         stallClose?: boolean
+        clock?: LogClock
     } = {},
 ): FakeCliLogging {
     const enabled = options.enabled ?? true
@@ -282,6 +288,7 @@ function fakeCliLogging(
         closeCalls: () => closeCalls,
         logging: {
             scheduler: scheduler.scheduler,
+            clock: options.clock,
             create(policy) {
                 policies.push(policy)
                 configured = policy.level
@@ -1510,7 +1517,56 @@ test("a throwing logger never breaks the CLI result or flush", async () => {
 test("exit codes map to the fixed logging outcome vocabulary", () => {
     assert.equal(cli.loggingOutcomeForExit(0), "completed")
     assert.equal(cli.loggingOutcomeForExit(2), "cancelled")
-    assert.equal(cli.loggingOutcomeForExit(3), "cancelled")
+    // A deadline timeout is a failed run, not a cancellation.
+    assert.equal(cli.loggingOutcomeForExit(3), "failed")
     assert.equal(cli.loggingOutcomeForExit(4), "failed")
     assert.equal(cli.loggingOutcomeForExit(5), "failed")
+})
+
+test("a timeout run logs the failed outcome at exit 3", async () => {
+    const logged = fakeCliLogging()
+    const harness = makeDeps(
+        {
+            logging: logged.logging,
+            loadConfig: async () => config({ debug: true }),
+        },
+        transportOf(async () => ({
+            kind: "result",
+            result: {
+                sessionID: "ses_1",
+                dryRun: false,
+                stopped: "timeout",
+                rounds: 1,
+                before: 100,
+                after: 100,
+                runId: "run-1",
+            },
+        })).transport,
+    )
+
+    const exitCode = await cli.runCli(["ses_1"], harness.deps)
+
+    assert.equal(exitCode, 3)
+    const stop = logged.events.find((event) => event.event === "dcp.plugin.stop")
+    assert.equal((stop?.fields as { outcome?: string } | undefined)?.outcome, "failed")
+})
+
+test("plugin stop timing uses the injected logging clock, never Date.now()", async () => {
+    const start = 1_750_000_000_000
+    const elapsed = 12_345_678
+    const clock = mutableClock(start)
+    const logged = fakeCliLogging({ clock: clock.clock })
+    const harness = makeDeps({
+        logging: logged.logging,
+        loadConfig: async () => {
+            clock.set(start + elapsed)
+            return config({ debug: true })
+        },
+    })
+
+    const exitCode = await cli.runCli(["ses_1"], harness.deps)
+
+    assert.equal(exitCode, 0)
+    const stop = logged.events.find((event) => event.event === "dcp.plugin.stop")
+    assert.deepEqual(stop?.fields, { outcome: "completed", durationMs: elapsed })
 })

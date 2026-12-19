@@ -874,6 +874,65 @@ test("getConfig merges logging fields across layers without touching debug seman
     })
 })
 
+test("getConfig rejects schema-invalid logging overrides field by field", () => {
+    const state = createState({
+        env: { XDG_CONFIG_HOME: "/xdg" },
+        files: {
+            "/xdg/opencode/dcp.jsonc": JSON.stringify({
+                logging: {
+                    level: "info",
+                    dir: "/valid-logs",
+                    retentionDays: 3,
+                    maxFileMB: 2,
+                    maxTotalMB: 64,
+                    queueMB: 8,
+                },
+            }),
+            "/repo/.opencode/dcp.jsonc": JSON.stringify({
+                logging: {
+                    level: "verbose",
+                    dir: 42,
+                    retentionDays: 0,
+                    maxFileMB: "8",
+                    maxTotalMB: -1,
+                    queueMB: null,
+                },
+            }),
+        },
+        dirs: ["/repo/.opencode"],
+    })
+
+    const config = getConfig(buildContext(state, "/repo"), buildOptions(state))
+
+    // Every invalid project override is ignored, so the valid global layer wins.
+    assert.deepEqual(config.logging, {
+        level: "info",
+        dir: "/valid-logs",
+        retentionDays: 3,
+        maxFileMB: 2,
+        maxTotalMB: 64,
+        queueMB: 8,
+    })
+
+    // `dir: null` is schema-valid and must still override a previous layer.
+    const nullDir = createState({
+        env: { XDG_CONFIG_HOME: "/xdg" },
+        files: {
+            "/xdg/opencode/dcp.jsonc": JSON.stringify({
+                logging: { level: "info", dir: "/valid-logs" },
+            }),
+            "/repo/.opencode/dcp.jsonc": JSON.stringify({
+                logging: { level: "warn", dir: null },
+            }),
+        },
+        dirs: ["/repo/.opencode"],
+    })
+    const merged = getConfig(buildContext(nullDir, "/repo"), buildOptions(nullDir))
+    assert.ok(merged.logging)
+    assert.equal(merged.logging.level, "warn")
+    assert.equal(merged.logging.dir, null)
+})
+
 test("getConfig always supplies the default logging section", () => {
     const state = createState()
     const config = getConfig(buildContext(state), buildOptions(state))
