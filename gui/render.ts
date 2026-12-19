@@ -29,6 +29,16 @@ export interface PanelActions {
     setAllTimeOpen(open: boolean): unknown
 }
 
+/** The payload `ui.switch` sends on `onChange` (contract 1.22 `UiEvent`). */
+export interface SwitchChangeEvent {
+    checked?: boolean
+}
+
+/** The payload `ui.collapsible` sends on `onToggle` (contract 1.22 `UiEvent`). */
+export interface ToggleEvent {
+    open?: boolean
+}
+
 interface MessageColors {
     fill: string
     border: string
@@ -198,7 +208,7 @@ function renderManualCard(
                 checked: manual.checked,
                 disabled: manual.disabled,
                 label: "Manual mode",
-                onChange: (event: { checked?: boolean }) => {
+                onChange: (event: SwitchChangeEvent) => {
                     void actions.setManualMode(event.checked === true)
                 },
             }),
@@ -245,7 +255,7 @@ function renderAllTime(
             w: "full",
             title: "All-time DCP stats",
             open,
-            onToggle: (event: { open?: boolean }) => {
+            onToggle: (event: ToggleEvent) => {
                 void actions.setAllTimeOpen(event.open === true)
             },
         },
