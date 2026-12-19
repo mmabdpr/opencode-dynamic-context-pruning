@@ -2,7 +2,12 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createController, runFailure } from "../gui/controller.ts"
 import type { Activation } from "../gui/controller.ts"
-import { buildManualModel, buildPanelViewModel, VERIFY_FAILED_TEXT } from "../gui/model.ts"
+import {
+    buildManualModel,
+    buildPanelViewModel,
+    DISABLED_TEXT,
+    VERIFY_FAILED_TEXT,
+} from "../gui/model.ts"
 import type {
     CompressFailure,
     CompressPlanPayload,
@@ -78,11 +83,11 @@ function snapshotJson(overrides: Partial<DcpSnapshot> = {}): DcpSnapshot {
 }
 
 function okStatus(enabled = true): Response {
-    return { ok: true, status: 200, json: statusJson(enabled) }
+    return { ok: true, status: 200, json: { output: statusJson(enabled) } }
 }
 
 function okSnapshot(overrides: Partial<DcpSnapshot> = {}): Response {
-    return { ok: true, status: 200, json: snapshotJson(overrides) }
+    return { ok: true, status: 200, json: { output: snapshotJson(overrides) } }
 }
 
 function failure(status: number, raw = "raw secret body"): Response {
@@ -295,6 +300,49 @@ test("successful activation loads status then snapshot and updates timestamps", 
     assert.equal(state.manualFailure, null)
 })
 
+test("the host output envelope drives a ready panel with the version and commit header", async () => {
+    const { controller, fake, activation } = makeHarness()
+    fake.queue("status", {
+        ok: true,
+        status: 200,
+        json: { output: { enabled: true, version: "4.0.0", commit: "82a1555" } },
+    })
+    fake.queue("snapshot", { ok: true, status: 200, json: { output: snapshotJson() } })
+
+    await controller.activate(activation())
+
+    const state = controller.getState()
+    assert.equal(state.phase, "ready")
+    assert.equal(state.status?.enabled, true)
+    const view = buildPanelViewModel(state)
+    assert.equal(view.header.secondary, "v4.0.0 · 82a1555")
+    assert.deepEqual(view.header.badge, { text: "DCP available", tone: "success" })
+    assert.equal(view.body.kind, "data")
+})
+
+test("the host output envelope keeps an enabled=false status on the disabled panel", async () => {
+    const { controller, fake, activation } = makeHarness()
+    fake.queue("status", {
+        ok: true,
+        status: 200,
+        json: { output: { enabled: false, version: "4.0.0", commit: "82a1555" } },
+    })
+
+    await controller.activate(activation())
+
+    const state = controller.getState()
+    assert.equal(state.phase, "disabled")
+    assert.equal(state.snapshot, null)
+    const view = buildPanelViewModel(state)
+    assert.equal(view.header.secondary, "v4.0.0 · 82a1555")
+    assert.deepEqual(view.header.badge, { text: "Controls disabled", tone: "warning" })
+    assert.equal(view.body.kind, "message")
+    if (view.body.kind === "message") {
+        assert.equal(view.body.text, DISABLED_TEXT)
+        assert.equal(view.body.tone, "warning")
+    }
+})
+
 test("status enabled=false skips snapshot and reports disabled controls", async () => {
     const { controller, fake, activation } = makeHarness(2000)
     fake.queue("status", okStatus(false))
@@ -334,7 +382,7 @@ test("status failures map errors and keep no snapshot on first load", async () =
     assert.equal(http.error?.message, "DCP request failed (HTTP 500).")
 
     const offline = makeHarness()
-    offline.fake.queue("status", { ok: true, status: 0, json: statusJson() })
+    offline.fake.queue("status", { ok: true, status: 0, json: { output: statusJson() } })
     await offline.controller.activate(offline.activation())
     const offlineState = offline.controller.getState()
     assert.equal(offlineState.phase, "offline")
@@ -353,7 +401,7 @@ test("snapshot failures preserve previous same-target data as stale and disable 
     fake.queue("status", {
         ok: true,
         status: 200,
-        json: { enabled: true, version: "5.0.0", commit: "5555555" },
+        json: { output: { enabled: true, version: "5.0.0", commit: "5555555" } },
     })
     fake.queue("snapshot", failure(500))
     await controller.refresh()
@@ -381,7 +429,7 @@ test("snapshot failures preserve previous same-target data as stale and disable 
     assert.equal(state.stale, true)
 
     fake.queue("status", okStatus())
-    fake.queue("snapshot", { ok: true, status: 0, json: snapshotJson() })
+    fake.queue("snapshot", { ok: true, status: 0, json: { output: snapshotJson() } })
     await controller.refresh()
     state = controller.getState()
     assert.equal(state.phase, "offline")
@@ -647,7 +695,7 @@ test("manual mode awaits explicit write, re-reads snapshot, and updates only aft
     assert.equal(fake.calls.filter((call) => call.method === "status").length, 1)
 
     const verify = fake.defer("snapshot")
-    write.resolve({ ok: true, status: 200, json: {} })
+    write.resolve({ ok: true, status: 200, json: { output: {} } })
     await flush()
     advance(100)
     verify.resolve(okSnapshot({ manualMode: true, canCompress: false }))
@@ -676,7 +724,7 @@ test("manual mode can explicitly turn off", async () => {
     fake.queue("status", okStatus())
     fake.queue("snapshot", okSnapshot({ manualMode: true }))
     await controller.activate(activation())
-    fake.queue("manual", { ok: true, status: 200, json: {} })
+    fake.queue("manual", { ok: true, status: 200, json: { output: {} } })
     fake.queue("snapshot", okSnapshot({ manualMode: false }))
     await controller.setManualMode(false)
     assert.equal(controller.getState().snapshot?.manualMode, false)
@@ -714,7 +762,7 @@ test("manual write success with failed verification keeps the old value and asks
     fake.queue("snapshot", okSnapshot({ manualMode: false }))
     await controller.activate(activation())
 
-    fake.queue("manual", { ok: true, status: 200, json: {} })
+    fake.queue("manual", { ok: true, status: 200, json: { output: {} } })
     fake.queue("snapshot", failure(404))
     await controller.setManualMode(true)
     let state = controller.getState()
@@ -724,7 +772,7 @@ test("manual write success with failed verification keeps the old value and asks
     assert.equal(state.snapshot?.manualMode, false)
     assert.equal(state.phase, "ready")
 
-    fake.queue("manual", { ok: true, status: 200, json: {} })
+    fake.queue("manual", { ok: true, status: 200, json: { output: {} } })
     fake.queue("snapshot", okSnapshot({ manualMode: false }))
     await controller.setManualMode(true)
     state = controller.getState()
@@ -749,7 +797,7 @@ test("manual mode ignores a write response after the session target changed", as
     assert.equal(controller.getState().manualPending, false)
     assert.equal(controller.getState().stale, true)
 
-    write.resolve({ ok: true, status: 200, json: {} })
+    write.resolve({ ok: true, status: 200, json: { output: {} } })
     await pending
     const state = controller.getState()
     assert.equal(state.phase, "offline")
@@ -765,7 +813,7 @@ test("manual mode ignores a verification snapshot after the session target chang
     fake.queue("snapshot", okSnapshot({ manualMode: false }))
     await controller.activate(activation())
 
-    fake.queue("manual", { ok: true, status: 200, json: {} })
+    fake.queue("manual", { ok: true, status: 200, json: { output: {} } })
     const verify = fake.defer("snapshot")
     const pending = controller.setManualMode(true)
     await flush()
@@ -921,7 +969,7 @@ function dryRunResponse(overrides: Partial<CompressPlanPayload> = {}): Response 
     return {
         ok: true,
         status: 200,
-        json: { sessionID: target.sessionId, dryRun: true, plan: planJson(overrides) },
+        json: { output: { sessionID: target.sessionId, dryRun: true, plan: planJson(overrides) } },
     }
 }
 
@@ -930,14 +978,16 @@ function liveResponse(overrides: Partial<CompressResultPayload> = {}): Response 
         ok: true,
         status: 200,
         json: {
-            sessionID: target.sessionId,
-            dryRun: false,
-            stopped: "completed",
-            chunks: 2,
-            rounds: 1,
-            before: 12000,
-            after: 8000,
-            ...overrides,
+            output: {
+                sessionID: target.sessionId,
+                dryRun: false,
+                stopped: "completed",
+                chunks: 2,
+                rounds: 1,
+                before: 12000,
+                after: 8000,
+                ...overrides,
+            },
         },
     }
 }
@@ -1292,7 +1342,7 @@ test("OOB run failures before sending report not started; lost responses are unk
 
     const lostStatus = await previewedHarness()
     lostStatus.controller.requestOobRun()
-    lostStatus.fake.queue("compress", { ok: true, status: 0, json: {} })
+    lostStatus.fake.queue("compress", { ok: true, status: 0, json: { output: {} } })
     lostStatus.fake.queue("status", okStatus())
     lostStatus.fake.queue("snapshot", okSnapshot())
     await lostStatus.controller.runOob()
@@ -1313,7 +1363,7 @@ test("OOB run failures before sending report not started; lost responses are unk
 
     const invalid = await previewedHarness()
     invalid.controller.requestOobRun()
-    invalid.fake.queue("compress", { ok: true, status: 200, json: { dryRun: false } })
+    invalid.fake.queue("compress", { ok: true, status: 200, json: { output: { dryRun: false } } })
     invalid.fake.queue("status", okStatus())
     invalid.fake.queue("snapshot", okSnapshot())
     await invalid.controller.runOob()

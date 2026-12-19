@@ -525,7 +525,7 @@ test("message and loading states render distinct semantic colors and placeholder
     const disabledMessage = byKey(disabledRoot, "panel-message")
     assert.equal(disabledMessage.props.fill, "status-warning-bg")
     assert.equal(disabledMessage.props.border, "status-warning")
-    assert.equal(disabledMessage.children[0]?.props.color, "status-warning-strong")
+    assert.equal(disabledMessage.children[0]?.props.color, "status-warning")
 
     const offlineRoot = render(
         ui,
@@ -656,7 +656,11 @@ test("compression warning note and empty data use warning/neutral boxes in narro
     assert.equal(compression.props.fill, "status-warning-bg")
     assert.equal(compression.props.border, "status-warning")
     assert.equal(compression.props.pad, 8)
-    assert.equal(compression.children[0]?.props.color, "status-warning-strong")
+    assert.equal(compression.children[0]?.props.color, "status-warning")
+    assert.equal(
+        compression.children[0]?.content,
+        "Compression unavailable for this session: needs manual action",
+    )
     const empty = byKey(root, "empty-data")
     assert.equal(empty.props.fill, "bg-weak")
     assert.equal(empty.children[0]?.content, EMPTY_DATA_TEXT)

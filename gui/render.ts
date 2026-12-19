@@ -71,7 +71,7 @@ function messageColors(tone: PanelMessageViewModel["tone"]): MessageColors {
         return {
             fill: "status-warning-bg",
             border: "status-warning",
-            color: "status-warning-strong",
+            color: "status-warning",
         }
     }
     return { fill: "bg-weak", border: "border-base", color: "text-base" }
