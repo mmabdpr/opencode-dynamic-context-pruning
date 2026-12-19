@@ -1108,16 +1108,25 @@ function mergeExperimental(
     }
 }
 
+/**
+ * Merge a logging override layer, keeping only schema-valid values. An invalid
+ * field is ignored so it cannot overwrite a valid value from a previous layer;
+ * `dir: null` stays valid because the schema accepts null there.
+ */
 function mergeLogging(base: LoggingConfig, override?: Partial<LoggingConfig>): LoggingConfig {
     if (!override) return base
 
     return {
-        level: override.level !== undefined ? override.level : base.level,
-        dir: override.dir !== undefined ? override.dir : base.dir,
-        retentionDays: override.retentionDays ?? base.retentionDays,
-        maxFileMB: override.maxFileMB ?? base.maxFileMB,
-        maxTotalMB: override.maxTotalMB ?? base.maxTotalMB,
-        queueMB: override.queueMB ?? base.queueMB,
+        level: isLogLevel(override.level) ? override.level : base.level,
+        dir: override.dir === null || typeof override.dir === "string" ? override.dir : base.dir,
+        retentionDays: isPositiveConfigNumber(override.retentionDays)
+            ? override.retentionDays
+            : base.retentionDays,
+        maxFileMB: isPositiveConfigNumber(override.maxFileMB) ? override.maxFileMB : base.maxFileMB,
+        maxTotalMB: isPositiveConfigNumber(override.maxTotalMB)
+            ? override.maxTotalMB
+            : base.maxTotalMB,
+        queueMB: isPositiveConfigNumber(override.queueMB) ? override.queueMB : base.queueMB,
     }
 }
 

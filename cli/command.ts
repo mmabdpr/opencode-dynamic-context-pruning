@@ -23,7 +23,8 @@ import {
 } from "../lib/logging/catalog"
 import type { EnabledLogLevel } from "../lib/logging/levels"
 import type { LoggingRuntime, StructuredLogger } from "../lib/logging"
-import type { LogScheduler } from "../lib/logging/types"
+import { createSystemLogClock } from "../lib/logging/adapters"
+import type { LogClock, LogScheduler } from "../lib/logging/types"
 import { resolveCliLoggingConfig, type ResolvedCliLoggingConfig } from "./config"
 import { ServerDiscoveryError, type ResolveServerInput } from "./discovery"
 import {
@@ -147,27 +148,35 @@ export function closeLoggingRuntime(
     })
 }
 
+/**
+ * Fixed exit-code to logging-outcome table. Exit 3 is a deadline timeout and
+ * therefore a failed run, never a user cancellation; every unlisted code is a
+ * failure too.
+ */
+const OUTCOME_BY_EXIT_CODE: Readonly<Record<number, LogOutcome>> = {
+    0: "completed",
+    2: "cancelled",
+    3: "failed",
+}
+
 /** Map a CLI exit code to the fixed logging outcome vocabulary. */
 export function loggingOutcomeForExit(exitCode: number): LogOutcome {
-    if (exitCode === 0) {
-        return "completed"
-    }
-    if (exitCode === 2 || exitCode === 3) {
-        return "cancelled"
-    }
-    return "failed"
+    return OUTCOME_BY_EXIT_CODE[exitCode] ?? "failed"
 }
 
 /** Injectable CLI logging lifecycle; production binds the real factory. */
 export interface CliLoggingOptions {
     create: (policy: ResolvedCliLoggingConfig) => LoggingRuntime
     scheduler: LogScheduler
+    /** Injected clock for deterministic START/STOP timing (R-0004). */
+    clock?: LogClock
     flushMs?: number
 }
 
 interface ActiveCliLogging {
     runtime: LoggingRuntime
     scheduler: LogScheduler
+    clock: LogClock
     flushMs: number
 }
 
@@ -196,6 +205,7 @@ function beginCliLogging(
     return {
         runtime,
         scheduler: options.scheduler,
+        clock: options.clock ?? createSystemLogClock(),
         flushMs: options.flushMs ?? DEFAULT_CLI_LOG_FLUSH_MS,
     }
 }
@@ -212,7 +222,7 @@ async function finishCliLogging(
         if (active.runtime.logger.isEnabled("debug")) {
             active.runtime.logger.debug(DCP_EVENTS.pluginStop, {
                 outcome,
-                durationMs: Math.max(0, Date.now() - startedAt),
+                durationMs: Math.max(0, active.clock.now() - startedAt),
             })
         }
     } catch {}
@@ -635,7 +645,8 @@ async function executeCommand(
     args: CommandArgs,
     deps: CommandDependencies,
 ): Promise<number> {
-    const loggingStartedAt = Date.now()
+    const clock = deps.logging?.clock ?? createSystemLogClock()
+    const loggingStartedAt = clock.now()
     const startup = createStartupLogBuffer()
     if (deps.logging) {
         startup.push("debug", DCP_EVENTS.pluginStart, { outcome: "started" })
@@ -725,7 +736,7 @@ async function executeCommand(
 
         const transport = deps.createTransport(server, session.location.directory)
         const onEvent = args.verbose ? (event: CompressEvent) => emitEvent(deps, event) : undefined
-        const startedAt = Date.now()
+        const startedAt = clock.now()
         const outcome: CompressOutcome = await transport.compress(
             {
                 sessionID,
@@ -735,7 +746,7 @@ async function executeCommand(
             },
             onEvent,
         )
-        const elapsedMs = Math.max(0, Date.now() - startedAt)
+        const elapsedMs = Math.max(0, clock.now() - startedAt)
 
         if (outcome.kind === "error") {
             emitFailure(deps, args.json, sessionID, outcome.code)
