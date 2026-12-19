@@ -53,6 +53,10 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(scriptDir, "..", "..")
 const DEFAULT_APP = "/Applications/OpenCode.app/Contents/MacOS/OpenCode"
 const DEFAULT_WIDTHS = [768, 1128]
+const REAL_HOST_WIDTHS = [768, 1128]
+const LAYER_A_ONLY_WIDTHS = [320, 480]
+const HOST_LIMITATION_EVIDENCE =
+    "tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/layer-b/narrow-limitation/REPORT.md"
 const WIDE_WIDTH = 1128
 const EPSILON = 0.5
 
@@ -770,7 +774,7 @@ async function waitForTree(inspector, predicate, description, timeoutMs = 15_000
     throw new Error(`timed out waiting for ${description}; last keys: ${keys}`)
 }
 
-async function captureStep(context, journey, step, _tree, width) {
+async function captureStep(context, journey, step, _tree, width, assertions = null) {
     await settleTrust(context)
     const tree = await readTree(context.inspector)
     const panel = findVisiblePanel(tree.elements, tree.viewport)
@@ -819,6 +823,7 @@ async function captureStep(context, journey, step, _tree, width) {
         viewport: tree.viewport,
         snap: snap ?? null,
         geometry: report,
+        ...(assertions === null ? {} : { assertions }),
     })
     log(`${journey} ${width} ${step}: ${png}`)
     return { tree, report, png }
@@ -1142,6 +1147,101 @@ async function waitForSessionPanelData(context, sessionID, timeoutMs = 120_000) 
     }
 }
 
+async function scrollCardIntoView(context, sessionID, key) {
+    const { inspector } = context
+    let tree = await settleTrust(context, 500)
+    const element = findElement(tree.elements, { key })
+    assert(element, `could not find ${key} before scrolling`)
+    await inspector.request("action", {
+        revision: tree.revision,
+        key,
+        action: "scrollIntoView",
+    })
+    await sleep(350)
+    tree = await readTree(inspector)
+    const panel = panelForSession(tree.elements, tree.viewport, sessionID)
+    assert(panel, `no visible panel for ${sessionID} after scrolling ${key}`)
+    const card = findElement(tree.elements, { key })
+    assert(card, `${key} disappeared after scrollIntoView`)
+    assert(
+        card.path.startsWith(`${panel.path}/`),
+        `${key} does not belong to the visible panel for ${sessionID}`,
+    )
+    assert(
+        rectInside(card.rect, panel.rect),
+        `${key} ${JSON.stringify(card.rect)} is not fully visible in the panel ` +
+            `${JSON.stringify(panel.rect)}`,
+    )
+    for (const child of tree.elements) {
+        if (!child.path.startsWith(`${card.path}/`) || !Array.isArray(child.rect)) continue
+        assert(
+            !horizontalOverflow(child.rect, card.rect),
+            `${child.key ?? child.path} overflows ${key} horizontally ` +
+                `(${JSON.stringify(child.rect)} vs ${JSON.stringify(card.rect)})`,
+        )
+        const parent = tree.elements.find((candidate) => candidate.path === parentPath(child.path))
+        if (parent?.clips === true) {
+            assert(
+                !horizontalOverflow(child.rect, parent.rect),
+                `${child.key ?? child.path} is horizontally clipped by ` +
+                    `${parent.key ?? parent.path}`,
+            )
+        }
+    }
+    return tree
+}
+
+async function captureOobStep(context, journey, session, width, expectAgentless) {
+    const tree = await scrollCardIntoView(context, session.id, "oob-card")
+    const panel = panelForSession(tree.elements, tree.viewport, session.id)
+    const manual = findElement(tree.elements, { key: "manual-card" })
+    const oob = findElement(tree.elements, { key: "oob-card" })
+    assert(panel && manual && oob, "the Manual and OOB cards are not visible in the panel")
+    assert(
+        rectInside(manual.rect, panel.rect),
+        `the entire Manual card is not visible (${JSON.stringify(manual.rect)} vs ` +
+            `${JSON.stringify(panel.rect)})`,
+    )
+    assert(
+        rectInside(oob.rect, panel.rect),
+        `the entire OOB card is not visible (${JSON.stringify(oob.rect)} vs ` +
+            `${JSON.stringify(panel.rect)})`,
+    )
+    const manualSwitch = findElement(tree.elements, { role: "switch", label: "Manual mode" })
+    const instruction = findElement(tree.elements, { key: "oob-instruction" })
+    const timeout = findElement(tree.elements, { key: "oob-timeout" })
+    const preview = findElement(tree.elements, { key: "oob-preview" })
+    const run = findElement(tree.elements, { key: "oob-run" })
+    assert(manualSwitch, "the Manual mode switch is missing")
+    assert(instruction && timeout && preview && run, "the OOB controls are missing")
+    const warning = findElement(tree.elements, { key: "agent-warning" })
+    if (expectAgentless) {
+        assert(warning, "the agentless panel lost its missing-agent warning")
+        for (const [name, control] of [
+            ["Manual mode", manualSwitch],
+            ["OOB instruction", instruction],
+            ["OOB timeout", timeout],
+            ["OOB preview", preview],
+            ["OOB run", run],
+        ]) {
+            assert(control.disabled === true, `${name} must be disabled for an agentless session`)
+        }
+    } else {
+        assert(!warning, "the ready panel must not show the agentless warning")
+        assert(manualSwitch.disabled !== true, "Manual mode must be enabled for an agent session")
+        assert(run.disabled !== true, "OOB run must be enabled for an agent session")
+    }
+    return captureStep(context, journey, "oob", tree, width, {
+        entireOobVisible: rectInside(oob.rect, panel.rect),
+        entireManualVisible: rectInside(manual.rect, panel.rect),
+        manualDisabled: manualSwitch.disabled === true,
+        oobInputsDisabled: instruction.disabled === true && timeout.disabled === true,
+        oobRunDisabled: run.disabled === true,
+        agentWarning: Boolean(warning),
+        scrolledWith: "scrollIntoView",
+    })
+}
+
 async function activateSession(context, session) {
     await openSession(context, session)
     await ensurePanel(context, session.id)
@@ -1241,6 +1341,9 @@ async function journeyReadyPanel(context, width) {
         !findElement(after.elements, { key: "panel-message" }),
         "ready panel shows data, not an error message",
     )
+    if (width === 768) {
+        await captureOobStep(context, "wide-ready-panel", session, width, false)
+    }
 }
 
 async function journeyChatSwitch(context, width) {
@@ -1295,6 +1398,9 @@ async function journeyChatSwitch(context, width) {
         "the warning survives a refresh of the agentless session",
     )
     await captureStep(context, "chat-switch-no-agent", "refocus", refocus, width)
+    if (width === 768) {
+        await captureOobStep(context, "chat-switch-no-agent", agentless, width, true)
+    }
 }
 
 function writeManifest(context) {
@@ -1315,6 +1421,11 @@ function writeManifest(context) {
                 startedAt: context.startedAt,
                 finishedAt: new Date().toISOString(),
                 widths: context.widths,
+                realHostWidths: REAL_HOST_WIDTHS,
+                layerAOnlyWidths: LAYER_A_ONLY_WIDTHS,
+                hostLimitation: HOST_LIMITATION_EVIDENCE,
+                amendedAcceptance:
+                    "Real-host screenshots cover 768/1128; 320/480 are covered by Layer A only.",
                 sessions: context.sessions ?? null,
                 steps: context.manifest.steps,
             },

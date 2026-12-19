@@ -40,15 +40,24 @@ The driver creates a temporary fixture package that:
 
 Then it drives these journeys at 768 and 1128 logical pixels by default:
 
-1. `wide-ready-panel` – before / action (Refresh) / after.
+1. `wide-ready-panel` – before / action (Refresh) / after / OOB.
 2. `chat-switch-no-agent` – first session, second (agentless) session, warning
-   and enabled Refresh, then refresh recovery.
+   and enabled Refresh, then refresh recovery / OOB.
 
-The full acceptance matrix also includes 320 and 480 logical pixels. Pass
-`--widths 320,480,768,1128` on a host that keeps the plugin panel mounted below 768. OpenCode Desktop 2.6.4 on Linux clamps a requested 320px window to 420px
-and zeroes the side, split, and bottom panel regions in its narrow layout, so
-it cannot produce those two captures. The narrow-mode evidence is recorded in
-`narrow-limitation/`; do not substitute a wider capture for a missing width.
+The `oob` step scrolls the out-of-band card fully into view at 768 and asserts
+that the entire OOB and Manual cards are visible. For the ready panel it proves
+Manual mode and out-of-band compression are enabled; for the agentless panel it
+proves both are disabled and the missing-agent warning remains visible.
+
+Real-host screenshots are supported at 768 and 1128 only. The 320 and 480
+matrix points are covered by the Layer A journey driver
+(`tests/gui-journeys.test.ts`). OpenCode Desktop 2.6.4 on Linux clamps a
+requested 320px window to 420px and zeroes the side, split, and bottom panel
+regions below its 768px narrow breakpoint, so the DCP panel cannot be mounted at
+those widths. The reproducible evidence is retained in
+`tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/layer-b/narrow-limitation/`
+(`HOST-ATTEMPTS.md` and `REPORT.md`). Do not substitute a wider capture for a
+missing width, and do not attempt to fabricate 320/480 real-host images.
 
 Artifacts are written to:
 
@@ -60,8 +69,8 @@ tests/visual/artifacts/<head>/layer-b/manifest.json
 
 An independent reviewer must inspect every `.png` and record the verdict
 against the submitted head. The generated `artifacts/` directory is ignored by
-git; retain the PNGs from the reviewed run in the review record or CI artifact
-store.
+git; each reviewed run is retained by force-adding the reviewed head directory
+to the task commit so garbage collection cannot erase the R-0013 evidence.
 
 ## Geometry checks
 
