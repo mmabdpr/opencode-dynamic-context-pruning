@@ -774,6 +774,16 @@ test("composition root uses the declared Session and PanelProps surfaces", () =>
     assert.match(init, /ui as unknown as GuiUi/)
 })
 
+test("window setup reads only the globals the Desktop plugin sandbox exposes", () => {
+    const init = read("gui/init.ts")
+    assert.doesNotMatch(
+        init,
+        /globalThis\s*\./,
+        "the plugin sandbox exposes console but not globalThis",
+    )
+    assert.match(init, /console,/)
+})
+
 test("README records the verified host contract and its remaining caveat", () => {
     const readme = read("README.md").replace(/\s+/g, " ")
     for (const expected of [
