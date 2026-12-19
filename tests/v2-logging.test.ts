@@ -388,6 +388,42 @@ test("status and snapshot RPCs emit one metadata-only completion each", async ()
     }
 })
 
+test("state persistence shares the injected logger through the storage seam", async () => {
+    const h = loggingHarness()
+    const logging = loggingRuntime()
+    const cleanup = await setup(h.ctx as never, setupOptions(logging))
+    try {
+        await h.rpcHandlers.manual({ sessionID: SESSION_ID, enabled: true })
+        await flush(logging)
+
+        const loads = logging.sink.records().filter((record) => record.event === "dcp.state.load")
+        const saves = logging.sink.records().filter((record) => record.event === "dcp.state.save")
+        assert.deepEqual(
+            loads.map((record) => ({
+                sessionId: record.sessionId,
+                outcome: record.outcome,
+                reason: record.reason,
+            })),
+            [{ sessionId: SESSION_ID, outcome: "skipped", reason: "not_found" }],
+        )
+        assert.deepEqual(
+            saves.map((record) => ({
+                sessionId: record.sessionId,
+                outcome: record.outcome,
+                counts: record.counts,
+            })),
+            [{ sessionId: SESSION_ID, outcome: "completed", counts: { tokens: 0 } }],
+        )
+        for (const record of [...loads, ...saves]) {
+            const encoded = JSON.stringify(record)
+            assert.equal(encoded.includes(DIRECTORY), false)
+            assert.equal(encoded.includes("/mem/state"), false)
+        }
+    } finally {
+        await (cleanup as () => void)()
+    }
+})
+
 test("a failing RPC records a fixed internal reason without the raw error", async () => {
     const h = loggingHarness()
     const logging = loggingRuntime()

@@ -12,6 +12,14 @@ import { join } from "path"
 import { setTimeout as delay } from "timers/promises"
 import type { CompressionBlock, PrunedMessageEntry, SessionState, SessionStats } from "./types"
 import type { Logger } from "../logger"
+import {
+    DCP_EVENTS,
+    type DcpEventFields,
+    type DcpEventName,
+    type LogOutcome,
+    type LogReason,
+} from "../logging/catalog"
+import type { StructuredLogger } from "../logging/logger"
 import { OobPublicationBlockedError } from "./publication-error"
 import { serializePruneMessagesState } from "./utils"
 
@@ -105,7 +113,49 @@ export interface PersistedBaselineExpectation {
     token: string | null
 }
 
+/**
+ * Narrow view of the structured metadata logger that persistence needs. The
+ * production `StructuredLogger` satisfies it structurally; tests inject fakes
+ * that record, ignore, or throw. Every call is synchronous and fail-open.
+ */
+export type StatePersistenceLogger = Pick<
+    StructuredLogger,
+    "isEnabled" | "error" | "warn" | "info" | "debug"
+>
+
+type StateLogLevel = "error" | "warn" | "info" | "debug"
+
+/**
+ * Record one metadata-only state outcome. The helper never awaits, never
+ * takes a lock, and swallows every logger failure, so diagnostics can never
+ * change a persistence result, refusal decision, or publication order.
+ */
+export function logStateEvent(
+    log: StatePersistenceLogger | undefined,
+    level: StateLogLevel,
+    event: DcpEventName,
+    fields: DcpEventFields,
+): void {
+    if (!log) {
+        return
+    }
+    try {
+        if (!log.isEnabled(level)) {
+            return
+        }
+        log[level](event, fields)
+    } catch {
+        // Observability is a side channel: never let a logger or sink failure
+        // escape into the persistence path.
+    }
+}
+
 export interface StorageOptions {
+    /**
+     * Structured metadata-only logger for state load/save/refusal/migration
+     * outcomes. Injected at the composition root; absent means no events.
+     */
+    log?: StatePersistenceLogger
     /** Overrides the resolved storage directory (tests). */
     baseDir?: string
     /** Environment seam for the platform data home (tests inject XDG_DATA_HOME). */
@@ -249,6 +299,28 @@ export class PersistedBaselineChangedError extends Error {
     }
 }
 
+/**
+ * Fixed outcome/reason for a failed save. Baseline and unreadable-record
+ * refusals are already recorded as `dcp.state.refused`, so they return
+ * undefined here instead of being logged twice. Raw error text is never
+ * inspected or recorded.
+ */
+function stateSaveFailure(error: unknown): { outcome: LogOutcome; reason?: LogReason } | undefined {
+    if (
+        error instanceof PersistedBaselineChangedError ||
+        error instanceof OobPublicationBlockedError
+    ) {
+        return undefined
+    }
+    if (error instanceof Error && error.name === "AbortError") {
+        return { outcome: "cancelled" }
+    }
+    if (error instanceof PublicationGuardTimeoutError) {
+        return { outcome: "failed", reason: "timeout" }
+    }
+    return { outcome: "failed", reason: "write_failed" }
+}
+
 /** Content of a guard file. A torn or unrecognized record is never reclaimed. */
 interface PublicationGuardRecord {
     host: string
@@ -324,12 +396,24 @@ export function persistedStateToken(state: PersistedSessionState | null): string
 function assertExpectedBaseline(
     result: SessionStateLoadResult,
     expected: PersistedBaselineExpectation,
+    log: StatePersistenceLogger | undefined,
+    sessionId: string,
 ): PersistedSessionState | null {
     if (result.kind === "failed") {
+        logStateEvent(log, "warn", DCP_EVENTS.stateRefused, {
+            sessionId,
+            outcome: "skipped",
+            reason: "unavailable",
+        })
         throw new PersistedBaselineChangedError("unreadable")
     }
     const state = result.kind === "loaded" ? result.state : null
     if (persistedStateToken(state) !== expected.token) {
+        logStateEvent(log, "warn", DCP_EVENTS.stateRefused, {
+            sessionId,
+            outcome: "skipped",
+            reason: "conflict",
+        })
         throw new PersistedBaselineChangedError("changed")
     }
     return state
@@ -341,7 +425,15 @@ function assertExpectedBaseline(
  * the publication instead of substituting an empty baseline and overwriting an
  * unknown record.
  */
-function refuseUnreadablePublication(): never {
+function refuseUnreadablePublication(
+    log: StatePersistenceLogger | undefined,
+    sessionId: string,
+): never {
+    logStateEvent(log, "warn", DCP_EVENTS.stateRefused, {
+        sessionId,
+        outcome: "skipped",
+        reason: "unavailable",
+    })
     throw new OobPublicationBlockedError("validation-failed")
 }
 
@@ -765,6 +857,11 @@ async function writePersistedSessionState(
         })
     }
 
+    logStateEvent(options?.log, "info", DCP_EVENTS.stateSave, {
+        sessionId,
+        outcome: "completed",
+        counts: { tokens: state.stats.totalPruneTokens },
+    })
     logger.info("Saved session state to disk", {
         sessionId,
         totalTokensSaved: state.stats.totalPruneTokens,
@@ -793,6 +890,11 @@ async function publishLocked(
         await discardPublication(atomic, tempPath, logger, sessionId)
         throw error
     }
+    logStateEvent(options?.log, "info", DCP_EVENTS.stateSave, {
+        sessionId,
+        outcome: "completed",
+        counts: { tokens: state.stats.totalPruneTokens },
+    })
     logger.info("Saved session state to disk", {
         sessionId,
         totalTokensSaved: state.stats.totalPruneTokens,
@@ -815,9 +917,9 @@ async function mutatePersistedStateUnderGuard(
     try {
         const result = await loadSessionStateResult(sessionId, logger, options)
         const existing = expectedBaseline
-            ? assertExpectedBaseline(result, expectedBaseline)
+            ? assertExpectedBaseline(result, expectedBaseline, options?.log, sessionId)
             : result.kind === "failed"
-              ? refuseUnreadablePublication()
+              ? refuseUnreadablePublication(options?.log, sessionId)
               : result.kind === "loaded"
                 ? result.state
                 : null
@@ -862,11 +964,12 @@ export async function saveSessionState(
     sessionName?: string,
     options?: StorageOptions,
 ): Promise<void> {
-    try {
-        if (!sessionState.sessionId) {
-            return
-        }
+    const sessionId = sessionState.sessionId
+    if (!sessionId) {
+        return
+    }
 
+    try {
         // The in-memory "compress-pending" marker is an internal bypass, not a
         // user toggle. Persist only the user's real choice: when the marker is
         // active keep whatever manual mode was already stored instead of
@@ -881,7 +984,7 @@ export async function saveSessionState(
             // re-read, comparison, and write share one guarded critical
             // section, so a concurrent in-band commit is never overwritten by
             // the stale migration (R-0009).
-            const target = publicationTarget(sessionState.sessionId, options)
+            const target = publicationTarget(sessionId, options)
             const build = (existing: PersistedSessionState | null) =>
                 buildPersistedSessionState(
                     sessionState,
@@ -894,7 +997,7 @@ export async function saveSessionState(
                 )
             if (target.atomic) {
                 await mutatePersistedStateUnderGuard(
-                    sessionState.sessionId,
+                    sessionId,
                     logger,
                     options,
                     target,
@@ -907,25 +1010,25 @@ export async function saveSessionState(
             // A partial adapter has no guard. Re-read and compare immediately
             // before the in-place write, and fail closed on an inconclusive
             // probe instead of publishing over an unknown record.
-            const current = await loadSessionStateResult(sessionState.sessionId, logger, options)
-            const existing = assertExpectedBaseline(current, expectedBaseline)
-            await writePersistedSessionState(
-                sessionState.sessionId,
-                build(existing),
-                logger,
-                options,
+            const current = await loadSessionStateResult(sessionId, logger, options)
+            const existing = assertExpectedBaseline(
+                current,
+                expectedBaseline,
+                options?.log,
+                sessionId,
             )
+            await writePersistedSessionState(sessionId, build(existing), logger, options)
             return
         }
         if (markerActive) {
-            const target = publicationTarget(sessionState.sessionId, options)
+            const target = publicationTarget(sessionId, options)
             const atomic = target.atomic
             if (atomic) {
                 // The stored manual mode is read while this writer holds the
                 // publication guard, so the write cannot race another
                 // publisher that committed after a stale outside read.
                 await mutatePersistedStateUnderGuard(
-                    sessionState.sessionId,
+                    sessionId,
                     logger,
                     options,
                     target,
@@ -951,16 +1054,16 @@ export async function saveSessionState(
             // in-place write: an inconclusive record must refuse the publication
             // instead of being replaced by an empty baseline snapshot that
             // drops its stored mode, refs, and metrics.
-            const current = await loadSessionStateResult(sessionState.sessionId, logger, options)
+            const current = await loadSessionStateResult(sessionId, logger, options)
             if (current.kind === "failed") {
-                refuseUnreadablePublication()
+                refuseUnreadablePublication(options?.log, sessionId)
             }
             const persistedManualMode =
                 current.kind === "loaded" && typeof current.state.manualMode === "boolean"
                     ? current.state.manualMode
                     : undefined
             await writePersistedSessionState(
-                sessionState.sessionId,
+                sessionId,
                 buildPersistedSessionState(
                     sessionState,
                     sessionName,
@@ -981,12 +1084,20 @@ export async function saveSessionState(
             false,
             options,
         )
-        await writePersistedSessionState(sessionState.sessionId, state, logger, options)
+        await writePersistedSessionState(sessionId, state, logger, options)
     } catch (error: any) {
         logger.error("Failed to save session state", {
-            sessionId: sessionState.sessionId,
+            sessionId: sessionId,
             error: error?.message,
         })
+        const failure = stateSaveFailure(error)
+        if (failure) {
+            logStateEvent(options?.log, "warn", DCP_EVENTS.stateSave, {
+                sessionId,
+                outcome: failure.outcome,
+                reason: failure.reason,
+            })
+        }
         if (options?.throwOnError) {
             throw error
         }
@@ -1021,6 +1132,11 @@ export async function loadSessionStateResult(
             content = await io.readFile(filePath, "utf-8")
         } catch (error) {
             if (isMissingFileError(error)) {
+                logStateEvent(options?.log, "info", DCP_EVENTS.stateLoad, {
+                    sessionId,
+                    outcome: "skipped",
+                    reason: "not_found",
+                })
                 return { kind: "missing" }
             }
             throw error
@@ -1038,6 +1154,11 @@ export async function loadSessionStateResult(
             !state.stats ||
             !hasNudgeFormat
         ) {
+            logStateEvent(options?.log, "warn", DCP_EVENTS.stateLoad, {
+                sessionId,
+                outcome: "failed",
+                reason: "invalid_request",
+            })
             logger.warn("Invalid session state file, ignoring", {
                 sessionId: sessionId,
             })
@@ -1092,12 +1213,21 @@ export async function loadSessionStateResult(
         }
         state.nudges.iterationNudgeAnchors = dedupedIterationAnchors
 
+        logStateEvent(options?.log, "info", DCP_EVENTS.stateLoad, {
+            sessionId,
+            outcome: "completed",
+        })
         logger.info("Loaded session state from disk", {
             sessionId: sessionId,
         })
 
         return { kind: "loaded", state }
     } catch (error: any) {
+        logStateEvent(options?.log, "warn", DCP_EVENTS.stateLoad, {
+            sessionId,
+            outcome: "failed",
+            reason: "internal",
+        })
         logger.warn("Failed to load session state", {
             sessionId: sessionId,
             error: error?.message,
@@ -1157,33 +1287,45 @@ export async function saveManualModeSetting(
     logger: Logger,
     options?: StorageOptions,
 ): Promise<void> {
-    const target = publicationTarget(sessionId, options)
-    const atomic = target.atomic
-    if (atomic) {
-        // The full state is loaded and mutated while this writer holds the
-        // publication guard, so a block another publisher committed after an
-        // outside read can never be replaced with the older snapshot.
-        await mutatePersistedStateUnderGuard(
-            sessionId,
-            logger,
-            options,
-            target,
-            atomic,
-            (existing) => {
-                const state = existing ?? emptyPersistedState(manualMode, options)
-                state.manualMode = manualMode
-                state.lastUpdated = nowIso(options)
-                return state
-            },
-        )
-        return
-    }
+    try {
+        const target = publicationTarget(sessionId, options)
+        const atomic = target.atomic
+        if (atomic) {
+            // The full state is loaded and mutated while this writer holds the
+            // publication guard, so a block another publisher committed after an
+            // outside read can never be replaced with the older snapshot.
+            await mutatePersistedStateUnderGuard(
+                sessionId,
+                logger,
+                options,
+                target,
+                atomic,
+                (existing) => {
+                    const state = existing ?? emptyPersistedState(manualMode, options)
+                    state.manualMode = manualMode
+                    state.lastUpdated = nowIso(options)
+                    return state
+                },
+            )
+            return
+        }
 
-    const existing = await loadSessionState(sessionId, logger, options)
-    const state = existing ?? emptyPersistedState(manualMode, options)
-    state.manualMode = manualMode
-    state.lastUpdated = nowIso(options)
-    await writePersistedSessionState(sessionId, state, logger, options)
+        const existing = await loadSessionState(sessionId, logger, options)
+        const state = existing ?? emptyPersistedState(manualMode, options)
+        state.manualMode = manualMode
+        state.lastUpdated = nowIso(options)
+        await writePersistedSessionState(sessionId, state, logger, options)
+    } catch (error) {
+        const failure = stateSaveFailure(error)
+        if (failure) {
+            logStateEvent(options?.log, "warn", DCP_EVENTS.stateSave, {
+                sessionId,
+                outcome: failure.outcome,
+                reason: failure.reason,
+            })
+        }
+        throw error
+    }
 }
 
 export interface AggregatedStats {

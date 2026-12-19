@@ -1,5 +1,11 @@
 import type { Logger } from "../logger"
-import { loadSessionState, type PersistedSessionState, type StorageOptions } from "./persistence"
+import { DCP_EVENTS } from "../logging/catalog"
+import {
+    loadSessionState,
+    logStateEvent,
+    type PersistedSessionState,
+    type StorageOptions,
+} from "./persistence"
 import type { CompressionBlock, PrunedMessageEntry, WithParts } from "./types"
 
 export interface ForkBoundary {
@@ -298,17 +304,32 @@ export async function migrateForkStateForSession(
             | { sessionID?: string; boundary?: ForkBoundary }
             | undefined
         if (!fork?.sessionID) {
+            logStateEvent(options.log, "info", DCP_EVENTS.stateMigrated, {
+                sessionId,
+                outcome: "skipped",
+                reason: "not_found",
+            })
             return null
         }
 
         const parentState = await loadSessionState(fork.sessionID, logger, options)
         if (!parentState) {
+            logStateEvent(options.log, "info", DCP_EVENTS.stateMigrated, {
+                sessionId,
+                outcome: "skipped",
+                reason: "not_found",
+            })
             return null
         }
 
         const parentResult = await client.session.messages({ path: { id: fork.sessionID } })
         const parentMessages = (parentResult?.data ?? parentResult) as WithParts[]
         if (!Array.isArray(parentMessages) || parentMessages.length === 0) {
+            logStateEvent(options.log, "info", DCP_EVENTS.stateMigrated, {
+                sessionId,
+                outcome: "skipped",
+                reason: "not_found",
+            })
             return null
         }
 
@@ -320,6 +341,11 @@ export async function migrateForkStateForSession(
             options.now,
         )
         if (!remapped) {
+            logStateEvent(options.log, "info", DCP_EVENTS.stateMigrated, {
+                sessionId,
+                outcome: "skipped",
+                reason: "unsupported",
+            })
             logger.warn("Fork state migration skipped: no reliable parent prefix", {
                 sessionId,
                 parentId: fork.sessionID,
@@ -327,6 +353,11 @@ export async function migrateForkStateForSession(
             return null
         }
 
+        logStateEvent(options.log, "info", DCP_EVENTS.stateMigrated, {
+            sessionId,
+            outcome: "completed",
+            counts: { messages: remapped.mappedMessageKeys },
+        })
         logger.info("Fork state migrated", {
             sessionId,
             parentId: fork.sessionID,
@@ -339,6 +370,11 @@ export async function migrateForkStateForSession(
 
         return remapped.state
     } catch (error: any) {
+        logStateEvent(options.log, "warn", DCP_EVENTS.stateMigrated, {
+            sessionId,
+            outcome: "failed",
+            reason: "internal",
+        })
         logger.warn("Fork state migration failed", {
             sessionId,
             error: error?.message ?? String(error),
