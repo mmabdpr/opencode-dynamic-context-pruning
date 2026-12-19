@@ -204,12 +204,14 @@ summaries, or other conversation content. Enable a local debug session in
 
 `DCP_LOG_LEVEL` overrides the configured level and `DCP_LOG_DIR` overrides
 `logging.dir`. The default directory is
-`${XDG_STATE_HOME:-$HOME/.local/state}/opencode/dcp/logs`; segments rotate at 8 MiB or
-one hour and are retained for 7 days under a 128 MiB budget. Follow them with:
+`${XDG_STATE_HOME:-$HOME/.local/state}/opencode/dcp/logs`; the active segment is
+`server-<timestamp>-<pid>-<token>.ndjson.open` and is renamed to `.ndjson` only when it
+seals, so the watch glob includes both names. Segments rotate at 8 MiB or one hour and
+are retained for 7 days under a 128 MiB budget. Follow them with:
 
 ```bash
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/dcp/logs"
-tail -F "$LOG_DIR"/server-*.ndjson | jq -c '{ts, level, event, outcome, reason, durationMs}'
+tail -F "$LOG_DIR"/server-*.ndjson* | jq -c '{ts, level, event, outcome, reason, durationMs}'
 ```
 
 The level defaults to `warn`; the legacy `debug: true` flag maps to debug when no level

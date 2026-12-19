@@ -6,6 +6,7 @@ import { createStructuredLogger, type LogLimits, type StructuredLogger } from ".
 import { createNdjsonSink, defaultLogDirectory, type LogSink } from "./sink"
 import type { LogClock, LogScheduler } from "./types"
 import type { LogLevel } from "./levels"
+import type { ResolvedLoggingConfig } from "../config"
 
 /**
  * Composition root for the standalone logger. Production resolves the real
@@ -137,27 +138,32 @@ export function createLoggingRuntime(options: LoggingRuntimeOptions): LoggingRun
 /**
  * Effective plugin logging policy resolved once by the V2 setup composition
  * root from the plugin config, the legacy `debug` flag, and the process
- * environment. `dir: null` means "use the default XDG state directory".
+ * environment. This is the same resolved type the config layer produces, and it
+ * is the single source of truth for the level, directory, retention, rotation,
+ * total-size, and queue budgets. `dir: null` means "use the default XDG state
+ * directory".
  */
-export interface PluginLoggingPolicy {
-    level: LogLevel
-    dir: string | null
-    retentionDays: number
-    maxFileMB: number
-    maxTotalMB: number
-    queueMB: number
-}
+export type PluginLoggingPolicy = ResolvedLoggingConfig
 
 /**
  * Setup-level logging seam. Tests provide a fully injected runtime; otherwise
- * the policy supplies the level, directory, retention/rotation budgets, and
- * queue cap. The role/component identify the server runtime in every record.
+ * the policy supplies the level, directory, and every budget: retention,
+ * rotation, and total size are read from the policy, and the queue cap is
+ * derived from `policy.queueMB`. Only `level` and `directory` may be overridden
+ * per call, so a caller cannot silently diverge from the resolved budgets.
+ * `limits` tunes the writer below those budgets (batching, flush cadence, and
+ * the warn reserve); its `queueBytes` field is policy-owned and not injectable.
+ * The role/component identify the server runtime in every record.
  */
 export interface PluginLoggingOptions extends Partial<
-    Omit<LoggingRuntimeOptions, "level" | "role" | "component">
+    Omit<
+        LoggingRuntimeOptions,
+        "level" | "role" | "component" | "retentionDays" | "maxFileMB" | "maxTotalMB"
+    >
 > {
     level?: LogLevel
     runtime?: LoggingRuntime
+    limits?: Omit<Partial<LogLimits>, "queueBytes">
 }
 
 export function resolvePluginLogging(
@@ -182,6 +188,10 @@ export function resolvePluginLogging(
         clock: options.clock,
         scheduler: options.scheduler,
         random: options.random,
+        // The resolved policy owns every budget: retention/rotation/total
+        // sizes reach the sink from the policy fields below, and the queue cap
+        // is derived from policy.queueMB here. options.limits only tunes the
+        // writer below that cap.
         limits: { ...options.limits, queueBytes: queueBytesFor(policy.queueMB) },
         fs: options.fs,
         retentionDays: policy.retentionDays,

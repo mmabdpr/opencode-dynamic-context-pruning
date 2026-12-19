@@ -758,25 +758,51 @@ test("plugin setup with the default warn policy creates no log directory", async
     assert.equal(seams.mem.directories.size, 0, "the sink never opens a directory")
 })
 
-test("plugin setup without a logging seam reads the process environment", async () => {
-    const previous = process.env.DCP_LOG_LEVEL
-    process.env.DCP_LOG_LEVEL = "off"
+test("plugin setup without an injected environment reads the process environment", async () => {
+    const previousLevel = process.env.DCP_LOG_LEVEL
+    const previousDir = process.env.DCP_LOG_DIR
+    const h = loggingHarness()
+    const seams = realLoggingSeams()
+    const directory = "/mem/process-env-logs"
+    process.env.DCP_LOG_LEVEL = "debug"
+    process.env.DCP_LOG_DIR = directory
     try {
-        const h = loggingHarness()
         const cleanup = await setup(h.ctx as never, {
-            config: configSeam(),
+            config: configFileSeam(JSON.stringify({ logging: { level: "error" } })),
             logger: loggerSeam(),
             prompts: promptSeam(),
             storage: storageSeam(),
             lock: lockSeam(),
             now: () => 1_000,
+            // No `env` seam: the composition root must fall back to process.env.
+            logging: {
+                fs: seams.mem.fs,
+                clock: seams.clock,
+                scheduler: seams.scheduler.scheduler,
+                pid: 11,
+                instanceId: "server-11-process-env",
+            },
         })
         await (cleanup as () => void)()
     } finally {
-        if (previous === undefined) {
+        if (previousLevel === undefined) {
             delete process.env.DCP_LOG_LEVEL
         } else {
-            process.env.DCP_LOG_LEVEL = previous
+            process.env.DCP_LOG_LEVEL = previousLevel
+        }
+        if (previousDir === undefined) {
+            delete process.env.DCP_LOG_DIR
+        } else {
+            process.env.DCP_LOG_DIR = previousDir
         }
     }
+    await settle(seams.scheduler)
+
+    const files = [...seams.mem.files.keys()].filter((path) => path.startsWith(`${directory}/`))
+    assert.equal(files.length, 1, "DCP_LOG_DIR from the process environment receives the segment")
+    const events = writtenRecords(seams.mem).map((record) => record.event)
+    assert.ok(
+        events.includes("dcp.plugin.start"),
+        "DCP_LOG_LEVEL=debug from the process environment reaches the sink",
+    )
 })

@@ -52,7 +52,8 @@ DCP_LOG_LEVEL=debug DCP_LOG_DIR="$PWD/dcp-logs" opencode
 
 The default directory is
 `${XDG_STATE_HOME:-$HOME/.local/state}/opencode/dcp/logs`. The sink writes one active
-`<role>-*.ndjson` segment per process and seals it on rotation or shutdown:
+`<role>-<timestamp>-<pid>-<token>.ndjson.open` segment per process and seals it by
+renaming it to `<role>-<timestamp>-<pid>-<token>.ndjson` on rotation or shutdown:
 
 - rotate at `logging.maxFileMB` mebibytes (default `8`) or after one hour,
 - delete sealed segments older than `logging.retentionDays` days (default `7`),
@@ -60,14 +61,15 @@ The default directory is
 
 ```bash
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/dcp/logs"
-tail -F "$LOG_DIR"/server-*.ndjson | jq -c '{ts, level, event, outcome, reason, durationMs, counts}'
+tail -F "$LOG_DIR"/server-*.ndjson* | jq -c '{ts, level, event, outcome, reason, durationMs, counts}'
 ```
 
-`tail -F` keeps reading a segment that rotates or is replaced in place. A brand-new
-segment name created by rotation is not part of the original shell glob, so re-run the
-command if you need to follow the next segment.
+The glob includes the `.ndjson.open` suffix, so a fresh debug run is followed while its
+first segment is still active; the seal rename keeps `tail -F` on the same file. A
+brand-new segment name created by rotation is not part of the original shell glob, so
+re-run the command if you need to follow the next segment.
 
-The CLI writes `cli-*.ndjson` records into the same directory with its own role prefix.
+The CLI writes `cli-*.ndjson*` records into the same directory with its own role prefix.
 The plugin and CLI can run at the same time; each process appends to its own segment.
 
 ## Budgets and failure behavior
