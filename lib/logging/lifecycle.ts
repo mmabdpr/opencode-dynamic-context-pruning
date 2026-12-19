@@ -1,0 +1,114 @@
+import { randomBytes } from "node:crypto"
+import { homedir as osHomedir } from "node:os"
+import { createNodeLogFs } from "./fs"
+import { createStructuredLogger, type LogLimits, type StructuredLogger } from "./logger"
+import { createNdjsonSink, defaultLogDirectory, type LogSink } from "./sink"
+import { createNodeLogScheduler, systemLogClock, type LogClock, type LogScheduler } from "./types"
+import type { LogLevel } from "./levels"
+
+/**
+ * Composition root for the standalone logger. Production resolves the real
+ * Node adapters exactly once; tests inject a sink/clock/scheduler so no unit
+ * test touches the filesystem or a real timer.
+ */
+export type LogRole = "server" | "cli" | "tui" | "worker"
+
+export interface LoggingRuntimeOptions {
+    level: LogLevel
+    role: LogRole
+    component: string
+    directory?: string
+    env?: Record<string, string | undefined>
+    homedir?: () => string
+    pid?: number
+    instanceId?: string
+    dcpVersion?: string
+    commit?: string
+    sink?: LogSink
+    clock?: LogClock
+    scheduler?: LogScheduler
+    random?: () => string
+    limits?: Partial<LogLimits>
+}
+
+export interface LoggingRuntime {
+    logger: StructuredLogger
+    close(): Promise<void>
+}
+
+const PROCESS_ENV = process.env
+const PROCESS_HOME = osHomedir
+const PROCESS_PID = process.pid
+
+function defaultRandomToken(): string {
+    return randomBytes(6).toString("hex")
+}
+
+function createInstanceId(role: LogRole, pid: number, random: () => string): string {
+    return `${role}-${String(pid)}-${random()}`
+}
+
+export function createLoggingRuntime(options: LoggingRuntimeOptions): LoggingRuntime {
+    const env = options.env ?? PROCESS_ENV
+    const homedir = options.homedir ?? PROCESS_HOME
+    const pid = options.pid ?? PROCESS_PID
+    const clock = options.clock ?? systemLogClock
+    const scheduler = options.scheduler ?? createNodeLogScheduler()
+    const random = options.random ?? defaultRandomToken
+    const sink =
+        options.sink ??
+        createNdjsonSink({
+            fs: createNodeLogFs(),
+            clock,
+            directory: options.directory ?? defaultLogDirectory(env, homedir()),
+            role: options.role,
+            pid,
+            random,
+            env,
+            homedir: homedir(),
+        })
+    const logger = createStructuredLogger({
+        level: options.level,
+        component: options.component,
+        role: options.role,
+        pid,
+        instanceId: options.instanceId ?? createInstanceId(options.role, pid, random),
+        sink,
+        clock,
+        scheduler,
+        limits: options.limits,
+        dcpVersion: options.dcpVersion,
+        commit: options.commit,
+    })
+    return {
+        logger,
+        close: () => logger.close(),
+    }
+}
+
+/**
+ * Setup-level logging seam. Tests provide a fully injected runtime; until the
+ * config slice lands, the legacy `debug` flag selects debug vs the warn
+ * default. The role/component identify the server runtime in every record.
+ */
+export interface PluginLoggingOptions extends Partial<
+    Omit<LoggingRuntimeOptions, "level" | "role" | "component">
+> {
+    level?: LogLevel
+    runtime?: LoggingRuntime
+}
+
+export function resolvePluginLogging(
+    debug: boolean,
+    options: PluginLoggingOptions = {},
+): LoggingRuntime {
+    if (options.runtime) {
+        return options.runtime
+    }
+    return createLoggingRuntime({
+        ...options,
+        level: options.level ?? (debug ? "debug" : "warn"),
+        role: "server",
+        component: "plugin",
+    })
+}

@@ -88,6 +88,7 @@ import {
 } from "./compress-rpc"
 import { getPluginIdentity } from "../plugin-identity"
 import { registerV2CommandHost, type V2CommandHost } from "./command-host"
+import { resolvePluginLogging, type PluginLoggingOptions } from "../logging"
 
 // Extension point for future model-invisible V2 reports. Never use synthetic()
 // here: its text would enter the model's context, unlike V1 ignored messages.
@@ -210,6 +211,12 @@ export interface SetupOptions {
     config?: ConfigOptions
     /** Injects logger environment/home access so tests never probe the real home. */
     logger?: LoggerDependencies
+    /**
+     * Injects the structured metadata logger. Tests pass a runtime built with
+     * an in-memory sink and fake clock/scheduler; production resolves the real
+     * NDJSON sink under the XDG state directory.
+     */
+    logging?: PluginLoggingOptions
     /**
      * Injects prompt-store I/O and environment so registration tests never read
      * or write the real prompt directories. Production keeps the real adapters.
@@ -377,6 +384,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         return
     }
     const logger = new Logger(config.debug, options.logger)
+    const logging = resolvePluginLogging(config.debug, options.logging)
+    const structuredLog = logging.logger
     const prompts = new PromptStore(
         logger,
         ctx.location.directory,
@@ -1081,7 +1090,14 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     type: "text",
                     text,
                 }))
-                await logger.saveContext(event.sessionID, view.messages)
+                let summaryParts = 0
+                for (const message of view.messages) {
+                    summaryParts += message.parts.length
+                }
+                structuredLog.info("dcp.context.summary", {
+                    sessionId: event.sessionID,
+                    counts: { messages: view.messages.length, parts: summaryParts },
+                })
             })
             return serial(event.sessionID, runHook)
         })
@@ -1919,6 +1935,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     const disposeCommandHost = registerV2CommandHost(ctx.location.directory, commandHost)
     emitCompressEvent = (name, data) => registration.events.emit(name, data as never)
     logger.info("DCP V2 initialized")
+    structuredLog.info("dcp.plugin.start", { outcome: "started" })
     return () => {
         sessions.clear()
         limits.clear()
@@ -1928,5 +1945,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         oobRuntime.runs.clear()
         oobSessions.clear()
         disposeCommandHost()
+        structuredLog.info("dcp.plugin.stop", { outcome: "completed" })
+        void logging.close()
     }
 }
