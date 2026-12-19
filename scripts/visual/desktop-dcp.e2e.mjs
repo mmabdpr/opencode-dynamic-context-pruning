@@ -1229,13 +1229,19 @@ async function captureOobStep(context, journey, session, width, expectAgentless)
     } else {
         assert(!warning, "the ready panel must not show the agentless warning")
         assert(manualSwitch.disabled !== true, "Manual mode must be enabled for an agent session")
-        assert(run.disabled !== true, "OOB run must be enabled for an agent session")
+        assert(
+            instruction.disabled !== true && timeout.disabled !== true,
+            "OOB inputs must be enabled for an agent session",
+        )
+        assert(preview.disabled !== true, "OOB preview must be enabled for an agent session")
+        assert(run.disabled === true, "OOB run stays disabled until a preview is confirmed")
     }
     return captureStep(context, journey, "oob", tree, width, {
         entireOobVisible: rectInside(oob.rect, panel.rect),
         entireManualVisible: rectInside(manual.rect, panel.rect),
         manualDisabled: manualSwitch.disabled === true,
         oobInputsDisabled: instruction.disabled === true && timeout.disabled === true,
+        oobPreviewDisabled: preview.disabled === true,
         oobRunDisabled: run.disabled === true,
         agentWarning: Boolean(warning),
         scrolledWith: "scrollIntoView",
