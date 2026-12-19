@@ -300,6 +300,7 @@ async function invokeCompress(
     server: RpcServerLike,
     target: GuiTarget,
     input: CompressRequestPayload,
+    requestDryRun: boolean,
 ): Promise<CompressResult<CompressResultPayload>> {
     if (!server.IsLive()) {
         return compressFailure("offline", RPC_MESSAGES.offline, false)
@@ -332,9 +333,15 @@ async function invokeCompress(
     }
 
     if (!isCompressResult(response.json)) {
-        if (outOfRangePlanTimeout(response.json)) {
+        if (requestDryRun && outOfRangePlanTimeout(response.json)) {
             return compressFailure("invalid", COMPRESS_PLAN_TIMEOUT_MESSAGE, true)
         }
+        return compressFailure("invalid", RPC_MESSAGES.invalid, true)
+    }
+    // A response whose dryRun flag disagrees with the request is a protocol
+    // mismatch: reject it here so no caller reads plan, stopped, before or after
+    // from the wrong shape.
+    if (response.json.dryRun !== requestDryRun) {
         return compressFailure("invalid", RPC_MESSAGES.invalid, true)
     }
     return { ok: true, data: response.json }
@@ -365,6 +372,7 @@ export function requestCompressDryRun(
         server,
         target,
         compressRequest(target.sessionId, instruction, timeoutMinutes, true),
+        true,
     )
 }
 
@@ -381,6 +389,7 @@ export function requestCompressRun(
         server,
         target,
         compressRequest(target.sessionId, instruction, timeoutMinutes, false),
+        false,
     )
 }
 

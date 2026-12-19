@@ -379,6 +379,23 @@ test("the GUI timeout bound covers one to 240 seconds in minutes", () => {
     assert.equal(isCompressTimeoutInRange(Number.NaN), false)
 })
 
+test("compress responses whose dryRun flag disagrees with the request are rejected", async () => {
+    const expected = { ok: false, kind: "invalid", message: RPC_MESSAGES.invalid, sent: true }
+    const liveRenderedAsDryRun = fakeServer({
+        ok: true,
+        status: 200,
+        json: { sessionID: target.sessionId, dryRun: false },
+    })
+    assert.deepEqual(await requestCompressDryRun(liveRenderedAsDryRun, target, "", 4), expected)
+
+    const dryRenderedAsLiveRun = fakeServer({
+        ok: true,
+        status: 200,
+        json: { sessionID: target.sessionId, dryRun: true, plan: planFixture() },
+    })
+    assert.deepEqual(await requestCompressRun(dryRenderedAsLiveRun, target, "", 4), expected)
+})
+
 test("typed compress failures map from JSON bodies without trusting status alone", async () => {
     const expected = [
         ["permissionDenied", "permission-denied"],

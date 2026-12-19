@@ -57,6 +57,28 @@ export interface PanelController {
     connectionChanged(connected: boolean): Promise<void>
 }
 
+export function runFailure(failure: CompressFailure): OobFailure {
+    switch (failure.kind) {
+        case "permission-denied":
+            return oobFailure("permission-denied")
+        case "already-running":
+            return oobFailure("already-running")
+        case "run-failed":
+            return oobFailure("run-failed")
+        case "unavailable":
+            return oobFailure("not-started", `Compression did not start: ${failure.message}`)
+        case "offline":
+        case "invalid":
+            // An unsent request cannot still be running, so an invalid input
+            // stays not-started; only a sent request with no result is unknown.
+            return failure.sent
+                ? oobFailure("unknown-outcome")
+                : oobFailure("not-started", `${failure.message} Compression did not start.`)
+        default:
+            return oobFailure("unknown-outcome")
+    }
+}
+
 export function createController(deps: ControllerDependencies): PanelController {
     let state = createInitialState()
     let current: { target: GuiTarget; server: RpcServerLike } | null = null
@@ -292,25 +314,6 @@ export function createController(deps: ControllerDependencies): PanelController 
             return oobFailure(failure.kind)
         }
         return oobFailure("preview-failed", failure.message)
-    }
-
-    function runFailure(failure: CompressFailure): OobFailure {
-        switch (failure.kind) {
-            case "permission-denied":
-                return oobFailure("permission-denied")
-            case "already-running":
-                return oobFailure("already-running")
-            case "run-failed":
-                return oobFailure("run-failed")
-            case "unavailable":
-                return oobFailure("not-started", `Compression did not start: ${failure.message}`)
-            case "offline":
-                return failure.sent
-                    ? oobFailure("unknown-outcome")
-                    : oobFailure("not-started", `${failure.message} Compression did not start.`)
-            default:
-                return oobFailure("unknown-outcome")
-        }
     }
 
     async function runPreview(
