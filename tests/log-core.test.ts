@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { Buffer } from "node:buffer"
 import test from "node:test"
 import {
+    DCP_COUNT_KEYS,
     DCP_EVENTS,
     DCP_EVENT_NAMES,
     LOG_OUTCOMES,
@@ -138,10 +139,11 @@ test("free text, paths, URLs, and raw errors never reach the record", () => {
             durationMs: Number.NaN,
             counts: {
                 "not a valid key": 1,
-                badValue: Number.NaN,
-                negative: -2,
-                text: SENTINEL,
-                ok: 2.7,
+                "PRIVATE PROMPT": 1,
+                messages: Number.NaN,
+                parts: -2,
+                tools: SENTINEL as unknown as number,
+                dropped: 2.7,
             },
         },
     })
@@ -166,38 +168,90 @@ test("free text, paths, URLs, and raw errors never reach the record", () => {
     ]) {
         assert.equal(key in record, false, `${key} must be omitted`)
     }
-    assert.deepEqual(record.counts, { ok: 3 })
+    assert.deepEqual(record.counts, { dropped: 3 })
 })
 
-test("count objects are bounded to 32 valid numeric keys", () => {
-    const counts: Record<string, number> = {}
-    for (let index = 0; index < 40; index += 1) {
-        counts[`k${index}`] = index
+test("identifier-shaped filenames and arbitrary secret-like tokens are rejected", () => {
+    const line = buildRecordLine({
+        ...baseInput(),
+        fields: {
+            sessionId: "notes.txt",
+            opId: "README.md",
+            parentOpId: "secret.token",
+            runId: "package.json",
+            counts: { messages: 1 },
+        },
+    })
+    assert.ok(line)
+    const record = JSON.parse(line) as Record<string, unknown>
+    for (const key of ["sessionId", "opId", "parentOpId", "runId"]) {
+        assert.equal(key in record, false, `${key} must not admit a bare filename`)
+    }
+    assert.deepEqual(record.counts, { messages: 1 })
+
+    const valid = buildRecordLine({
+        ...baseInput(),
+        fields: {
+            sessionId: "ses_abc123",
+            opId: "op-1",
+            parentOpId: "op-0",
+            runId: "run_123",
+        },
+    })
+    assert.ok(valid)
+    assert.deepEqual(
+        Object.keys(JSON.parse(valid) as object).filter((key) =>
+            ["sessionId", "opId", "parentOpId", "runId"].includes(key),
+        ),
+        ["sessionId", "opId", "parentOpId", "runId"],
+    )
+
+    const uuid = "123e4567-e89b-42d3-a456-426614174000"
+    const uuidLine = buildRecordLine({
+        ...baseInput(),
+        fields: { opId: uuid, parentOpId: uuid, runId: uuid },
+    })
+    assert.ok(uuidLine)
+    const uuidRecord = JSON.parse(uuidLine) as Record<string, unknown>
+    assert.equal(uuidRecord.opId, uuid)
+    assert.equal(uuidRecord.parentOpId, uuid)
+    assert.equal(uuidRecord.runId, uuid)
+})
+
+test("count keys come only from the fixed vocabulary", () => {
+    const counts: Record<string, number> = {
+        messages: 1,
+        parts: 2,
+        tools: 3,
+        tokens: 4,
+        characters: 5,
+        dropped: 6,
+        secret: 7,
+        "notes.txt": 8,
     }
     const line = buildRecordLine({ ...baseInput(), fields: { counts } })
     assert.ok(line)
     const record = JSON.parse(line) as Record<string, unknown>
-    assert.equal(Object.keys(record.counts as object).length, 32)
+    assert.deepEqual(record.counts, {
+        messages: 1,
+        parts: 2,
+        tools: 3,
+        tokens: 4,
+        characters: 5,
+        dropped: 6,
+    })
+    assert.equal(Object.keys(record.counts as object).length, DCP_COUNT_KEYS.length)
+    assert.equal("secret" in (record.counts as object), false)
 })
 
-test("records larger than 2 KiB are rejected instead of truncated", () => {
-    const counts: Record<string, number> = {}
-    for (let index = 0; index < 32; index += 1) {
-        counts[`k${"x".repeat(25)}${String(index).padStart(2, "0")}`] =
-            Number.MAX_SAFE_INTEGER - index
-    }
-    const fields = {
-        sessionId: `s${"a".repeat(127)}`,
-        opId: `o${"a".repeat(127)}`,
-        parentOpId: `p${"a".repeat(127)}`,
-        runId: `r${"a".repeat(127)}`,
-        counts,
-    }
-    const oversized = buildRecordLine({ ...baseInput(), fields })
-    assert.equal(oversized, undefined)
-
-    const small = buildRecordLine(baseInput()) as string
-    assert.ok(Buffer.byteLength(small) <= MAX_RECORD_BYTES)
+test("records above the byte cap are rejected instead of truncated", () => {
+    const line = buildRecordLine(baseInput())
+    assert.ok(line)
+    const exact = Buffer.byteLength(line)
+    assert.equal(MAX_RECORD_BYTES, 2 * 1024)
+    assert.equal(buildRecordLine(baseInput(), exact), line)
+    assert.equal(buildRecordLine(baseInput(), exact - 1), undefined)
+    assert.ok(Buffer.byteLength(line) <= MAX_RECORD_BYTES)
 })
 
 test("invalid envelopes are rejected", () => {

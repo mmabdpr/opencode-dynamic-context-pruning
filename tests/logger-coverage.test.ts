@@ -77,3 +77,21 @@ test("the disabled facade behaves like the enabled one: it only resolves", async
     assert.deepEqual(tracking.writes, [])
     assert.equal(tracking.attempts(), 1)
 })
+
+test("home and observer failures never reject construction or logging", async () => {
+    const logger = new Logger(true, {
+        env: {},
+        homedir: () => {
+            throw new Error(`home ${SENTINEL}`)
+        },
+        captureStack: () => {
+            throw new Error(`observer ${SENTINEL}`)
+        },
+    })
+
+    await assert.doesNotReject(logger.debug(`debug ${SENTINEL}`))
+    await assert.doesNotReject(logger.info(`info ${SENTINEL}`))
+    await assert.doesNotReject(logger.warn(`warn ${SENTINEL}`))
+    await assert.doesNotReject(logger.error(`error ${SENTINEL}`))
+    assert.equal(logger.enabled, true)
+})

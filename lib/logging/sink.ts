@@ -25,6 +25,13 @@ export const LOG_ROTATE_AFTER_MS = 60 * 60 * 1000
 const SEALED_SUFFIX = ".ndjson"
 const OPEN_SUFFIX = ".open"
 const DAY_MS = 24 * 60 * 60 * 1000
+const OWNED_SEALED_SEGMENT =
+    /^(?:server|cli|tui|worker)-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d+-[A-Za-z0-9]{1,64}\.ndjson$/
+
+/** True only for the sealed segment names this sink itself produces. */
+export function isOwnedSealedSegmentName(name: string): boolean {
+    return OWNED_SEALED_SEGMENT.test(name)
+}
 
 /** Default logs directory under the XDG state home, never the data home. */
 export function defaultLogDirectory(
@@ -86,6 +93,7 @@ export function createNdjsonSink(options: NdjsonSinkOptions): LogSink {
     const fs = options.fs ?? defaultLogFs
     const clock = options.clock
     const directory = options.directory
+    const stateDirectory = dcpStateDirectory(options.env, options.homedir)
     const allowed = isDedicatedLogDirectory(directory, options.env, options.homedir)
     const retentionMs = (options.retentionDays ?? LOG_RETENTION_DAYS) * DAY_MS
     const maxFileBytes = options.maxFileBytes ?? LOG_MAX_FILE_BYTES
@@ -95,6 +103,8 @@ export function createNdjsonSink(options: NdjsonSinkOptions): LogSink {
     let segmentPath: string | undefined
     let segmentOpenedAt = 0
     let segmentBytes = 0
+    let prepared = false
+    let refused = false
 
     async function prune(): Promise<void> {
         let names: string[]
@@ -106,7 +116,7 @@ export function createNdjsonSink(options: NdjsonSinkOptions): LogSink {
         const now = clock.now()
         const sealed: SealedSegment[] = []
         for (const name of names) {
-            if (!name.endsWith(SEALED_SUFFIX)) {
+            if (!isOwnedSealedSegmentName(name)) {
                 continue
             }
             const path = join(directory, name)
@@ -137,11 +147,43 @@ export function createNdjsonSink(options: NdjsonSinkOptions): LogSink {
         }
     }
 
-    async function ensureDirectory(): Promise<void> {
-        await fs.mkdir(directory, { recursive: true, mode: LOG_DIRECTORY_MODE })
+    async function ensureDirectory(): Promise<boolean> {
+        if (!allowed || refused) {
+            return false
+        }
+        if (prepared) {
+            return true
+        }
         try {
+            await fs.mkdir(directory, { recursive: true, mode: LOG_DIRECTORY_MODE })
+            // Resolve through the async port so a symlinked or otherwise
+            // equivalent path cannot write inside DCP's persisted state.
+            const canonical = await fs.realpath(directory)
+            let canonicalState: string | undefined
+            try {
+                canonicalState = await fs.realpath(stateDirectory)
+            } catch {
+                canonicalState = undefined
+            }
+            if (
+                canonicalState !== undefined &&
+                (canonical === canonicalState || canonical.startsWith(canonicalState + sep))
+            ) {
+                refused = true
+                return false
+            }
             await fs.chmod(directory, LOG_DIRECTORY_MODE)
-        } catch {}
+            const stat = await fs.stat(directory)
+            if ((stat.mode & 0o777) !== LOG_DIRECTORY_MODE) {
+                refused = true
+                return false
+            }
+            prepared = true
+            return true
+        } catch {
+            refused = true
+            return false
+        }
     }
 
     async function openSegment(): Promise<string> {
@@ -165,11 +207,10 @@ export function createNdjsonSink(options: NdjsonSinkOptions): LogSink {
 
     return {
         async append(batch: string): Promise<void> {
-            if (!allowed) {
+            if (!(await ensureDirectory())) {
                 return
             }
             const bytes = Buffer.byteLength(batch)
-            await ensureDirectory()
             if (
                 segmentPath !== undefined &&
                 (segmentBytes + bytes > maxFileBytes ||

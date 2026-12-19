@@ -7,6 +7,7 @@ import * as fsPromises from "node:fs/promises"
 export interface LogFileStat {
     size: number
     mtimeMs: number
+    mode: number
 }
 
 export interface LogFs {
@@ -14,6 +15,7 @@ export interface LogFs {
     chmod(path: string, mode: number): Promise<unknown>
     appendFile(path: string, data: string, options: { mode: number; flag: "a" }): Promise<unknown>
     rename(from: string, to: string): Promise<unknown>
+    realpath(path: string): Promise<string>
     stat(path: string): Promise<LogFileStat>
     readdir(path: string): Promise<string[]>
     unlink(path: string): Promise<unknown>
@@ -25,7 +27,8 @@ export interface NodeLogFsModule {
     chmod(path: string, mode: number): Promise<unknown>
     appendFile(path: string, data: string, options: { mode: number; flag: "a" }): Promise<unknown>
     rename(from: string, to: string): Promise<unknown>
-    stat(path: string): Promise<{ size: number; mtimeMs: number }>
+    realpath(path: string): Promise<string>
+    stat(path: string): Promise<{ size: number; mtimeMs: number; mode: number }>
     readdir(path: string): Promise<string[]>
     unlink(path: string): Promise<unknown>
 }
@@ -37,9 +40,10 @@ export function createNodeLogFs(io: NodeLogFsModule = fsPromises): LogFs {
         chmod: (path, mode) => io.chmod(path, mode),
         appendFile: (path, data, options) => io.appendFile(path, data, options),
         rename: (from, to) => io.rename(from, to),
+        realpath: (path) => io.realpath(path),
         stat: async (path) => {
             const stat = await io.stat(path)
-            return { size: stat.size, mtimeMs: stat.mtimeMs }
+            return { size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode }
         },
         readdir: (path) => io.readdir(path),
         unlink: (path) => io.unlink(path),

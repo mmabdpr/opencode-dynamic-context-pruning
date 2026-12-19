@@ -49,9 +49,28 @@ export const LOG_REASONS = [
 export type LogReason = (typeof LOG_REASONS)[number]
 
 /**
+ * Fixed count-key vocabulary. Counts are aggregate measurements, never
+ * caller-authored labels: a call site cannot smuggle a filename, URL, prompt
+ * fragment, or other private token through a count key.
+ */
+export const DCP_COUNT_KEYS = [
+    "messages",
+    "parts",
+    "tools",
+    "tokens",
+    "characters",
+    "dropped",
+] as const
+
+export type DcpCountKey = (typeof DCP_COUNT_KEYS)[number]
+
+export type DcpCounts = Partial<Record<DcpCountKey, number>>
+
+/**
  * Bounded metadata fields accepted by every event. Identifiers are opaque
- * host-issued ids (validated again by the serializer); counts are numeric;
- * reason/outcome are fixed enums. Free text has no field here at all.
+ * host-issued ids (validated again by the serializer); counts use the fixed
+ * vocabulary above; reason/outcome are fixed enums. Free text has no field
+ * here at all.
  */
 export interface DcpEventFields {
     sessionId?: string
@@ -62,7 +81,7 @@ export interface DcpEventFields {
     outcome?: LogOutcome
     reason?: LogReason
     durationMs?: number
-    counts?: Readonly<Record<string, number>>
+    counts?: Readonly<DcpCounts>
 }
 
 /** True when the value is a catalog event name. */

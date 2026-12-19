@@ -151,8 +151,10 @@ export function memoryLogSink(): MemoryLogSink {
 export interface MemoryLogFsState {
     readdirError: boolean
     chmodError: boolean
+    chmodNoop: boolean
     unlinkError: boolean
     statErrorFor: Set<string>
+    realpaths: Map<string, string>
 }
 
 export interface MemoryLogFs {
@@ -177,15 +179,25 @@ export function memoryLogFs(): MemoryLogFs {
     const state: MemoryLogFsState = {
         readdirError: false,
         chmodError: false,
+        chmodNoop: false,
         unlinkError: false,
         statErrorFor: new Set(),
+        realpaths: new Map(),
     }
     const fs: LogFs = {
         async mkdir(path, options) {
-            directories.set(path, options.mode)
+            if (!directories.has(path)) {
+                directories.set(path, options.mode)
+            }
         },
         async chmod(path, mode) {
             if (state.chmodError) throw new Error("chmod failed")
+            if (state.chmodNoop) return
+            const file = files.get(path)
+            if (file) {
+                file.mode = mode
+                return
+            }
             directories.set(path, mode)
         },
         async appendFile(path, data, options) {
@@ -202,11 +214,25 @@ export function memoryLogFs(): MemoryLogFs {
             files.delete(from)
             files.set(to, file)
         },
+        async realpath(path) {
+            const mapped = state.realpaths.get(path)
+            if (mapped) return mapped
+            if (files.has(path) || directories.has(path)) return path
+            throw new Error(`ENOENT: ${path}`)
+        },
         async stat(path): Promise<LogFileStat> {
             if (state.statErrorFor.has(path)) throw new Error(`ENOENT: ${path}`)
+            const directoryMode = directories.get(path)
+            if (directoryMode !== undefined) {
+                return { size: 0, mtimeMs: FIXED_NOW, mode: directoryMode }
+            }
             const file = files.get(path)
             if (!file) throw new Error(`ENOENT: ${path}`)
-            return { size: Buffer.byteLength(file.content), mtimeMs: file.mtimeMs }
+            return {
+                size: Buffer.byteLength(file.content),
+                mtimeMs: file.mtimeMs,
+                mode: file.mode,
+            }
         },
         async readdir(path) {
             if (state.readdirError) throw new Error("readdir failed")

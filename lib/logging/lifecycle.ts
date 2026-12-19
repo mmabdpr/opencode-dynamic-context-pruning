@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto"
 import { homedir as osHomedir } from "node:os"
+import { createNodeLogScheduler, createSystemLogClock } from "./adapters"
 import { createNodeLogFs } from "./fs"
 import { createStructuredLogger, type LogLimits, type StructuredLogger } from "./logger"
 import { createNdjsonSink, defaultLogDirectory, type LogSink } from "./sink"
-import { createNodeLogScheduler, systemLogClock, type LogClock, type LogScheduler } from "./types"
+import type { LogClock, LogScheduler } from "./types"
 import type { LogLevel } from "./levels"
 
 /**
@@ -48,25 +49,48 @@ function createInstanceId(role: LogRole, pid: number, random: () => string): str
     return `${role}-${String(pid)}-${random()}`
 }
 
-export function createLoggingRuntime(options: LoggingRuntimeOptions): LoggingRuntime {
+function noop(): void {}
+
+/**
+ * Logging is an observability side channel: if composition fails for any
+ * reason, setup keeps working with a logger that admits nothing.
+ */
+const DISABLED_LOGGER: StructuredLogger = {
+    level: "off",
+    isEnabled: () => false,
+    error: noop,
+    warn: noop,
+    info: noop,
+    debug: noop,
+    child: () => DISABLED_LOGGER,
+    close: async () => {},
+}
+
+export function createDisabledLoggingRuntime(): LoggingRuntime {
+    return { logger: DISABLED_LOGGER, close: () => DISABLED_LOGGER.close() }
+}
+
+function composeRuntime(options: LoggingRuntimeOptions): LoggingRuntime {
     const env = options.env ?? PROCESS_ENV
     const homedir = options.homedir ?? PROCESS_HOME
     const pid = options.pid ?? PROCESS_PID
-    const clock = options.clock ?? systemLogClock
+    const clock = options.clock ?? createSystemLogClock()
     const scheduler = options.scheduler ?? createNodeLogScheduler()
     const random = options.random ?? defaultRandomToken
-    const sink =
-        options.sink ??
-        createNdjsonSink({
+    let sink = options.sink
+    if (!sink) {
+        const home = homedir()
+        sink = createNdjsonSink({
             fs: createNodeLogFs(),
             clock,
-            directory: options.directory ?? defaultLogDirectory(env, homedir()),
+            directory: options.directory ?? defaultLogDirectory(env, home),
             role: options.role,
             pid,
             random,
             env,
-            homedir: homedir(),
+            homedir: home,
         })
+    }
     const logger = createStructuredLogger({
         level: options.level,
         component: options.component,
@@ -83,6 +107,14 @@ export function createLoggingRuntime(options: LoggingRuntimeOptions): LoggingRun
     return {
         logger,
         close: () => logger.close(),
+    }
+}
+
+export function createLoggingRuntime(options: LoggingRuntimeOptions): LoggingRuntime {
+    try {
+        return composeRuntime(options)
+    } catch {
+        return createDisabledLoggingRuntime()
     }
 }
 

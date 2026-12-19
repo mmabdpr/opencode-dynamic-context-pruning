@@ -8,6 +8,7 @@ import {
     dcpStateDirectory,
     defaultLogDirectory,
     isDedicatedLogDirectory,
+    isOwnedSealedSegmentName,
 } from "../lib/logging/sink"
 import { FIXED_NOW, fixedClock, memoryLogFs, mutableClock } from "./helpers/logging"
 
@@ -60,6 +61,21 @@ test("only a dedicated directory outside DCP persisted state is allowed", () => 
         isDedicatedLogDirectory(`${state}-other`, { XDG_DATA_HOME: "/mem/data" }, HOME),
         true,
     )
+})
+
+test("only DCP's exact sealed segment names are owned for retention", () => {
+    assert.equal(
+        isOwnedSealedSegmentName("server-2026-12-18T01-02-03-456Z-42-abcd1234.ndjson"),
+        true,
+    )
+    assert.equal(isOwnedSealedSegmentName("cli-2026-12-18T01-02-03-456Z-42-abcd.ndjson"), true)
+    assert.equal(isOwnedSealedSegmentName("notes.ndjson"), false)
+    assert.equal(isOwnedSealedSegmentName("server-notes.ndjson"), false)
+    assert.equal(
+        isOwnedSealedSegmentName("server-2026-12-18T01-02-03-456Z-42-abcd1234.ndjson.open"),
+        false,
+    )
+    assert.equal(isOwnedSealedSegmentName("foreign-2026-12-18T01-02-03-456Z-42-abcd.ndjson"), false)
 })
 
 test("appends create a 0700 directory and a unique 0600 open segment", async () => {
@@ -132,29 +148,57 @@ test("segments rotate after the configured age even below the size cap", async (
 
 test("sealed segments older than the retention window are pruned", async () => {
     const memory = memoryLogFs()
-    await memoryAddSealed(memory, "old.ndjson", "old", FIXED_NOW - 8 * DAY_MS)
-    await memoryAddSealed(memory, "new.ndjson", "new", FIXED_NOW - 1 * DAY_MS)
+    await memoryAddSealed(
+        memory,
+        ownedName(FIXED_NOW - 8 * DAY_MS, "old"),
+        "old",
+        FIXED_NOW - 8 * DAY_MS,
+    )
+    await memoryAddSealed(
+        memory,
+        ownedName(FIXED_NOW - 1 * DAY_MS, "new"),
+        "new",
+        FIXED_NOW - 1 * DAY_MS,
+    )
+    await memoryAddSealed(memory, "notes.ndjson", "notes", FIXED_NOW - 30 * DAY_MS)
+    await memoryAddSealed(
+        memory,
+        "foreign-2026-12-18T01-02-03-456Z-42-abcd.ndjson",
+        "foreign",
+        FIXED_NOW - 30 * DAY_MS,
+    )
     const sink = createNdjsonSink(sinkOptions({ fs: memory.fs, retentionDays: 7 }))
     await sink.append("fresh")
-    assert.equal(memory.files.has(`${DIRECTORY}/old.ndjson`), false)
-    assert.equal(memory.files.has(`${DIRECTORY}/new.ndjson`), true)
+    assert.equal(
+        memory.files.has(`${DIRECTORY}/${ownedName(FIXED_NOW - 8 * DAY_MS, "old")}`),
+        false,
+    )
+    assert.equal(memory.files.has(`${DIRECTORY}/${ownedName(FIXED_NOW - 1 * DAY_MS, "new")}`), true)
+    assert.equal(memory.files.has(`${DIRECTORY}/notes.ndjson`), true)
+    assert.equal(
+        memory.files.has(`${DIRECTORY}/foreign-2026-12-18T01-02-03-456Z-42-abcd.ndjson`),
+        true,
+        "unrelated ndjson files are never retention candidates",
+    )
     await sink.close()
 })
 
 test("sealed segments are pruned oldest-first under the total size budget", async () => {
     const memory = memoryLogFs()
-    await memoryAddSealed(memory, "oldest.ndjson", "12345678", FIXED_NOW - 200)
-    await memoryAddSealed(memory, "newest.ndjson", "12345678", FIXED_NOW - 100)
+    await memoryAddSealed(memory, ownedName(FIXED_NOW - 200, "oldest"), "12345678", FIXED_NOW - 200)
+    await memoryAddSealed(memory, ownedName(FIXED_NOW - 100, "newest"), "12345678", FIXED_NOW - 100)
+    await memoryAddSealed(memory, "archive.ndjson", "12345678", FIXED_NOW - 300)
     const sink = createNdjsonSink(sinkOptions({ fs: memory.fs, maxTotalBytes: 10 }))
     await sink.append("x")
-    assert.equal(memory.files.has(`${DIRECTORY}/oldest.ndjson`), false)
-    assert.equal(memory.files.has(`${DIRECTORY}/newest.ndjson`), true)
+    assert.equal(memory.files.has(`${DIRECTORY}/${ownedName(FIXED_NOW - 200, "oldest")}`), false)
+    assert.equal(memory.files.has(`${DIRECTORY}/${ownedName(FIXED_NOW - 100, "newest")}`), true)
+    assert.equal(memory.files.has(`${DIRECTORY}/archive.ndjson`), true)
     await sink.close()
 })
 
 test("readdir and stat failures are ignored while appends continue", async () => {
     const memory = memoryLogFs()
-    await memoryAddSealed(memory, "keep.ndjson", "keep", FIXED_NOW)
+    await memoryAddSealed(memory, ownedName(FIXED_NOW, "keep"), "keep", FIXED_NOW)
     memory.files.set(`${DIRECTORY}/ignore.log`, {
         content: "not a segment",
         mode: LOG_FILE_MODE,
@@ -165,39 +209,71 @@ test("readdir and stat failures are ignored while appends continue", async () =>
     await sink.append("one")
 
     memory.state.readdirError = false
-    memory.state.statErrorFor.add(`${DIRECTORY}/keep.ndjson`)
+    memory.state.statErrorFor.add(`${DIRECTORY}/${ownedName(FIXED_NOW, "keep")}`)
     const second = createNdjsonSink(sinkOptions({ fs: memory.fs, random: () => "second" }))
     await second.append("two")
     await second.close()
     await sink.close()
 
-    assert.equal(memory.files.has(`${DIRECTORY}/keep.ndjson`), true)
+    assert.equal(memory.files.has(`${DIRECTORY}/${ownedName(FIXED_NOW, "keep")}`), true)
     assert.equal(memory.files.has(`${DIRECTORY}/ignore.log`), true)
 })
 
 test("unlink failures never break appends or rotation", async () => {
     const memory = memoryLogFs()
-    await memoryAddSealed(memory, "old.ndjson", "old", FIXED_NOW - 8 * DAY_MS)
-    await memoryAddSealed(memory, "budget-a.ndjson", "12345678", FIXED_NOW - 300)
-    await memoryAddSealed(memory, "budget-b.ndjson", "12345678", FIXED_NOW - 200)
+    await memoryAddSealed(
+        memory,
+        ownedName(FIXED_NOW - 8 * DAY_MS, "old"),
+        "old",
+        FIXED_NOW - 8 * DAY_MS,
+    )
+    await memoryAddSealed(
+        memory,
+        ownedName(FIXED_NOW - 300, "budgeta"),
+        "12345678",
+        FIXED_NOW - 300,
+    )
+    await memoryAddSealed(
+        memory,
+        ownedName(FIXED_NOW - 200, "budgetb"),
+        "12345678",
+        FIXED_NOW - 200,
+    )
     memory.state.unlinkError = true
     const sink = createNdjsonSink(
         sinkOptions({ fs: memory.fs, retentionDays: 7, maxTotalBytes: 1 }),
     )
     await sink.append("one")
     await sink.close()
-    assert.equal(memory.files.has(`${DIRECTORY}/old.ndjson`), true)
-    assert.equal(memory.files.has(`${DIRECTORY}/budget-a.ndjson`), true)
-    assert.equal(memory.files.has(`${DIRECTORY}/budget-b.ndjson`), true)
+    assert.equal(memory.files.has(`${DIRECTORY}/${ownedName(FIXED_NOW - 8 * DAY_MS, "old")}`), true)
+    assert.equal(memory.files.has(`${DIRECTORY}/${ownedName(FIXED_NOW - 300, "budgeta")}`), true)
+    assert.equal(memory.files.has(`${DIRECTORY}/${ownedName(FIXED_NOW - 200, "budgetb")}`), true)
 })
 
-test("chmod failure is best effort and never blocks appends", async () => {
-    const memory = memoryLogFs()
-    memory.state.chmodError = true
-    const sink = createNdjsonSink(sinkOptions({ fs: memory.fs }))
-    await sink.append("one")
-    await sink.close()
-    assert.equal([...memory.files.keys()].length, 1)
+test("a destination whose 0700 mode cannot be established is refused", async () => {
+    const chmodFailure = memoryLogFs()
+    chmodFailure.state.chmodError = true
+    const first = createNdjsonSink(sinkOptions({ fs: chmodFailure.fs }))
+    await first.append("one")
+    await first.append("two")
+    await first.close()
+    assert.equal(chmodFailure.files.size, 0)
+
+    const permissive = memoryLogFs()
+    permissive.directories.set(DIRECTORY, 0o777)
+    permissive.state.chmodError = true
+    const second = createNdjsonSink(sinkOptions({ fs: permissive.fs }))
+    await second.append("two")
+    await second.close()
+    assert.equal(permissive.files.size, 0, "a pre-existing permissive directory stays untouched")
+
+    const modeMismatch = memoryLogFs()
+    modeMismatch.directories.set(DIRECTORY, 0o755)
+    modeMismatch.state.chmodNoop = true
+    const third = createNdjsonSink(sinkOptions({ fs: modeMismatch.fs }))
+    await third.append("three")
+    await third.close()
+    assert.equal(modeMismatch.files.size, 0, "the established mode is verified, not assumed")
 })
 
 test("a directory inside the DCP state tree is refused with no writes", async () => {
@@ -215,6 +291,23 @@ test("a directory inside the DCP state tree is refused with no writes", async ()
     assert.equal(memory.directories.size, 0)
 })
 
+test("a symlinked path resolving into DCP state is refused before appends", async () => {
+    const memory = memoryLogFs()
+    const stateRoot = "/real/dcp-state"
+    memory.state.realpaths.set("/mem/data/opencode/storage/plugin/dcp", stateRoot)
+    memory.state.realpaths.set("/mem/link/logs", `${stateRoot}/logs`)
+    const sink = createNdjsonSink(
+        sinkOptions({
+            fs: memory.fs,
+            directory: "/mem/link/logs",
+            env: { XDG_DATA_HOME: "/mem/data" },
+        }),
+    )
+    await sink.append("one")
+    await sink.close()
+    assert.equal(memory.files.size, 0)
+})
+
 test("closing a sink that never opened a segment performs no I/O", async () => {
     const memory = memoryLogFs()
     const sink = createNdjsonSink(sinkOptions({ fs: memory.fs }))
@@ -229,6 +322,11 @@ test("the production filesystem default is used when no adapter is injected", as
     )
     await sink.close()
 })
+
+function ownedName(mtimeMs: number, token: string): string {
+    const stamp = new Date(mtimeMs).toISOString().replace(/[:.]/g, "-")
+    return `server-${stamp}-42-${token}.ndjson`
+}
 
 async function memoryAddSealed(
     memory: ReturnType<typeof memoryLogFs>,

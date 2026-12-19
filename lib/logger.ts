@@ -43,12 +43,22 @@ export class Logger {
         const env = dependencies.env ?? process.env
         const homedir = dependencies.homedir ?? osHomedir
         this.captureStack = dependencies.captureStack ?? defaultCaptureStack
-        const configHome = env.XDG_CONFIG_HOME || join(homedir(), ".config")
-        this.logDir = join(configHome, "opencode", "logs", "dcp")
+        try {
+            const configHome = env.XDG_CONFIG_HOME || join(homedir(), ".config")
+            this.logDir = join(configHome, "opencode", "logs", "dcp")
+        } catch {
+            // Historical call observation must never fail plugin setup.
+            this.logDir = ""
+        }
     }
 
     private noteAttempt(): void {
-        this.captureStack()
+        try {
+            this.captureStack()
+        } catch {
+            // The compatibility observer is best effort; logging promises
+            // always resolve and legacy free text is never persisted.
+        }
     }
 
     async info(_message: string, _data?: unknown): Promise<void> {

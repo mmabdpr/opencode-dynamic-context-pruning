@@ -82,6 +82,7 @@ interface WriterShared {
     dropped: number
     timer: unknown
     timerPending: boolean
+    timerDelay: number
     inFlight: Promise<void> | undefined
     closed: boolean
     failed: boolean
@@ -97,23 +98,50 @@ function noteDrop(shared: WriterShared): void {
     shared.dropped += 1
 }
 
+function evictQueuedDebug(shared: WriterShared, capacity: number, incoming: number): void {
+    let remaining = shared.bytes + incoming
+    if (remaining <= capacity) {
+        return
+    }
+    const kept: QueueEntry[] = []
+    let bytes = 0
+    for (let index = shared.head; index < shared.queue.length; index += 1) {
+        const entry = shared.queue[index] as QueueEntry
+        if (entry.level === "debug" && remaining > capacity) {
+            remaining -= entry.bytes
+            noteDrop(shared)
+            continue
+        }
+        kept.push(entry)
+        bytes += entry.bytes
+    }
+    shared.queue = kept
+    shared.head = 0
+    shared.bytes = bytes
+}
+
 function enqueue(shared: WriterShared, level: EnabledLogLevel, line: string): boolean {
     if (shared.failed) {
         return false
     }
     const bytes = Buffer.byteLength(line)
-    const projected = shared.bytes + bytes
-    if (projected > shared.limits.queueBytes) {
+    // Warn/error keep a reserved tail. Both info and debug must stay out of
+    // it, and anything above debug may reclaim queued debug lines first.
+    const capacity =
+        level === "debug" || level === "info"
+            ? shared.limits.queueBytes - shared.limits.warnReserveBytes
+            : shared.limits.queueBytes
+    if (bytes > capacity) {
         return false
     }
-    if (
-        level === "debug" &&
-        projected > shared.limits.queueBytes - shared.limits.warnReserveBytes
-    ) {
+    if (level !== "debug") {
+        evictQueuedDebug(shared, capacity, bytes)
+    }
+    if (shared.bytes + bytes > capacity) {
         return false
     }
     shared.queue.push({ line, bytes, level })
-    shared.bytes = projected
+    shared.bytes += bytes
     scheduleDrain(shared)
     return true
 }
@@ -123,6 +151,7 @@ function cancelTimer(shared: WriterShared): void {
         return
     }
     shared.timerPending = false
+    shared.timerDelay = 0
     shared.options.scheduler.cancel(shared.timer)
     shared.timer = undefined
 }
@@ -131,20 +160,30 @@ function scheduleDrain(shared: WriterShared): void {
     if (shared.closed || shared.failed || shared.inFlight) {
         return
     }
-    if (shared.bytes >= shared.limits.batchBytes) {
-        cancelTimer(shared)
-        startDrain(shared)
+    // A full batch only schedules work. The producer must never call the
+    // sink on its own stack, even when the queue just crossed the threshold.
+    const delay = shared.bytes >= shared.limits.batchBytes ? 0 : shared.limits.flushMs
+    if (shared.timerPending && shared.timerDelay <= delay) {
         return
     }
     if (shared.timerPending) {
-        return
+        cancelTimer(shared)
     }
     shared.timerPending = true
-    shared.timer = shared.options.scheduler.schedule(() => {
+    shared.timerDelay = delay
+    try {
+        shared.timer = shared.options.scheduler.schedule(() => {
+            shared.timerPending = false
+            shared.timerDelay = 0
+            shared.timer = undefined
+            startDrain(shared)
+        }, delay)
+    } catch (error) {
         shared.timerPending = false
+        shared.timerDelay = 0
         shared.timer = undefined
-        startDrain(shared)
-    }, shared.limits.flushMs)
+        throw error
+    }
 }
 
 function takeBatch(shared: WriterShared): Batch | undefined {
@@ -170,12 +209,12 @@ function takeBatch(shared: WriterShared): Batch | undefined {
     return { data: parts.join(""), count }
 }
 
-function emitDroppedRecord(shared: WriterShared): void {
+function emitDroppedRecord(shared: WriterShared): boolean {
     const dropped = shared.dropped
     if (shared.failed || dropped <= 0) {
-        return
+        return false
     }
-    shared.seq += 1
+    const seq = shared.seq + 1
     const line = buildRecordLine({
         ts: shared.options.clock.now(),
         level: "warn",
@@ -184,17 +223,17 @@ function emitDroppedRecord(shared: WriterShared): void {
         role: shared.options.role,
         pid: shared.options.pid,
         instanceId: shared.options.instanceId,
-        seq: shared.seq,
+        seq,
         dcpVersion: shared.options.dcpVersion,
         commit: shared.options.commit,
         fields: { counts: { dropped } },
     })
-    if (line === undefined) {
-        return
+    if (line === undefined || !enqueue(shared, "warn", line)) {
+        return false
     }
-    if (enqueue(shared, "warn", line)) {
-        shared.dropped = 0
-    }
+    shared.seq = seq
+    shared.dropped = 0
+    return true
 }
 
 function afterDrain(shared: WriterShared): void {
@@ -237,15 +276,26 @@ function startDrain(shared: WriterShared): void {
 async function finishClose(shared: WriterShared): Promise<void> {
     if (!shared.failed) {
         try {
-            emitDroppedRecord(shared)
-            while (shared.inFlight || shared.bytes > 0) {
+            for (;;) {
+                if (shared.dropped > 0) {
+                    emitDroppedRecord(shared)
+                }
                 if (shared.inFlight) {
                     await shared.inFlight
-                } else {
-                    startDrain(shared)
+                    continue
                 }
+                if (shared.bytes > 0) {
+                    startDrain(shared)
+                    continue
+                }
+                // The coalesced summary itself cannot be encoded or fit in an
+                // empty queue (for example a deliberately tiny test limit);
+                // clear it instead of spinning forever.
+                shared.dropped = 0
+                break
             }
         } catch {
+            shared.dropped = 0
             shared.queue = []
             shared.head = 0
             shared.bytes = 0
@@ -327,6 +377,7 @@ export function createStructuredLogger(options: StructuredLoggerOptions): Struct
         dropped: 0,
         timer: undefined,
         timerPending: false,
+        timerDelay: 0,
         inFlight: undefined,
         closed: false,
         failed: false,

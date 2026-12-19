@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { createNodeLogScheduler, createSystemLogClock } from "../lib/logging/adapters"
 import { createNodeLogFs, defaultLogFs } from "../lib/logging/fs"
 import { createLoggingRuntime, resolvePluginLogging } from "../lib/logging/lifecycle"
-import { createNodeLogScheduler, systemLogClock } from "../lib/logging/types"
 import type { LogFs, NodeLogFsModule } from "../lib/logging/fs"
 import {
     FIXED_NOW,
@@ -13,11 +13,14 @@ import {
     memoryLogSink,
 } from "./helpers/logging"
 
-test("the production clock is a real wall clock", () => {
-    const before = Date.now()
-    const now = systemLogClock.now()
-    assert.ok(Number.isFinite(now))
-    assert.ok(now >= before)
+test("the system clock adapter delegates to injected globals", () => {
+    const clock = createSystemLogClock({ now: () => FIXED_NOW })
+    assert.equal(clock.now(), FIXED_NOW)
+
+    // The default global binding is selected without invoking the real wall
+    // clock, so coverage never depends on host time.
+    const defaultClock = createSystemLogClock()
+    assert.equal(typeof defaultClock.now, "function")
 })
 
 test("the Node scheduler adapter delegates schedule and cancel", () => {
@@ -45,9 +48,9 @@ test("the Node scheduler adapter delegates schedule and cancel", () => {
     scheduler.cancel(returned)
     assert.deepEqual(cancelled, [handle])
 
-    const real = createNodeLogScheduler()
-    const realHandle = real.schedule(() => {}, 60_000)
-    real.cancel(realHandle)
+    // The default global binding is selected without scheduling a real timer.
+    const defaultScheduler = createNodeLogScheduler()
+    assert.equal(typeof defaultScheduler.schedule, "function")
 })
 
 test("the Node filesystem adapter delegates every operation", async () => {
@@ -65,9 +68,13 @@ test("the Node filesystem adapter delegates every operation", async () => {
         async rename(...args: [string, string]) {
             calls.push({ method: "rename", args })
         },
+        async realpath(...args: [string]) {
+            calls.push({ method: "realpath", args })
+            return args[0]
+        },
         async stat(...args: [string]) {
             calls.push({ method: "stat", args })
-            return { size: 3, mtimeMs: 7 }
+            return { size: 3, mtimeMs: 7, mode: 0o600 }
         },
         async readdir(...args: [string]) {
             calls.push({ method: "readdir", args })
@@ -82,12 +89,13 @@ test("the Node filesystem adapter delegates every operation", async () => {
     await fs.chmod("/logs", 0o700)
     await fs.appendFile("/logs/a", "x", { mode: 0o600, flag: "a" })
     await fs.rename("/logs/a.open", "/logs/a")
-    assert.deepEqual(await fs.stat("/logs/a"), { size: 3, mtimeMs: 7 })
+    assert.equal(await fs.realpath("/logs/a"), "/logs/a")
+    assert.deepEqual(await fs.stat("/logs/a"), { size: 3, mtimeMs: 7, mode: 0o600 })
     assert.deepEqual(await fs.readdir("/logs"), ["a.ndjson"])
     await fs.unlink("/logs/a")
     assert.deepEqual(
         calls.map((call) => call.method),
-        ["mkdir", "chmod", "appendFile", "rename", "stat", "readdir", "unlink"],
+        ["mkdir", "chmod", "appendFile", "rename", "realpath", "stat", "readdir", "unlink"],
     )
 })
 
@@ -234,4 +242,40 @@ test("resolvePluginLogging with no options resolves a default runtime", async ()
 test("the default filesystem adapter is exported for the composition root", () => {
     const fs: LogFs = defaultLogFs
     assert.equal(typeof fs.appendFile, "function")
+})
+
+test("creation is fail-open when home resolution throws", async () => {
+    const runtime = createLoggingRuntime({
+        level: "debug",
+        role: "server",
+        component: "plugin",
+        env: {},
+        homedir: () => {
+            throw new Error("home failure")
+        },
+    })
+
+    assert.equal(runtime.logger.level, "off")
+    assert.equal(runtime.logger.isEnabled("error"), false)
+    assert.doesNotThrow(() => runtime.logger.error("dcp.plugin.start"))
+    assert.doesNotThrow(() => runtime.logger.warn("dcp.plugin.start"))
+    assert.doesNotThrow(() => runtime.logger.info("dcp.plugin.start"))
+    assert.doesNotThrow(() => runtime.logger.debug("dcp.plugin.start"))
+    assert.equal(runtime.logger.child({ sessionId: "ses_abc" }), runtime.logger)
+    await runtime.close()
+})
+
+test("plugin resolution is fail-open when instance id generation throws", async () => {
+    const runtime = resolvePluginLogging(true, {
+        env: {},
+        homedir: () => "/mem/home",
+        pid: 4,
+        random: () => {
+            throw new Error("random failure")
+        },
+    })
+
+    assert.equal(runtime.logger.level, "off")
+    assert.equal(runtime.logger.isEnabled("debug"), false)
+    await runtime.close()
 })

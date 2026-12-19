@@ -1090,14 +1090,16 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     type: "text",
                     text,
                 }))
-                let summaryParts = 0
-                for (const message of view.messages) {
-                    summaryParts += message.parts.length
+                if (structuredLog.isEnabled("info")) {
+                    let summaryParts = 0
+                    for (const message of view.messages) {
+                        summaryParts += message.parts.length
+                    }
+                    structuredLog.info("dcp.context.summary", {
+                        sessionId: event.sessionID,
+                        counts: { messages: view.messages.length, parts: summaryParts },
+                    })
                 }
-                structuredLog.info("dcp.context.summary", {
-                    sessionId: event.sessionID,
-                    counts: { messages: view.messages.length, parts: summaryParts },
-                })
             })
             return serial(event.sessionID, runHook)
         })

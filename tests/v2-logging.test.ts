@@ -3,6 +3,7 @@ import test from "node:test"
 import type { ConfigOptions } from "../lib/config"
 import type { OobSessionLock } from "../lib/compress/oob-lock"
 import { createLoggingRuntime } from "../lib/logging/lifecycle"
+import type { StructuredLogger } from "../lib/logging/logger"
 import type { LoggerDependencies } from "../lib/logger"
 import type { PromptStoreOptions } from "../lib/prompts/store"
 import type { StorageIo, StorageOptions } from "../lib/state"
@@ -346,4 +347,46 @@ test("a setup without an injected runtime resolves the production warn default",
     } catch (error) {
         assert.fail(`cleanup must not throw: ${String(error)}`)
     }
+})
+
+test("the context hook neither scans nor emits when info is disabled", async () => {
+    const h = loggingHarness()
+    const events: string[] = []
+    const disabled: StructuredLogger = {
+        level: "warn",
+        isEnabled: () => false,
+        error: () => {},
+        warn: () => {},
+        info: (event) => events.push(event),
+        debug: () => {},
+        child: () => disabled,
+        close: async () => {},
+    }
+    const cleanup = await setup(h.ctx as never, {
+        config: configSeam(),
+        logger: loggerSeam(),
+        prompts: promptSeam(),
+        storage: storageSeam(),
+        lock: lockSeam(),
+        now: () => 1_000,
+        logging: { runtime: { logger: disabled, close: async () => {} } },
+    })
+    try {
+        assert.deepEqual(events, ["dcp.plugin.start"])
+        const hook = h.hooks.get("context")
+        assert.ok(hook)
+        h.setContextEntries([{ id: "msg_user", type: "user", text: "hello", time: { created: 1 } }])
+        await hook({
+            sessionID: SESSION_ID,
+            agent: "build",
+            model: { providerID: "provider", id: "model" },
+            system: [],
+            messages: [{ id: "msg_user", role: "user", content: [{ type: "text", text: "hi" }] }],
+            tools: {},
+        })
+        assert.deepEqual(events, ["dcp.plugin.start"], "no context fields were built")
+    } finally {
+        await (cleanup as () => void)()
+    }
+    assert.deepEqual(events, ["dcp.plugin.start", "dcp.plugin.stop"])
 })

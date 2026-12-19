@@ -112,30 +112,6 @@ test("invalid version/commit are omitted from otherwise valid events", async () 
     assert.equal("commit" in record, false)
 })
 
-test("a single record must not exceed 2 KiB and its drop is coalesced", async () => {
-    const harness = createLoggerHarness()
-    const counts: Record<string, number> = {}
-    for (let index = 0; index < 32; index += 1) {
-        counts[`k${"x".repeat(25)}${String(index).padStart(2, "0")}`] =
-            Number.MAX_SAFE_INTEGER - index
-    }
-    harness.logger.info("dcp.context.summary", {
-        sessionId: `s${"a".repeat(127)}`,
-        opId: `o${"a".repeat(127)}`,
-        parentOpId: `p${"a".repeat(127)}`,
-        runId: `r${"a".repeat(127)}`,
-        counts,
-    })
-    harness.logger.info("dcp.plugin.start")
-    await harness.flush()
-
-    const records = harness.records()
-    assert.equal(records.length, 2)
-    assert.equal(records[0]?.event, "dcp.plugin.start")
-    assert.equal(records[1]?.event, "dcp.logging.dropped")
-    assert.deepEqual(records[1]?.counts, { dropped: 1 })
-})
-
 test("runtime event names outside the catalog are dropped, not persisted", async () => {
     const harness = createLoggerHarness()
     harness.logger.info(`prompt ${SENTINEL}` as never)
@@ -174,6 +150,16 @@ test("a logger with an invalid component drops every record and never loops", as
     assert.equal(harness.sink.closeCalls(), 1)
 })
 
+test("a record larger than the entire queue budget is dropped safely", async () => {
+    const harness = createLoggerHarness({
+        limits: { queueBytes: 64, warnReserveBytes: 0 },
+    })
+    harness.logger.info("dcp.plugin.start")
+    assert.equal(harness.scheduler.pending(), 0)
+    await harness.logger.close()
+    assert.deepEqual(harness.records(), [])
+})
+
 test("a small queue flushes on the 100 ms deadline with one timer", async () => {
     const harness = createLoggerHarness()
     harness.logger.info("dcp.plugin.start")
@@ -187,15 +173,31 @@ test("a small queue flushes on the 100 ms deadline with one timer", async () => 
     assert.equal(harness.records().length, 2)
 })
 
-test("a queued batch crossing 64 KiB cancels the deadline and drains immediately", async () => {
-    const harness = createLoggerHarness()
+test("crossing the batch threshold defers the drain off the producer stack", async () => {
+    const unit = unitBytes()
+    const harness = createLoggerHarness({
+        limits: { batchBytes: unit * 2 },
+        hold: true,
+    })
     harness.logger.info("dcp.plugin.start")
+    harness.logger.info("dcp.plugin.start")
+    assert.equal(harness.sink.appendCalls(), 0, "the producer only enqueues")
+    assert.equal(harness.sink.heldCount(), 0)
     assert.equal(harness.scheduler.pending(), 1)
-    harness.logger.info("dcp.plugin.stop")
-    assert.equal(harness.scheduler.pending(), 1, "still below the batch threshold")
-    await harness.flush()
-    assert.equal(harness.records().length, 2)
+    assert.deepEqual(harness.scheduler.delays(), [0])
+
+    harness.scheduler.runAll()
     assert.equal(harness.sink.appendCalls(), 1)
+    assert.equal(harness.sink.heldCount(), 1)
+    harness.logger.info("dcp.plugin.start")
+    assert.equal(harness.sink.appendCalls(), 1, "only one filesystem operation in flight")
+
+    harness.sink.releaseNext()
+    await flushMicrotasks()
+    const closing = harness.logger.close()
+    harness.sink.releaseNext()
+    await closing
+    assert.equal(harness.records().length, 3)
 })
 
 test("batch boundaries split entries that would exceed the batch size", async () => {
@@ -204,8 +206,10 @@ test("batch boundaries split entries that would exceed the batch size", async ()
     harness.logger.info("dcp.plugin.start")
     assert.equal(harness.scheduler.pending(), 1)
     harness.logger.info("dcp.plugin.stop")
-    assert.equal(harness.scheduler.pending(), 0, "the second record triggers an immediate drain")
+    assert.equal(harness.scheduler.pending(), 1, "the threshold drain is scheduled, not run inline")
+    assert.deepEqual(harness.scheduler.delays(), [0])
 
+    harness.scheduler.runAll()
     await flushMicrotasks()
     assert.equal(harness.sink.appendCalls(), 1, "only the first entry fits the batch")
     harness.scheduler.runAll()
@@ -239,6 +243,70 @@ test("the 4 MiB cap reserves its tail for warn/error and drops debug first", asy
     )
     assert.equal(records[4]?.event, "dcp.logging.dropped")
     assert.deepEqual(records[4]?.counts, { dropped: 2 })
+})
+
+test("info may not consume the warning reserve while a warning still fits", async () => {
+    const unit = unitBytes()
+    const harness = createLoggerHarness({
+        limits: { queueBytes: unit * 3, warnReserveBytes: unit },
+    })
+    harness.logger.info("dcp.plugin.start")
+    harness.logger.info("dcp.plugin.start")
+    harness.logger.info("dcp.plugin.start")
+    assert.equal(harness.logger.isEnabled("warn"), true)
+    harness.logger.warn("dcp.plugin.stop")
+    await harness.flush()
+
+    const records = harness.records()
+    assert.deepEqual(
+        records.slice(0, 3).map((record) => record.level),
+        ["info", "info", "warn"],
+    )
+    assert.equal(records[3]?.event, "dcp.logging.dropped")
+    assert.deepEqual(records[3]?.counts, { dropped: 1 })
+})
+
+test("an arriving warning evicts queued debug before dropping itself", async () => {
+    const unit = unitBytes()
+    const harness = createLoggerHarness({
+        limits: { queueBytes: unit * 3, warnReserveBytes: unit },
+    })
+    harness.logger.debug("dcp.plugin.start")
+    harness.logger.info("dcp.plugin.start")
+    harness.logger.warn("dcp.plugin.stop", { counts: { messages: 123456789, parts: 987654321 } })
+    harness.logger.info("dcp.plugin.start")
+    await harness.flush()
+
+    const records = harness.records()
+    assert.deepEqual(
+        records.slice(0, 2).map((record) => record.level),
+        ["info", "warn"],
+    )
+    assert.equal(records[2]?.event, "dcp.logging.dropped")
+    assert.deepEqual(records[2]?.counts, { dropped: 2 })
+    assert.equal(
+        records.some((record) => record.level === "debug"),
+        false,
+    )
+})
+
+test("close drains a full queue and retries the coalesced drop summary", async () => {
+    const unit = unitBytes()
+    const harness = createLoggerHarness({
+        limits: { queueBytes: unit * 2 + 10, batchBytes: unit * 100, warnReserveBytes: 0 },
+    })
+    harness.logger.info("dcp.plugin.start")
+    harness.logger.info("dcp.plugin.start")
+    harness.logger.info("dcp.plugin.start")
+    assert.equal(harness.scheduler.pending(), 1)
+
+    await harness.logger.close()
+    const records = harness.records()
+    assert.deepEqual(
+        records.map((record) => record.event),
+        ["dcp.plugin.start", "dcp.plugin.start", "dcp.logging.dropped"],
+    )
+    assert.deepEqual(records[2]?.counts, { dropped: 1 })
 })
 
 test("a held sink proves the producer returns before the write releases", async () => {

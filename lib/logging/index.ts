@@ -6,11 +6,14 @@ export {
     type LogLevel,
 } from "./levels"
 export {
+    DCP_COUNT_KEYS,
     DCP_EVENTS,
     DCP_EVENT_NAMES,
     LOG_OUTCOMES,
     LOG_REASONS,
     isDcpEventName,
+    type DcpCountKey,
+    type DcpCounts,
     type DcpEventFields,
     type DcpEventName,
     type LogOutcome,
@@ -20,8 +23,9 @@ export { MAX_RECORD_BYTES, RECORD_VERSION, buildRecordLine } from "./record"
 export type { RecordFields, RecordInput } from "./record"
 export { createNodeLogFs, defaultLogFs } from "./fs"
 export type { LogFileStat, LogFs, NodeLogFsModule } from "./fs"
-export { createNodeLogScheduler, systemLogClock } from "./types"
-export type { LogClock, LogScheduler, TimerGlobals } from "./types"
+export { createNodeLogScheduler, createSystemLogClock } from "./adapters"
+export type { ClockGlobals, TimerGlobals } from "./adapters"
+export type { LogClock, LogScheduler } from "./types"
 export {
     LOG_DIRECTORY_MODE,
     LOG_FILE_MODE,
@@ -33,6 +37,7 @@ export {
     dcpStateDirectory,
     defaultLogDirectory,
     isDedicatedLogDirectory,
+    isOwnedSealedSegmentName,
 } from "./sink"
 export type { LogSink, NdjsonSinkOptions } from "./sink"
 export {
