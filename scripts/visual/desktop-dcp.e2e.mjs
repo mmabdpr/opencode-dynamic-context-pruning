@@ -24,6 +24,7 @@
  *   --artifacts <path>     Artifact directory
  *   --widths <list>        Comma-separated widths (default 320,480,768,1128)
  *   --height <px>          Window height (default 900)
+ *   --service <url>        Desktop service URL (default http://127.0.0.1:49374)
  *   --keep                 Leave OpenCode running
  *   --check <tree.json>    Validate geometry of an existing captured tree
  */
@@ -50,6 +51,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(scriptDir, "..", "..")
 const DEFAULT_APP = "/Applications/OpenCode.app/Contents/MacOS/OpenCode"
 const DEFAULT_WIDTHS = [320, 480, 768, 1128]
+const WIDE_WIDTH = 1128
 const EPSILON = 0.5
 
 function parseArgs(argv) {
@@ -64,6 +66,7 @@ function parseArgs(argv) {
         check: null,
         widths: DEFAULT_WIDTHS,
         height: Number(process.env.DCP_E2E_HEIGHT ?? 900),
+        service: process.env.DCP_E2E_SERVICE_URL ?? "http://127.0.0.1:49374",
     }
     for (let index = 0; index < argv.length; index += 1) {
         const arg = argv[index]
@@ -96,6 +99,9 @@ function parseArgs(argv) {
                 break
             case "--height":
                 options.height = Number(take())
+                break
+            case "--service":
+                options.service = take()
                 break
             case "--attach":
                 options.attach = true
@@ -266,6 +272,67 @@ function requireElement(elements, selector, description = JSON.stringify(selecto
     return element
 }
 
+function findElementByKeyPrefix(elements, prefix) {
+    return elements.find(
+        (element) => typeof element.key === "string" && element.key.startsWith(prefix),
+    )
+}
+
+function viewportSize(viewport) {
+    if (!Array.isArray(viewport) || viewport.length < 2) return null
+    const width = viewport[0]
+    const height = viewport[1]
+    if (!(width > 0) || !(height > 0)) return null
+    return [0, 0, width, height]
+}
+
+/**
+ * Returns the DCP panel only when it is actually rendered inside the window.
+ *
+ * The desktop keeps collapsed side panels mounted at x = viewport width, so a
+ * plain key lookup can capture an off-screen panel while the user sees a
+ * different surface. Screenshot and geometry assertions must use a visible
+ * panel.
+ */
+function isPanelElement(element) {
+    return (
+        element.key === "dcp-panel" ||
+        (typeof element.key === "string" && element.key.startsWith("js:dcp:panel:"))
+    )
+}
+
+function sessionPathToken(sessionID) {
+    return sessionID.startsWith("ses_") ? sessionID : `ses_${sessionID}`
+}
+
+function panelForSession(elements, viewport, sessionID) {
+    if (!sessionID) return findVisiblePanel(elements, viewport)
+    const bounds = viewportSize(viewport)
+    return (
+        elements.find(
+            (element) =>
+                isPanelElement(element) &&
+                element.path.includes(sessionPathToken(sessionID)) &&
+                element.rect[2] > 0 &&
+                element.rect[3] > 0 &&
+                (!bounds || rectInside(element.rect, bounds)),
+        ) ?? null
+    )
+}
+
+function findVisiblePanel(elements, viewport) {
+    const bounds = viewportSize(viewport)
+    const panels = elements.filter((element) => isPanelElement(element))
+    if (panels.length === 0) return null
+    if (!bounds) return panels.find((element) => element.rect[2] > 0 && element.rect[3] > 0) ?? null
+    return (
+        panels.find(
+            (element) =>
+                element.rect[2] > 0 && element.rect[3] > 0 && rectInside(element.rect, bounds),
+        ) ?? null
+    )
+}
+
 function rectInside(inner, outer, epsilon = EPSILON) {
     return (
         inner[0] >= outer[0] - epsilon &&
@@ -297,9 +364,22 @@ function verticalOverflow(inner, outer, epsilon = EPSILON) {
  */
 export function checkPanelGeometry(tree, options = {}) {
     const elements = flatten(tree)
-    const panel = elements.find((element) => element.key === "dcp-panel")
-    if (!panel) {
+    const mounted = elements.filter((element) => isPanelElement(element))
+    if (mounted.length === 0) {
         return { ok: false, reason: "missing dcp-panel", panel: null, failures: [] }
+    }
+    const panel = findVisiblePanel(elements, tree.viewport)
+    if (!panel) {
+        const offscreen = mounted[0]
+        return {
+            ok: false,
+            reason: "dcp-panel is not visible in the viewport",
+            panel: offscreen,
+            failures: [
+                `dcp-panel is mounted off-screen at ${JSON.stringify(offscreen.rect)} ` +
+                    `for viewport ${JSON.stringify(tree.viewport)}`,
+            ],
+        }
     }
     const expectedWidth = options.width ?? null
     if (expectedWidth !== null) {
@@ -336,6 +416,7 @@ export function checkPanelGeometry(tree, options = {}) {
         }
         const scrollOwner =
             parent.key === "dcp-panel" ||
+            isPanelElement(parent) ||
             String(parent.key ?? "").includes("scroll") ||
             String(parent.path).includes("scroll")
         if (!scrollOwner && verticalOverflow(element.rect, parent.rect)) {
@@ -580,7 +661,10 @@ function prepareFixture(options) {
                 private: true,
                 type: "module",
                 main: "./server.mjs",
-                exports: { "./gui-experimental": "./gui/plugin.toml" },
+                exports: {
+                    ".": "./server.mjs",
+                    "./gui-experimental": "./gui/plugin.toml",
+                },
             },
             null,
             4,
@@ -672,7 +756,7 @@ async function waitForTree(inspector, predicate, description, timeoutMs = 15_000
     let last = null
     while (Date.now() - started < timeoutMs) {
         last = await readTree(inspector)
-        if (predicate(last.elements)) return last
+        if (predicate(last.elements, last)) return last
         await sleep(150)
     }
     const keys = last?.elements
@@ -683,109 +767,465 @@ async function waitForTree(inspector, predicate, description, timeoutMs = 15_000
     throw new Error(`timed out waiting for ${description}; last keys: ${keys}`)
 }
 
-function captureStep(context, journey, step, tree, width) {
-    const panel = requireElement(tree.elements, { key: "dcp-panel" }, "dcp-panel")
-    const report = checkPanelGeometry(tree, { width })
+async function captureStep(context, journey, step, _tree, width) {
+    await settleTrust(context)
+    const tree = await readTree(context.inspector)
+    const panel = findVisiblePanel(tree.elements, tree.viewport)
+    assert(
+        panel,
+        `${journey}/${width}/${step}: dcp-panel is not visible in viewport ${JSON.stringify(tree.viewport)}`,
+    )
+    const actualWidth = Array.isArray(tree.viewport) ? tree.viewport[0] : width
+    const report = checkPanelGeometry(tree, { width: actualWidth })
+    const bounds = viewportSize(tree.viewport)
+    if (bounds && !rectInside(panel.rect, bounds)) {
+        throw new Error(
+            `${journey}/${width}/${step}: panel ${JSON.stringify(panel.rect)} is clipped by ` +
+                `viewport ${JSON.stringify(tree.viewport)}`,
+        )
+    }
     const directory = path.join(context.artifactRoot, journey, String(width))
     mkdirSync(directory, { recursive: true })
     const png = path.join(directory, `${step}.png`)
     const treePath = path.join(directory, `${step}.tree.json`)
     writeFileSync(treePath, `${JSON.stringify(tree, null, 2)}\n`)
-    return context.inspector
-        .request("snap", {
-            path: png,
-            rect: panel.rect,
-        })
-        .then((snap) => {
-            if (!report.ok) {
-                throw new Error(`${journey}/${width}/${step}: ${report.failures.join("; ")}`)
-            }
-            context.manifest.steps.push({
-                journey,
-                width,
-                step,
-                png: path.relative(context.artifactRoot, png),
-                tree: path.relative(context.artifactRoot, treePath),
-                panel: panel.rect,
-                viewport: tree.viewport,
-                snap: snap ?? null,
-                geometry: report,
-            })
-            log(`${journey} ${width} ${step}: ${png}`)
-            return { tree, report, png }
-        })
+    // The inspector only writes inside the app cwd or the system temp dir;
+    // stage the capture in temp and retain it under the artifact root.
+    const stagedPng = path.join(
+        os.tmpdir(),
+        `dcp-e2e-snap-${process.pid}-${Date.now()}-${width}-${step}.png`,
+    )
+    const snap = await context.inspector.request("snap", {
+        path: stagedPng,
+        rect: panel.rect,
+    })
+    copyFileSync(stagedPng, png)
+    rmSync(stagedPng, { force: true })
+    if (!report.ok) {
+        throw new Error(`${journey}/${width}/${step}: ${report.failures.join("; ")}`)
+    }
+    context.manifest.steps.push({
+        journey,
+        width,
+        requestedWidth: width,
+        viewportWidth: actualWidth,
+        step,
+        png: path.relative(context.artifactRoot, png),
+        tree: path.relative(context.artifactRoot, treePath),
+        panel: panel.rect,
+        viewport: tree.viewport,
+        snap: snap ?? null,
+        geometry: report,
+    })
+    log(`${journey} ${width} ${step}: ${png}`)
+    return { tree, report, png }
 }
 
-async function createSession(inspector, elements) {
-    if (!findElement(elements, { key: "dcp-panel" })) {
-        throw new Error("DCP panel is not mounted; the GUI plugin did not load")
+async function waitForServicePassword(home) {
+    const file = path.join(home, ".config", "opencode", "service.json")
+    const started = Date.now()
+    while (Date.now() - started < 20_000) {
+        if (existsSync(file)) {
+            const parsed = JSON.parse(readFileSync(file, "utf8"))
+            if (typeof parsed.password === "string" && parsed.password) return parsed.password
+        }
+        await sleep(100)
     }
-    await click(inspector, elements, { key: "new" })
-    return waitForTree(
+    throw new Error(`the desktop service never wrote ${file}`)
+}
+
+async function apiRequest(context, method, route, body) {
+    if (!context.servicePassword) {
+        context.servicePassword = await waitForServicePassword(context.home)
+    }
+    const headers = {
+        authorization: `Basic ${Buffer.from(`opencode:${context.servicePassword}`).toString("base64")}`,
+    }
+    if (body !== undefined) headers["content-type"] = "application/json"
+    const response = await fetch(`${context.service}${route}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    const text = await response.text()
+    if (!response.ok) {
+        throw new Error(`service ${method} ${route} -> ${response.status}: ${text.slice(0, 500)}`)
+    }
+    return text ? JSON.parse(text) : null
+}
+
+async function settleTrust(context, timeoutMs = 5_000) {
+    const { inspector } = context
+    const started = Date.now()
+    let tree = await readTree(inspector)
+    while (Date.now() - started < timeoutMs) {
+        if (findElement(tree.elements, { key: "plugin-trust-enable" })) {
+            await click(inspector, tree.elements, { key: "plugin-trust-enable" })
+            await sleep(400)
+            tree = await readTree(inspector)
+            continue
+        }
+        await sleep(200)
+        const next = await readTree(inspector)
+        if (!findElement(next.elements, { key: "plugin-trust-enable" })) return next
+        tree = next
+    }
+    return tree
+}
+
+async function waitForTreeWithTrust(context, predicate, description, timeoutMs = 30_000) {
+    const started = Date.now()
+    let last = null
+    while (Date.now() - started < timeoutMs) {
+        last = await settleTrust(context, 1_500)
+        if (predicate(last.elements, last)) return last
+        await sleep(200)
+    }
+    const keys = last?.elements
+        ?.map((element) => element.key)
+        .filter(Boolean)
+        .slice(-30)
+        .join(", ")
+    throw new Error(`timed out waiting for ${description}; last keys: ${keys}`)
+}
+
+async function dismissTrustModal(context) {
+    const { inspector } = context
+    await waitForTree(
         inspector,
-        (next) =>
-            Boolean(findElement(next, { key: "composer" })) ||
-            (Boolean(findElement(next, { key: "dcp-panel" })) &&
-                next.some((element) => element.key === "dcp-panel" && element.rect[2] > 0) &&
-                !next.some((element) => element.key === "first-launch-splash")),
-        "a routed session",
+        (elements) =>
+            Boolean(findElement(elements, { key: "plugin-trust-enable" })) ||
+            Boolean(findElement(elements, { key: "prompt" })) ||
+            Boolean(findElement(elements, { key: "draft" })) ||
+            Boolean(findElementByKeyPrefix(elements, "t-ses_")),
+        "the desktop to leave the first-launch splash",
+        90_000,
+    )
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+        const tree = await readTree(inspector)
+        if (findElement(tree.elements, { key: "plugin-trust-enable" })) {
+            await click(inspector, tree.elements, { key: "plugin-trust-enable" })
+            await sleep(400)
+            continue
+        }
+        if (
+            findElement(tree.elements, { key: "prompt" }) ||
+            findElement(tree.elements, { key: "draft" }) ||
+            findElementByKeyPrefix(tree.elements, "t-ses_")
+        ) {
+            // The plugin-trust prompt can arrive a moment after the draft screen.
+            await sleep(400)
+            const settled = await readTree(inspector)
+            if (!findElement(settled.elements, { key: "plugin-trust-enable" })) {
+                return settled
+            }
+            continue
+        }
+        await sleep(300)
+    }
+    throw new Error("the plugin-trust modal never closed")
+}
+
+async function createSession(context) {
+    const { inspector } = context
+    let tree = await dismissTrustModal(context)
+    const existing = findElementByKeyPrefix(tree.elements, "t-ses_")
+    if (existing) return existing.key.slice("t-".length)
+    if (!findElement(tree.elements, { key: "prompt" })) {
+        tree = await waitForTreeWithTrust(
+            context,
+            (elements) => Boolean(findElement(elements, { key: "prompt" })),
+            "the draft prompt",
+            30_000,
+        )
+    }
+    await click(inspector, tree.elements, { key: "prompt" })
+    await inspector.request("input", {
+        events: [{ type: "type", text: "DCP e2e session" }],
+        awaitFrame: false,
+        timeout: 5,
+    })
+    await sleep(300)
+    tree = await dismissTrustModal(context)
+    requireElement(tree.elements, { key: "submit" }, "the prompt submit control")
+    await click(inspector, tree.elements, { key: "submit" })
+    const started = Date.now()
+    while (Date.now() - started < 90_000) {
+        tree = await settleTrust(context, 1_000)
+        const tab = findElementByKeyPrefix(tree.elements, "t-ses_")
+        if (tab) return tab.key.slice("t-".length)
+        const submit = findElement(tree.elements, { key: "submit" })
+        if (submit && submit.disabled !== true) {
+            await click(inspector, tree.elements, { key: "submit" })
+        }
+        await sleep(400)
+    }
+    throw new Error("timed out waiting for the new session tab")
+}
+
+async function openSession(context, session) {
+    const { inspector } = context
+    const tabKey = `t-${session.id}`
+    const token = sessionPathToken(session.id)
+    const active = (elements, tree) =>
+        Boolean(panelForSession(elements, tree.viewport, session.id)) ||
+        elements.some((element) => element.path.includes(`/session-header-${token}/`))
+    const visibleTab = (elements, tree) => {
+        const tab = findElement(elements, { key: tabKey })
+        if (!tab) return null
+        const bounds = viewportSize(tree.viewport)
+        if (!bounds) return tab
+        const point = center(tab.rect)
+        return point.x >= 0 && point.x <= bounds[2] && point.y >= 0 && point.y <= bounds[3]
+            ? tab
+            : null
+    }
+    let tree = await readTree(inspector)
+    if (active(tree.elements, tree)) {
+        const tab = visibleTab(tree.elements, tree)
+        if (tab) await click(inspector, tree.elements, { key: tabKey })
+        return tree
+    }
+    const firstTab = visibleTab(tree.elements, tree)
+    if (firstTab) {
+        await click(inspector, tree.elements, { key: tabKey })
+        try {
+            return await waitForTreeWithTrust(
+                context,
+                (elements, current) => active(elements, current),
+                `the routed session for ${session.id}`,
+                30_000,
+            )
+        } catch (error) {
+            // Fall through to the overflow control or home list.
+        }
+    }
+    const overflowEnd = findElement(tree.elements, { key: "overflow-end" })
+    if (overflowEnd) {
+        await click(inspector, tree.elements, { key: "overflow-end" })
+        await sleep(400)
+        tree = await readTree(inspector)
+        if (visibleTab(tree.elements, tree)) {
+            await click(inspector, tree.elements, { key: tabKey })
+            try {
+                return await waitForTreeWithTrust(
+                    context,
+                    (elements, current) => active(elements, current),
+                    `the routed session for ${session.id}`,
+                    30_000,
+                )
+            } catch (error) {
+                // Fall through to the home list.
+            }
+        }
+    }
+    let lastError = null
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        tree = await readTree(inspector)
+        if (active(tree.elements, tree)) return tree
+        const home = findElement(tree.elements, { key: "home" })
+        if (home) await click(inspector, tree.elements, { key: "home" })
+        try {
+            tree = await waitForTreeWithTrust(
+                context,
+                (elements) =>
+                    Boolean(findElement(elements, { text: session.title })) ||
+                    Boolean(findElement(elements, { key: "home-page" })),
+                "the home page",
+                20_000,
+            )
+            if (!findElement(tree.elements, { text: session.title })) {
+                tree = await waitForTreeWithTrust(
+                    context,
+                    (elements) => Boolean(findElement(elements, { text: session.title })),
+                    `the home row for ${session.title}`,
+                    20_000,
+                )
+            }
+        } catch (error) {
+            lastError = error
+            continue
+        }
+        // The home page fades in; a click during the transition is dropped.
+        await sleep(700)
+        tree = await readTree(inspector)
+        const row = findElement(tree.elements, { text: session.title })
+        if (!row) continue
+        const point = center(row.rect)
+        await inspector.request("input", {
+            events: [{ type: "click", x: point.x, y: point.y }],
+            awaitFrame: false,
+            timeout: 5,
+        })
+        try {
+            return await waitForTreeWithTrust(
+                context,
+                (elements, current) => active(elements, current),
+                `the routed session for ${session.id}`,
+                30_000,
+            )
+        } catch (error) {
+            lastError = error
+        }
+    }
+    throw new Error(`the session ${session.id} never opened: ${lastError?.message ?? "no row"}`)
+}
+
+async function ensureSidePanelOpen(context) {
+    const { inspector } = context
+    let tree = await waitForTreeWithTrust(
+        context,
+        (elements) => {
+            const region = findElement(elements, { key: "side-region-wrap" })
+            return (
+                Boolean(region && region.rect[2] > 0) ||
+                Boolean(findElement(elements, { key: "side-toggle" }))
+            )
+        },
+        "the review side-panel controls",
         30_000,
+    )
+    const region = findElement(tree.elements, { key: "side-region-wrap" })
+    if (region && region.rect[2] > 0) return tree
+    assert(
+        findElement(tree.elements, { key: "side-toggle" }),
+        "the review side-panel toggle is missing",
+    )
+    await click(inspector, tree.elements, { key: "side-toggle" })
+    return waitForTreeWithTrust(
+        context,
+        (elements) => {
+            const next = findElement(elements, { key: "side-region-wrap" })
+            return Boolean(next && next.rect[2] > 0)
+        },
+        "the open review side panel",
+        15_000,
     )
 }
 
-async function journeyReadyPanel(context, width) {
+async function ensurePanel(context, sessionID) {
     const { inspector } = context
-    await inspector.request("window.resize", {
+    let tree = await settleTrust(context, 500)
+    if (panelForSession(tree.elements, tree.viewport, sessionID)) return tree
+    tree = await ensureSidePanelOpen(context)
+    if (!panelForSession(tree.elements, tree.viewport, sessionID)) {
+        const launcher = findElement(tree.elements, { key: "side-launch-dcp-main" })
+        if (launcher) await click(inspector, tree.elements, { key: "side-launch-dcp-main" })
+    }
+    return waitForTreeWithTrust(
+        context,
+        (elements, current) => Boolean(panelForSession(elements, current.viewport, sessionID)),
+        `the visible DCP panel for ${sessionID}`,
+        60_000,
+    )
+}
+
+async function waitForSessionPanelData(context, sessionID, timeoutMs = 120_000) {
+    try {
+        return await waitForTreeWithTrust(
+            context,
+            (elements, tree) => {
+                const panel = panelForSession(elements, tree.viewport, sessionID)
+                return Boolean(panel && findElement(elements, { key: "context-card" }))
+            },
+            `the DCP panel data for ${sessionID}`,
+            timeoutMs,
+        )
+    } catch (error) {
+        const tree = await readTree(context.inspector)
+        const message = findElement(tree.elements, { key: "panel-message" })
+        if (message) throw new Error(`${error.message}; panel message: ${message.text ?? ""}`)
+        throw error
+    }
+}
+
+async function activateSession(context, session) {
+    await openSession(context, session)
+    await ensurePanel(context, session.id)
+    return waitForTreeWithTrust(
+        context,
+        (elements, tree) => Boolean(panelForSession(elements, tree.viewport, session.id)),
+        `the routed DCP panel for ${session.id}`,
+        20_000,
+    )
+}
+
+async function prepareContextSessions(context) {
+    await dismissTrustModal(context)
+    const directory = path.join(context.home, "Documents", "Default Project")
+    mkdirSync(directory, { recursive: true })
+    const createdPrimary = await apiRequest(context, "POST", "/api/session", {
+        title: `DCP primary e2e ${process.pid}`,
+        agent: "build",
+        location: { directory },
+    })
+    const primary = {
+        id: createdPrimary.data.id,
+        title: createdPrimary.data.title,
+        location: createdPrimary.data.location?.directory ?? directory,
+        agent: "build",
+    }
+    await openSession(context, primary)
+    await ensurePanel(context, primary.id)
+    await waitForSessionPanelData(context, primary.id)
+    const title = `DCP agentless e2e ${process.pid}`
+    const created = await apiRequest(context, "POST", "/api/session", {
+        title,
+        location: { directory: primary.location },
+    })
+    const agentless = { id: created.data.id, title }
+    await openSession(context, agentless)
+    await ensurePanel(context, agentless.id)
+    await waitForTreeWithTrust(
+        context,
+        (elements) => Boolean(findElement(elements, { key: "agent-warning" })),
+        "the missing-agent warning",
+        60_000,
+    )
+    context.sessions = { primary, agentless }
+}
+
+async function resizeWindow(context, width) {
+    await context.inspector.request("window.resize", {
         width,
         height: context.height,
         awaitFrame: false,
         timeout: 5,
     })
     await sleep(300)
-    let tree = await waitForTree(
-        inspector,
-        (elements) => findElement(elements, { key: "dcp-panel" }),
-        "dcp-panel",
+}
+
+async function journeyReadyPanel(context, width) {
+    const { inspector } = context
+    const session = context.sessions.primary
+    // Switch sessions before narrowing: below ~600px the desktop replaces the
+    // tab strip with a narrow tab sheet, but keeps the active panel mounted.
+    await resizeWindow(context, WIDE_WIDTH)
+    await activateSession(context, session)
+    await resizeWindow(context, width)
+    await ensurePanel(context, session.id)
+    const before = await waitForSessionPanelData(context, session.id)
+    assert(
+        !findElement(before.elements, { key: "agent-warning" }),
+        "the ready panel belongs to an agent session, not the agentless warning state",
     )
-    if (findElement(tree.elements, { key: "first-launch-splash" })) {
-        await waitForTree(
-            inspector,
-            (elements) => !findElement(elements, { key: "first-launch-splash" }),
-            "the first-launch splash to reveal",
-            40_000,
-        )
-        tree = await readTree(inspector)
-    }
-    if (!findElement(tree.elements, { key: "composer" })) {
-        tree = await createSession(inspector, tree.elements)
-    }
-    await waitForTree(
-        inspector,
-        (elements) =>
-            Boolean(findElement(elements, { key: "context-card" })) ||
-            Boolean(findElement(elements, { key: "panel-message" })) ||
-            Boolean(findElement(elements, { key: "panel-loading" })),
-        "the panel body",
-        30_000,
-    )
-    const before = await readTree(inspector)
-    await captureStep(context, "wide-ready-panel", "before", before, width)
-    await click(inspector, before.elements, { text: "Refresh" })
-    const action = await waitForTree(
-        inspector,
-        (elements) =>
-            Boolean(findElement(elements, { key: "panel-loading" })) ||
-            Boolean(findElement(elements, { key: "context-card" })),
+    const beforeCapture = await captureStep(context, "wide-ready-panel", "before", before, width)
+    await click(inspector, beforeCapture.tree.elements, { text: "Refresh" })
+    const action = await waitForTreeWithTrust(
+        context,
+        (elements, tree) => {
+            const panel = panelForSession(elements, tree.viewport, session.id)
+            return Boolean(
+                panel &&
+                (findElement(elements, { key: "panel-loading" }) ||
+                    findElement(elements, { key: "context-card" })),
+            )
+        },
         "the refresh action",
         5_000,
     )
     await captureStep(context, "wide-ready-panel", "action", action, width)
-    const after = await waitForTree(
-        inspector,
-        (elements) => Boolean(findElement(elements, { key: "context-card" })),
-        "ready panel data",
-        30_000,
-    )
+    const after = await waitForSessionPanelData(context, session.id)
     await captureStep(context, "wide-ready-panel", "after", after, width)
     const titles = after.elements
         .filter((element) => element.role === "text")
@@ -794,59 +1234,62 @@ async function journeyReadyPanel(context, width) {
         titles.some((text) => typeof text === "string" && text.includes("v4.0.0 · 8c2fff1")),
         "header shows the short commit, not unknown",
     )
+    assert(
+        !findElement(after.elements, { key: "panel-message" }),
+        "ready panel shows data, not an error message",
+    )
 }
 
 async function journeyChatSwitch(context, width) {
     const { inspector } = context
-    await inspector.request("window.resize", {
-        width,
-        height: context.height,
-        awaitFrame: false,
-        timeout: 5,
-    })
-    await sleep(300)
-    let tree = await readTree(inspector)
-    if (!findElement(tree.elements, { key: "dcp-panel" })) {
-        tree = await createSession(inspector, tree.elements)
-    }
-    if (!findElement(tree.elements, { key: "context-card" })) {
-        tree = await waitForTree(
-            inspector,
-            (elements) => Boolean(findElement(elements, { key: "context-card" })),
-            "first session data",
-        )
-    }
-    await captureStep(context, "chat-switch-no-agent", "before", tree, width)
-    await click(inspector, tree.elements, { key: "new" })
-    const action = await waitForTree(
-        inspector,
-        (elements) =>
-            Boolean(findElement(elements, { key: "agent-warning" })) ||
-            Boolean(findElement(elements, { key: "panel-message" })) ||
-            Boolean(findElement(elements, { key: "context-card" })),
-        "the second session panel state",
+    const primary = context.sessions.primary
+    const agentless = context.sessions.agentless
+    await resizeWindow(context, WIDE_WIDTH)
+    await activateSession(context, primary)
+    await resizeWindow(context, width)
+    await ensurePanel(context, primary.id)
+    const before = await waitForSessionPanelData(context, primary.id)
+    await captureStep(context, "chat-switch-no-agent", "before", before, width)
+    await resizeWindow(context, WIDE_WIDTH)
+    await openSession(context, agentless)
+    await ensurePanel(context, agentless.id)
+    await resizeWindow(context, width)
+    await ensurePanel(context, agentless.id)
+    const action = await waitForTreeWithTrust(
+        context,
+        (elements, tree) => Boolean(panelForSession(elements, tree.viewport, agentless.id)),
+        "the agentless panel",
         30_000,
     )
     await captureStep(context, "chat-switch-no-agent", "action", action, width)
-    const warned = await waitForTree(
-        inspector,
+    const warned = await waitForTreeWithTrust(
+        context,
         (elements) => Boolean(findElement(elements, { key: "agent-warning" })),
         "the missing-agent warning",
-        15_000,
+        60_000,
     )
     assert(
         findElement(warned.elements, { text: "No agent selected for this session." }),
         "missing-agent warning copy is visible",
     )
+    const warnedPanel = panelForSession(warned.elements, warned.viewport, agentless.id)
+    assert(warnedPanel, "the missing-agent warning belongs to the agentless session")
     const refresh = requireElement(warned.elements, { text: "Refresh" })
     assert(refresh.disabled !== true, "Refresh stays enabled for an agentless session")
-    await captureStep(context, "chat-switch-no-agent", "after", warned, width)
-    await click(inspector, warned.elements, { text: "Refresh" })
-    const refocus = await waitForTree(
-        inspector,
-        (elements) => Boolean(findElement(elements, { key: "context-card" })),
+    const warnedCapture = await captureStep(context, "chat-switch-no-agent", "after", warned, width)
+    await click(inspector, warnedCapture.tree.elements, { text: "Refresh" })
+    const refocus = await waitForTreeWithTrust(
+        context,
+        (elements, tree) => {
+            const panel = panelForSession(elements, tree.viewport, agentless.id)
+            return Boolean(panel && findElement(elements, { key: "context-card" }))
+        },
         "agentless session data",
         30_000,
+    )
+    assert(
+        Boolean(findElement(refocus.elements, { key: "agent-warning" })),
+        "the warning survives a refresh of the agentless session",
     )
     await captureStep(context, "chat-switch-no-agent", "refocus", refocus, width)
 }
@@ -860,9 +1303,16 @@ function writeManifest(context) {
                 head: context.head,
                 app: context.app,
                 plugin: context.plugin,
+                profile: context.home,
+                service: context.service,
+                vm: process.env.DCP_E2E_VM ?? null,
+                os: process.env.DCP_E2E_OS ?? null,
+                desktop: process.env.DCP_E2E_DESKTOP ?? null,
+                command: process.argv.slice(2),
                 startedAt: context.startedAt,
                 finishedAt: new Date().toISOString(),
                 widths: context.widths,
+                sessions: context.sessions ?? null,
                 steps: context.manifest.steps,
             },
             null,
@@ -896,15 +1346,21 @@ async function main() {
         widths: options.widths,
         height: options.height,
         artifactRoot,
+        service: options.service,
+        home: null,
+        servicePassword: null,
+        sessions: null,
         startedAt: new Date().toISOString(),
         manifest: { steps: [] },
     }
     try {
         if (options.attach) {
             assert(options.socket, "--attach requires --socket")
+            context.home = process.env.DCP_E2E_HOME ?? process.env.HOME
         } else {
             launched = await launchApp(options)
             options.socket = launched.socketPath
+            context.home = launched.home
         }
         inspector = await new Inspector(options.socket).connect()
         context.inspector = inspector
@@ -913,6 +1369,14 @@ async function main() {
         await inspector
             .request("window.appearance", { scheme: "light", awaitFrame: false, timeout: 5 })
             .catch(() => {})
+        // Prepare sessions while the tab strip is usable. Narrow windows use a
+        // tab sheet that cannot switch to a tab that is not currently open.
+        await resizeWindow(context, WIDE_WIDTH)
+        await prepareContextSessions(context)
+        log(
+            `sessions primary=${context.sessions.primary.id} ` +
+                `agentless=${context.sessions.agentless.id}`,
+        )
         for (const width of options.widths) {
             await journeyReadyPanel(context, width)
             await journeyChatSwitch(context, width)
