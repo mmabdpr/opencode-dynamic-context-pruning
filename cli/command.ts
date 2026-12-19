@@ -15,6 +15,16 @@
 
 import { Logger } from "../lib/logger"
 import { projectContextTokens } from "../lib/compress/oob"
+import {
+    DCP_EVENTS,
+    type DcpEventFields,
+    type DcpEventName,
+    type LogOutcome,
+} from "../lib/logging/catalog"
+import type { EnabledLogLevel } from "../lib/logging/levels"
+import type { LoggingRuntime, StructuredLogger } from "../lib/logging"
+import type { LogScheduler } from "../lib/logging/types"
+import { resolveCliLoggingConfig, type ResolvedCliLoggingConfig } from "./config"
 import { ServerDiscoveryError, type ResolveServerInput } from "./discovery"
 import {
     fetchSession,
@@ -48,6 +58,166 @@ export const DEFAULT_TIMEOUT_MINUTES = 30
  * forwards so a huge `--timeout-minutes` cannot wrap a timer anywhere downstream.
  */
 export const MAX_TIMEOUT_MINUTES = Math.floor(2_147_483_647 / 60_000)
+
+/** Bounded metadata-only buffer used until the logging policy resolves. */
+export const STARTUP_LOG_BUFFER_LIMIT = 16
+/** Best-effort final flush budget on normal CLI return. */
+export const DEFAULT_CLI_LOG_FLUSH_MS = 100
+
+export interface BufferedCliLog {
+    level: EnabledLogLevel
+    event: DcpEventName
+    fields?: DcpEventFields
+}
+
+export interface StartupLogBuffer {
+    readonly size: number
+    push(level: EnabledLogLevel, event: DcpEventName, fields?: DcpEventFields): void
+    drain(logger: StructuredLogger): void
+}
+
+/**
+ * Hold at most `limit` metadata records until the config policy is known.
+ * Records are dropped once the bound is reached: startup logging must never
+ * grow without bound before it can be enabled or discarded.
+ */
+export function createStartupLogBuffer(limit = STARTUP_LOG_BUFFER_LIMIT): StartupLogBuffer {
+    const entries: BufferedCliLog[] = []
+    return {
+        get size() {
+            return entries.length
+        },
+        push(level, event, fields) {
+            if (entries.length >= limit) {
+                return
+            }
+            entries.push(fields === undefined ? { level, event } : { level, event, fields })
+        },
+        drain(logger) {
+            for (const entry of entries) {
+                logger[entry.level](entry.event, entry.fields)
+            }
+            entries.length = 0
+        },
+    }
+}
+
+/**
+ * Request a best-effort final flush. The close promise settles first or the
+ * timer fires at `timeoutMs`, whichever comes first; the timer stays
+ * referenced while the close is awaited and is cleared on every exit path
+ * (R-0008). A stalled sink therefore never blocks the CLI return.
+ */
+export function closeLoggingRuntime(
+    runtime: Pick<LoggingRuntime, "close">,
+    scheduler: LogScheduler,
+    timeoutMs = DEFAULT_CLI_LOG_FLUSH_MS,
+): Promise<void> {
+    return new Promise((resolve) => {
+        let settled = false
+        let armed = false
+        let handle: unknown
+        const settle = () => {
+            if (settled) {
+                return
+            }
+            settled = true
+            if (armed) {
+                try {
+                    scheduler.cancel(handle)
+                } catch {}
+            }
+            resolve()
+        }
+        try {
+            handle = scheduler.schedule(settle, timeoutMs)
+            armed = true
+        } catch {
+            settle()
+            return
+        }
+        let closing: Promise<void>
+        try {
+            closing = runtime.close()
+        } catch {
+            settle()
+            return
+        }
+        closing.then(settle, settle)
+    })
+}
+
+/** Map a CLI exit code to the fixed logging outcome vocabulary. */
+export function loggingOutcomeForExit(exitCode: number): LogOutcome {
+    if (exitCode === 0) {
+        return "completed"
+    }
+    if (exitCode === 2 || exitCode === 3) {
+        return "cancelled"
+    }
+    return "failed"
+}
+
+/** Injectable CLI logging lifecycle; production binds the real factory. */
+export interface CliLoggingOptions {
+    create: (policy: ResolvedCliLoggingConfig) => LoggingRuntime
+    scheduler: LogScheduler
+    flushMs?: number
+}
+
+interface ActiveCliLogging {
+    runtime: LoggingRuntime
+    scheduler: LogScheduler
+    flushMs: number
+}
+
+function beginCliLogging(
+    deps: CommandDependencies,
+    config: Pick<CliConfig, "debug" | "logging">,
+    startup: StartupLogBuffer,
+): ActiveCliLogging | undefined {
+    const options = deps.logging
+    if (!options) {
+        return undefined
+    }
+    const policy = resolveCliLoggingConfig(config, deps.env)
+    if (policy.level === "off") {
+        return undefined
+    }
+    let runtime: LoggingRuntime
+    try {
+        runtime = options.create(policy)
+    } catch {
+        return undefined
+    }
+    try {
+        startup.drain(runtime.logger)
+    } catch {}
+    return {
+        runtime,
+        scheduler: options.scheduler,
+        flushMs: options.flushMs ?? DEFAULT_CLI_LOG_FLUSH_MS,
+    }
+}
+
+async function finishCliLogging(
+    active: ActiveCliLogging | undefined,
+    outcome: LogOutcome,
+    startedAt: number,
+): Promise<void> {
+    if (!active) {
+        return
+    }
+    try {
+        if (active.runtime.logger.isEnabled("debug")) {
+            active.runtime.logger.debug(DCP_EVENTS.pluginStop, {
+                outcome,
+                durationMs: Math.max(0, Date.now() - startedAt),
+            })
+        }
+    } catch {}
+    await closeLoggingRuntime(active.runtime, active.scheduler, active.flushMs)
+}
 
 export const USAGE = `Usage: dcp <session-id> [options]
 
@@ -125,6 +295,8 @@ export interface CommandDependencies {
     createTransport: (server: ServerInfo, directory: string) => CompressTransport
     /** Optional health probe for discovered registrations. */
     healthCheck?: (server: ServerInfo) => Promise<boolean>
+    /** Optional structured logging lifecycle; omitted in tests that do not need it. */
+    logging?: CliLoggingOptions
     version: string
 }
 
@@ -463,116 +635,147 @@ async function executeCommand(
     args: CommandArgs,
     deps: CommandDependencies,
 ): Promise<number> {
-    const server = await deps.resolveServer({
-        server: args.server,
-        env: deps.env,
-        fs: deps.fs,
-        homeDir: deps.homeDir,
-        healthCheck: deps.healthCheck,
-    })
-    if (args.verbose) {
-        deps.stderr(`dcp: server ${redactServerUrl(server.url)} (discovery: ${server.source})\n`)
+    const loggingStartedAt = Date.now()
+    const startup = createStartupLogBuffer()
+    if (deps.logging) {
+        startup.push("debug", DCP_EVENTS.pluginStart, { outcome: "started" })
     }
+    let activeLogging: ActiveCliLogging | undefined
+    let logOutcome: LogOutcome = "failed"
+    try {
+        const server = await deps.resolveServer({
+            server: args.server,
+            env: deps.env,
+            fs: deps.fs,
+            homeDir: deps.homeDir,
+            healthCheck: deps.healthCheck,
+        })
+        if (args.verbose) {
+            deps.stderr(
+                `dcp: server ${redactServerUrl(server.url)} (discovery: ${server.source})\n`,
+            )
+        }
 
-    const client = deps.createClient(server)
-    // `fetchSession` unwraps the SDK envelope and raises on `{ error }`; a
-    // missing or rejected session is a failure, never an empty target.
-    const session = await deps.loadSession(client, sessionID)
-    const directory = args.directory ?? session.location.directory
-    const config = await deps.loadConfig(directory)
-    if (args.verbose) {
-        deps.stderr(
-            `dcp: directory ${directory}; enabled=${config.enabled} permission=${config.compress.permission}\n`,
-        )
-    }
+        const client = deps.createClient(server)
+        // `fetchSession` unwraps the SDK envelope and raises on `{ error }`; a
+        // missing or rejected session is a failure, never an empty target.
+        const session = await deps.loadSession(client, sessionID)
+        const directory = args.directory ?? session.location.directory
+        const config = await deps.loadConfig(directory)
+        if (args.verbose) {
+            deps.stderr(
+                `dcp: directory ${directory}; enabled=${config.enabled} permission=${config.compress.permission}\n`,
+            )
+        }
 
-    if (!config.enabled) {
-        emitNoTarget(deps, args.json, sessionID, "DCP is disabled for this project; nothing to do.")
-        return 0
-    }
+        // The policy is known only after the config resolves; replay the
+        // bounded startup buffer once the owned logger exists.
+        activeLogging = beginCliLogging(deps, config, startup)
 
-    // Read-only preflight: the no-op initializer keeps dry-run and validation
-    // from initializing or persisting any session state.
-    const loaded = await deps.loadTarget({
-        sessionID,
-        client,
-        config,
-        logger: new Logger(config.debug || args.verbose),
-        session,
-        initializeState: deps.initializeState,
-    })
+        if (!config.enabled) {
+            emitNoTarget(
+                deps,
+                args.json,
+                sessionID,
+                "DCP is disabled for this project; nothing to do.",
+            )
+            logOutcome = "skipped"
+            return 0
+        }
 
-    if (args.dryRun) {
-        const plan = buildPlan(loaded, sessionID, directory, args)
-        deps.stdout(args.json ? formatPlanJson(plan) : formatPlanHuman(plan))
-        // Dry run never requests the plugin's compression RPC.
-        return 0
-    }
-
-    // Enforce the resolved permission before the live request. The plugin
-    // re-checks the exact record under its lock, but the CLI must not ask for a
-    // run it already knows is disallowed.
-    const permission = loaded.state.compressPermission
-    if (permission !== "allow") {
-        emitFailure(deps, args.json, sessionID, "permission-denied")
-        return 4
-    }
-
-    if (loaded.messages.length === 0) {
-        emitNoTarget(
-            deps,
-            args.json,
+        // Read-only preflight: the no-op initializer keeps dry-run and validation
+        // from initializing or persisting any session state.
+        const loaded = await deps.loadTarget({
             sessionID,
-            "No compressible messages were found for this session; nothing to do.",
+            client,
+            config,
+            logger: new Logger(config.debug || args.verbose),
+            session,
+            initializeState: deps.initializeState,
+        })
+
+        if (args.dryRun) {
+            const plan = buildPlan(loaded, sessionID, directory, args)
+            deps.stdout(args.json ? formatPlanJson(plan) : formatPlanHuman(plan))
+            // Dry run never requests the plugin's compression RPC.
+            logOutcome = "completed"
+            return 0
+        }
+
+        // Enforce the resolved permission before the live request. The plugin
+        // re-checks the exact record under its lock, but the CLI must not ask for a
+        // run it already knows is disallowed.
+        const permission = loaded.state.compressPermission
+        if (permission !== "allow") {
+            emitFailure(deps, args.json, sessionID, "permission-denied")
+            logOutcome = "failed"
+            return 4
+        }
+
+        if (loaded.messages.length === 0) {
+            emitNoTarget(
+                deps,
+                args.json,
+                sessionID,
+                "No compressible messages were found for this session; nothing to do.",
+            )
+            logOutcome = "skipped"
+            return 0
+        }
+
+        const transport = deps.createTransport(server, session.location.directory)
+        const onEvent = args.verbose ? (event: CompressEvent) => emitEvent(deps, event) : undefined
+        const startedAt = Date.now()
+        const outcome: CompressOutcome = await transport.compress(
+            {
+                sessionID,
+                instruction: args.instruction,
+                timeoutMinutes: args.timeoutMinutes,
+                dryRun: false,
+            },
+            onEvent,
         )
-        return 0
-    }
+        const elapsedMs = Math.max(0, Date.now() - startedAt)
 
-    const transport = deps.createTransport(server, session.location.directory)
-    const onEvent = args.verbose ? (event: CompressEvent) => emitEvent(deps, event) : undefined
-    const startedAt = Date.now()
-    const outcome: CompressOutcome = await transport.compress(
-        {
-            sessionID,
-            instruction: args.instruction,
-            timeoutMinutes: args.timeoutMinutes,
-            dryRun: false,
-        },
-        onEvent,
-    )
-    const elapsedMs = Math.max(0, Date.now() - startedAt)
+        if (outcome.kind === "error") {
+            emitFailure(deps, args.json, sessionID, outcome.code)
+            logOutcome = "failed"
+            return outcome.code === "already-running" ? 5 : 4
+        }
 
-    if (outcome.kind === "error") {
-        emitFailure(deps, args.json, sessionID, outcome.code)
-        return outcome.code === "already-running" ? 5 : 4
-    }
+        const result = outcome.result
+        if (result.dryRun || result.stopped === undefined) {
+            // A live request must return a live outcome. Anything else is a broken
+            // envelope, not a completed compression.
+            emitFailure(deps, args.json, sessionID, "run-failed")
+            logOutcome = "failed"
+            return 4
+        }
 
-    const result = outcome.result
-    if (result.dryRun || result.stopped === undefined) {
-        // A live request must return a live outcome. Anything else is a broken
-        // envelope, not a completed compression.
-        emitFailure(deps, args.json, sessionID, "run-failed")
-        return 4
-    }
+        // Never claim a compression that wrote no blocks. The plugin result is the
+        // only authority: the CLI does not project or reload after the lock.
+        if (result.stopped === "completed" && (result.blocks ?? 0) <= 0) {
+            emitNoTarget(
+                deps,
+                args.json,
+                sessionID,
+                "The compression completed without writing any blocks; nothing changed.",
+            )
+            logOutcome = "skipped"
+            return 0
+        }
 
-    // Never claim a compression that wrote no blocks. The plugin result is the
-    // only authority: the CLI does not project or reload after the lock.
-    if (result.stopped === "completed" && (result.blocks ?? 0) <= 0) {
-        emitNoTarget(
-            deps,
-            args.json,
-            sessionID,
-            "The compression completed without writing any blocks; nothing changed.",
+        deps.stdout(
+            args.json
+                ? formatResultJson(result, sessionID, elapsedMs)
+                : formatResultHuman(result, sessionID, elapsedMs),
         )
-        return 0
+        const exitCode = exitCodeFor(result.stopped)
+        logOutcome = loggingOutcomeForExit(exitCode)
+        return exitCode
+    } finally {
+        await finishCliLogging(activeLogging, logOutcome, loggingStartedAt)
     }
-
-    deps.stdout(
-        args.json
-            ? formatResultJson(result, sessionID, elapsedMs)
-            : formatResultHuman(result, sessionID, elapsedMs),
-    )
-    return exitCodeFor(result.stopped)
 }
 
 export async function runCli(argv: string[], deps: CommandDependencies): Promise<number> {

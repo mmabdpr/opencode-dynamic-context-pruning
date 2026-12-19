@@ -7,15 +7,53 @@
  * only the fields the foundation needs. Later CLI tasks can widen `CliConfig`.
  */
 
+import { randomBytes } from "node:crypto"
+import { homedir as osHomedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { parse } from "jsonc-parser"
-import type { CliConfig, DiscoveryEnvironment, PermissionAction, ReadFileSystem } from "./types"
+import { createNodeLogScheduler, createSystemLogClock } from "../lib/logging/adapters"
+import { createNodeLogFs, type LogFs } from "../lib/logging/fs"
+import { isLogLevel, type LogLevel } from "../lib/logging/levels"
+import {
+    createDisabledLoggingRuntime,
+    createLoggingRuntime,
+    type LoggingRuntime,
+} from "../lib/logging/lifecycle"
+import { createNdjsonSink, defaultLogDirectory, type LogSink } from "../lib/logging/sink"
+import type { LogClock, LogScheduler } from "../lib/logging/types"
+import type {
+    CliConfig,
+    CliLoggingConfig,
+    DiscoveryEnvironment,
+    PermissionAction,
+    ReadFileSystem,
+} from "./types"
+
+/** Effective CLI logging policy after config, legacy debug, and environment. */
+export interface ResolvedCliLoggingConfig {
+    level: LogLevel
+    dir: string | null
+    retentionDays: number
+    maxFileMB: number
+    maxTotalMB: number
+    queueMB: number
+}
+
+export const DEFAULT_CLI_LOGGING: CliLoggingConfig = {
+    level: null,
+    dir: null,
+    retentionDays: 7,
+    maxFileMB: 8,
+    maxTotalMB: 128,
+    queueMB: 4,
+}
 
 export const DEFAULT_CLI_CONFIG: CliConfig = {
     enabled: true,
     debug: false,
     compress: { permission: "allow" },
     manualMode: { enabled: false },
+    logging: { ...DEFAULT_CLI_LOGGING },
 }
 
 export interface LoadCliConfigInput {
@@ -52,11 +90,36 @@ function cloneConfig(config: CliConfig): CliConfig {
         debug: config.debug,
         compress: { permission: config.compress.permission },
         manualMode: { enabled: config.manualMode.enabled },
+        logging: { ...config.logging },
     }
 }
 
 function isPermission(value: unknown): value is PermissionAction {
     return value === "ask" || value === "allow" || value === "deny"
+}
+
+function isPositiveNumber(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value) && value > 0
+}
+
+function mergeLogging(base: CliLoggingConfig, value: unknown): CliLoggingConfig {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return base
+    }
+    const source = value as Record<string, unknown>
+    const next = { ...base }
+    if (isLogLevel(source.level)) {
+        next.level = source.level
+    }
+    if (typeof source.dir === "string" || source.dir === null) {
+        next.dir = source.dir
+    }
+    for (const key of ["retentionDays", "maxFileMB", "maxTotalMB", "queueMB"] as const) {
+        if (isPositiveNumber(source[key])) {
+            next[key] = source[key]
+        }
+    }
+    return next
 }
 
 function mergeConfig(base: CliConfig, data: Record<string, unknown>): CliConfig {
@@ -81,6 +144,7 @@ function mergeConfig(base: CliConfig, data: Record<string, unknown>): CliConfig 
             next.compress.permission = permission
         }
     }
+    next.logging = mergeLogging(next.logging, data.logging)
     return next
 }
 
@@ -150,4 +214,99 @@ export async function loadCliConfig(input: LoadCliConfigInput): Promise<CliConfi
     }
 
     return config
+}
+
+/**
+ * Resolve the effective logging policy for the CLI:
+ * DCP_LOG_LEVEL > configured `logging.level` (any merged layer) >
+ * legacy `debug: true` > `warn`. `DCP_LOG_DIR` overrides the configured
+ * directory. Invalid environment values fall through instead of failing.
+ */
+export function resolveCliLoggingConfig(
+    config: Pick<CliConfig, "debug" | "logging">,
+    env: DiscoveryEnvironment,
+): ResolvedCliLoggingConfig {
+    const envLevel = env.DCP_LOG_LEVEL?.trim()
+    const level: LogLevel = isLogLevel(envLevel)
+        ? envLevel
+        : (config.logging.level ?? (config.debug ? "debug" : "warn"))
+    const envDir = env.DCP_LOG_DIR?.trim()
+    const configDir = config.logging.dir?.trim()
+    return {
+        level,
+        dir: envDir || configDir || null,
+        retentionDays: config.logging.retentionDays,
+        maxFileMB: config.logging.maxFileMB,
+        maxTotalMB: config.logging.maxTotalMB,
+        queueMB: config.logging.queueMB,
+    }
+}
+
+/** Injectable seams for the production logging composition root. */
+export interface CliLoggingRuntimeOverrides {
+    env?: DiscoveryEnvironment
+    homedir?: () => string
+    pid?: number
+    instanceId?: string
+    dcpVersion?: string
+    fs?: LogFs
+    sink?: LogSink
+    clock?: LogClock
+    scheduler?: LogScheduler
+    random?: () => string
+}
+
+function cliLogRandom(): string {
+    return randomBytes(6).toString("hex")
+}
+
+/**
+ * Compose the T-0118 structured logger for the CLI. This is the only place
+ * the CLI binds real filesystem/clock/timer adapters; unit tests inject a
+ * sink or the individual seams, so no test touches disk or a real timer.
+ * Composition is fail-open: a broken logging setup returns a disabled runtime
+ * and never changes the command result.
+ */
+export function createCliLoggingRuntime(
+    policy: ResolvedCliLoggingConfig,
+    overrides: CliLoggingRuntimeOverrides = {},
+): LoggingRuntime {
+    try {
+        const env = overrides.env ?? process.env
+        const pid = overrides.pid ?? process.pid
+        const clock = overrides.clock ?? createSystemLogClock()
+        const scheduler = overrides.scheduler ?? createNodeLogScheduler()
+        let sink = overrides.sink
+        if (!sink) {
+            const home = (overrides.homedir ?? osHomedir)()
+            sink = createNdjsonSink({
+                fs: overrides.fs ?? createNodeLogFs(),
+                clock,
+                directory: policy.dir ?? defaultLogDirectory(env, home),
+                role: "cli",
+                pid,
+                random: overrides.random ?? cliLogRandom,
+                env,
+                homedir: home,
+                retentionDays: policy.retentionDays,
+                maxFileBytes: Math.round(policy.maxFileMB * 1024 * 1024),
+                maxTotalBytes: Math.round(policy.maxTotalMB * 1024 * 1024),
+            })
+        }
+        return createLoggingRuntime({
+            level: policy.level,
+            role: "cli",
+            component: "cli",
+            pid,
+            instanceId: overrides.instanceId,
+            dcpVersion: overrides.dcpVersion,
+            random: overrides.random,
+            sink,
+            clock,
+            scheduler,
+            limits: { queueBytes: Math.max(1, Math.round(policy.queueMB * 1024 * 1024)) },
+        })
+    } catch {
+        return createDisabledLoggingRuntime()
+    }
 }

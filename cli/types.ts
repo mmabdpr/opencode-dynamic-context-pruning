@@ -1,6 +1,18 @@
 import type { AgentV2Info, SessionMessage, SessionV2Info } from "@opencode-ai/sdk/v2/types"
+import type { LogLevel } from "../lib/logging/levels"
 
 export type PermissionAction = "ask" | "allow" | "deny"
+
+/** Structured logging policy parsed by the CLI config loader. */
+export interface CliLoggingConfig {
+    /** `null` means "not configured": legacy `debug` then the `warn` default apply. */
+    level: LogLevel | null
+    dir: string | null
+    retentionDays: number
+    maxFileMB: number
+    maxTotalMB: number
+    queueMB: number
+}
 
 /** The subset of DCP config the CLI foundation reads. */
 export interface CliConfig {
@@ -8,6 +20,7 @@ export interface CliConfig {
     debug: boolean
     compress: { permission: PermissionAction }
     manualMode: { enabled: boolean }
+    logging: CliLoggingConfig
 }
 
 /**

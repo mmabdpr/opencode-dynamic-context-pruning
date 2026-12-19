@@ -24,7 +24,57 @@
         "debug": {
             "type": "boolean",
             "default": false,
-            "description": "Enable debug logging"
+            "description": "Legacy debug flag. When logging.level is not set, true maps to metadata-only debug logging (never prompt/message content)."
+        },
+        "logging": {
+            "type": "object",
+            "description": "Structured metadata-only logging. DCP_LOG_LEVEL and DCP_LOG_DIR environment variables override the configured level and directory.",
+            "additionalProperties": false,
+            "properties": {
+                "level": {
+                    "type": "string",
+                    "enum": ["error", "warn", "info", "debug", "off"],
+                    "default": "warn",
+                    "description": "Minimum severity written to the log. When unset, legacy debug:true selects debug, otherwise warn."
+                },
+                "dir": {
+                    "type": ["string", "null"],
+                    "default": null,
+                    "description": "Log directory. Null uses the state directory (${XDG_STATE_HOME:-$HOME/.local/state}/opencode/dcp/logs)."
+                },
+                "retentionDays": {
+                    "type": "number",
+                    "default": 7,
+                    "exclusiveMinimum": 0,
+                    "description": "Age in days after which sealed log segments are deleted."
+                },
+                "maxFileMB": {
+                    "type": "number",
+                    "default": 8,
+                    "exclusiveMinimum": 0,
+                    "description": "Rotate the active log segment after this many mebibytes."
+                },
+                "maxTotalMB": {
+                    "type": "number",
+                    "default": 128,
+                    "exclusiveMinimum": 0,
+                    "description": "Soft budget for sealed log segments in mebibytes."
+                },
+                "queueMB": {
+                    "type": "number",
+                    "default": 4,
+                    "exclusiveMinimum": 0,
+                    "description": "Bounded in-memory queue size in mebibytes before new records are dropped."
+                }
+            },
+            "default": {
+                "level": "warn",
+                "dir": null,
+                "retentionDays": 7,
+                "maxFileMB": 8,
+                "maxTotalMB": 128,
+                "queueMB": 4
+            }
         },
         "pruneNotification": {
             "type": "string",

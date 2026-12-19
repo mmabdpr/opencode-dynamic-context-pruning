@@ -11,10 +11,11 @@ import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { CLI_VERSION, noopInitializeState, runCli, type CommandDependencies } from "./command"
 import { createSdkClient, probeServerHealth } from "./client"
-import { createCliConfigLoader } from "./config"
+import { createCliConfigLoader, createCliLoggingRuntime } from "./config"
 import { resolveServer } from "./discovery"
 import { createDefaultTransport } from "./rpc-client"
 import { fetchSession, loadTarget } from "./target"
+import { createNodeLogScheduler } from "../lib/logging/adapters"
 import type { ReadFileSystem } from "./types"
 
 const fs: ReadFileSystem = { readFile: readFile as ReadFileSystem["readFile"] }
@@ -36,6 +37,10 @@ const deps: CommandDependencies = {
     initializeState: noopInitializeState,
     createTransport: createDefaultTransport,
     healthCheck: probeServerHealth,
+    logging: {
+        create: createCliLoggingRuntime,
+        scheduler: createNodeLogScheduler(),
+    },
     version: CLI_VERSION,
 }
 

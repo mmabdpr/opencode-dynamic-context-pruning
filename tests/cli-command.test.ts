@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs"
 import { createSessionState } from "../lib/state"
 import { ServerDiscoveryError } from "../cli/discovery"
 import * as cli from "../cli/command"
+import type { ResolvedCliLoggingConfig } from "../cli/config"
 import {
     compressRpcUrl,
     createDefaultTransport,
@@ -14,6 +15,8 @@ import {
     toCompressEvent,
 } from "../cli/rpc-client"
 import { fetchSession, loadTarget } from "../cli/target"
+import type { LoggingRuntime, StructuredLogger } from "../lib/logging"
+import { createLoggerHarness, flushMicrotasks, manualScheduler } from "./helpers/logging"
 import type {
     CliConfig,
     CompressEvent,
@@ -41,6 +44,14 @@ function config(overrides: Partial<CliConfig> = {}): CliConfig {
         debug: false,
         compress: { permission: "allow" },
         manualMode: { enabled: false },
+        logging: {
+            level: null,
+            dir: null,
+            retentionDays: 7,
+            maxFileMB: 8,
+            maxTotalMB: 128,
+            queueMB: 4,
+        },
         ...overrides,
     }
 }
@@ -210,6 +221,97 @@ function args(overrides: Partial<cli.CommandArgs> = {}): cli.CommandArgs {
         sessionID: "ses_1",
         ...overrides,
     }
+}
+
+interface FakeCliLogging {
+    logging: cli.CliLoggingOptions
+    events: Array<{ level: string; event: string; fields?: unknown }>
+    policies: ResolvedCliLoggingConfig[]
+    closeCalls: () => number
+    scheduler: ReturnType<typeof manualScheduler>
+}
+
+function fakeCliLogging(
+    options: {
+        enabled?: boolean
+        throwOnCreate?: boolean
+        stallClose?: boolean
+    } = {},
+): FakeCliLogging {
+    const enabled = options.enabled ?? true
+    const events: FakeCliLogging["events"] = []
+    const policies: ResolvedCliLoggingConfig[] = []
+    const scheduler = manualScheduler()
+    let closeCalls = 0
+    let configured: ResolvedCliLoggingConfig["level"] = "debug"
+    const severity = { debug: 10, info: 20, warn: 30, error: 40 }
+    const record =
+        (level: "debug" | "info" | "warn" | "error") =>
+        (event: string, fields?: unknown): void => {
+            if (enabled && configured !== "off" && severity[level] >= severity[configured]) {
+                events.push(fields === undefined ? { level, event } : { level, event, fields })
+            }
+        }
+    const logger: StructuredLogger = {
+        level: "debug",
+        isEnabled: (level) =>
+            enabled && configured !== "off" && severity[level] >= severity[configured],
+        error: record("error"),
+        warn: record("warn"),
+        info: record("info"),
+        debug: record("debug"),
+        child: () => logger,
+        close: async () => {
+            closeCalls += 1
+        },
+    }
+    const runtime: LoggingRuntime = {
+        logger,
+        close: () => {
+            if (options.stallClose) {
+                return new Promise<void>(() => {})
+            }
+            closeCalls += 1
+            return Promise.resolve()
+        },
+    }
+    return {
+        events,
+        policies,
+        scheduler,
+        closeCalls: () => closeCalls,
+        logging: {
+            scheduler: scheduler.scheduler,
+            create(policy) {
+                policies.push(policy)
+                configured = policy.level
+                if (options.throwOnCreate) {
+                    throw new Error("logging unavailable")
+                }
+                return runtime
+            },
+        },
+    }
+}
+
+async function settleWithTimers(
+    pending: Promise<unknown>,
+    scheduler: ReturnType<typeof manualScheduler>,
+): Promise<boolean> {
+    let settled = false
+    pending.then(
+        () => {
+            settled = true
+        },
+        () => {
+            settled = true
+        },
+    )
+    for (let attempt = 0; attempt < 20 && !settled; attempt += 1) {
+        await flushMicrotasks()
+        scheduler.runAll()
+    }
+    return settled
 }
 
 function ok(overrides: Partial<CompressRpcResult> = {}): CompressOutcome {
@@ -1155,4 +1257,260 @@ test("the main entrypoint prints usage when imported as the command", async () =
         process.exitCode = originalExitCode
     }
     assert.equal(chunks.join("").includes(cli.USAGE), true)
+    assert.equal(chunks.length > 0, true)
+})
+
+test("CLI logging never changes help, version, JSON, or RPC output and exit codes", async () => {
+    const cases: string[][] = [
+        ["--help"],
+        ["--version"],
+        ["ses_1"],
+        ["--json", "ses_1"],
+        ["--dry-run", "ses_1"],
+        ["--json", "ses_1", "--instruction", "top secret"],
+        ["--verbose", "ses_1"],
+    ]
+    for (const argv of cases) {
+        const plain = makeDeps()
+        const logged = fakeCliLogging()
+        const instrumented = makeDeps({ logging: logged.logging })
+        const expectedCode = await cli.runCli(argv, plain.deps)
+        const actualCode = await cli.runCli(argv, instrumented.deps)
+        assert.equal(actualCode, expectedCode, argv.join(" "))
+        assert.deepEqual(instrumented.out, plain.out, argv.join(" "))
+        assert.deepEqual(instrumented.err, plain.err, argv.join(" "))
+    }
+})
+
+test("help, version, and usage errors never create a logging runtime", async () => {
+    for (const argv of [["--help"], ["--version"], []]) {
+        const logged = fakeCliLogging()
+        const harness = makeDeps({ logging: logged.logging })
+        await cli.runCli(argv, harness.deps)
+        assert.equal(logged.policies.length, 0, argv.join(" "))
+        assert.equal(logged.closeCalls(), 0)
+    }
+})
+
+test("the startup buffer drains after the policy resolves with metadata only", async () => {
+    const logged = fakeCliLogging()
+    const harness = makeDeps({
+        logging: logged.logging,
+        loadConfig: async () => config({ debug: true }),
+    })
+
+    const exitCode = await cli.runCli(
+        ["--json", "ses_1", "--instruction", "secret instruction"],
+        harness.deps,
+    )
+
+    assert.equal(exitCode, 0)
+    assert.equal(logged.policies.length, 1)
+    assert.equal(logged.policies[0]?.level, "debug")
+    assert.deepEqual(
+        logged.events.map((event) => event.event),
+        ["dcp.plugin.start", "dcp.plugin.stop"],
+    )
+    assert.equal(logged.events[0]?.level, "debug")
+    assert.equal(logged.events[1]?.level, "debug")
+    assert.equal(JSON.stringify(logged.events).includes("secret instruction"), false)
+    assert.equal(JSON.stringify(logged.events).includes("ses_1"), false)
+    assert.equal(logged.closeCalls(), 1)
+})
+
+test("environment logging precedence reaches the CLI runtime policy", async () => {
+    const logged = fakeCliLogging()
+    const harness = makeDeps({
+        env: { DCP_LOG_LEVEL: "info", DCP_LOG_DIR: "/env-logs" },
+        logging: logged.logging,
+        loadConfig: async () =>
+            config({
+                debug: true,
+                logging: {
+                    level: "error",
+                    dir: "/cfg-logs",
+                    retentionDays: 1,
+                    maxFileMB: 2,
+                    maxTotalMB: 3,
+                    queueMB: 4,
+                },
+            }),
+    })
+
+    await cli.runCli(["ses_1"], harness.deps)
+
+    assert.deepEqual(logged.policies[0], {
+        level: "info",
+        dir: "/env-logs",
+        retentionDays: 1,
+        maxFileMB: 2,
+        maxTotalMB: 3,
+        queueMB: 4,
+    })
+    assert.deepEqual(logged.events, [])
+})
+
+test("logging off and a throwing factory both fail open", async () => {
+    const off = fakeCliLogging()
+    const offHarness = makeDeps({
+        logging: off.logging,
+        loadConfig: async () => config({ logging: { ...config().logging, level: "off" } }),
+    })
+    assert.equal(await cli.runCli(["ses_1"], offHarness.deps), 0)
+    assert.equal(off.policies.length, 0)
+    assert.equal(off.closeCalls(), 0)
+
+    const broken = fakeCliLogging({ throwOnCreate: true })
+    const brokenHarness = makeDeps({ logging: broken.logging })
+    assert.equal(await cli.runCli(["ses_1"], brokenHarness.deps), 0)
+    assert.equal(broken.policies.length, 1)
+    assert.equal(broken.closeCalls(), 0)
+})
+
+test("a stalled logging sink does not block the CLI return", async () => {
+    const logged = fakeCliLogging({ stallClose: true })
+    const harness = makeDeps({ logging: logged.logging })
+
+    const pending = cli.runCli(["--json", "ses_1"], harness.deps)
+    const settled = await settleWithTimers(pending, logged.scheduler)
+
+    assert.equal(settled, true)
+    assert.equal(await pending, 0)
+    assert.equal(harness.out.length, 1)
+    assert.equal(logged.policies.length, 1)
+})
+
+test("the bounded final flush clears its deadline when close settles first", async () => {
+    const scheduler = manualScheduler()
+    let resolveClose!: () => void
+    const closing = new Promise<void>((resolve) => {
+        resolveClose = resolve
+    })
+    const pending = cli.closeLoggingRuntime({ close: () => closing }, scheduler.scheduler, 100)
+
+    assert.deepEqual(scheduler.delays(), [100])
+    resolveClose()
+    await pending
+    assert.equal(scheduler.pending(), 0)
+})
+
+test("the bounded final flush resolves when the deadline fires", async () => {
+    const scheduler = manualScheduler()
+    let closeCalls = 0
+    let resolveClose!: () => void
+    const closing = new Promise<void>((resolve) => {
+        resolveClose = resolve
+    })
+    const pending = cli.closeLoggingRuntime(
+        {
+            close: () => {
+                closeCalls += 1
+                return closing
+            },
+        },
+        scheduler.scheduler,
+        100,
+    )
+
+    await flushMicrotasks()
+    scheduler.runAll()
+    await pending
+    // A later sink completion still finds the promise settled.
+    resolveClose()
+    await flushMicrotasks()
+    assert.equal(closeCalls, 1)
+})
+
+test("the bounded final flush swallows scheduling, close, and cancel failures", async () => {
+    await cli.closeLoggingRuntime(
+        { close: () => Promise.resolve() },
+        {
+            schedule() {
+                throw new Error("no timer")
+            },
+            cancel() {},
+        },
+    )
+
+    const syncClose = manualScheduler()
+    await cli.closeLoggingRuntime(
+        {
+            close: () => {
+                throw new Error("sync close")
+            },
+        },
+        syncClose.scheduler,
+    )
+    assert.equal(syncClose.pending(), 0)
+
+    const rejectedClose = manualScheduler()
+    await cli.closeLoggingRuntime(
+        { close: () => Promise.reject(new Error("async close")) },
+        rejectedClose.scheduler,
+    )
+    assert.equal(rejectedClose.pending(), 0)
+
+    const cancelFails = manualScheduler()
+    await cli.closeLoggingRuntime(
+        { close: () => Promise.resolve() },
+        {
+            schedule: cancelFails.scheduler.schedule,
+            cancel() {
+                throw new Error("cancel failed")
+            },
+        },
+    )
+})
+
+test("the startup log buffer is bounded and replays through the owned logger", async () => {
+    const buffer = cli.createStartupLogBuffer(2)
+    buffer.push("debug", "dcp.plugin.start", { outcome: "started" })
+    buffer.push("debug", "dcp.plugin.start")
+    buffer.push("debug", "dcp.plugin.stop", { durationMs: 1 })
+    assert.equal(buffer.size, 2)
+
+    const harness = createLoggerHarness({ level: "debug", role: "cli", component: "cli" })
+    buffer.drain(harness.logger)
+    assert.equal(buffer.size, 0)
+    await harness.flush()
+
+    assert.deepEqual(
+        harness.records().map((record) => record.event),
+        ["dcp.plugin.start", "dcp.plugin.start"],
+    )
+})
+
+test("a throwing logger never breaks the CLI result or flush", async () => {
+    const logged = fakeCliLogging()
+    const create = logged.logging.create
+    logged.logging.create = (policy) => {
+        const runtime = create(policy)
+        runtime.logger.debug = () => {
+            throw new Error("debug failed")
+        }
+        runtime.logger.isEnabled = () => {
+            throw new Error("isEnabled failed")
+        }
+        return runtime
+    }
+    const harness = makeDeps({
+        logging: logged.logging,
+        loadConfig: async () => config({ debug: true }),
+    })
+
+    const pending = cli.runCli(["ses_1"], harness.deps)
+    const settled = await settleWithTimers(pending, logged.scheduler)
+
+    assert.equal(settled, true)
+    assert.equal(await pending, 0)
+    assert.equal(logged.closeCalls(), 1)
+    assert.equal(harness.out.length, 1)
+})
+
+test("exit codes map to the fixed logging outcome vocabulary", () => {
+    assert.equal(cli.loggingOutcomeForExit(0), "completed")
+    assert.equal(cli.loggingOutcomeForExit(2), "cancelled")
+    assert.equal(cli.loggingOutcomeForExit(3), "cancelled")
+    assert.equal(cli.loggingOutcomeForExit(4), "failed")
+    assert.equal(cli.loggingOutcomeForExit(5), "failed")
 })
