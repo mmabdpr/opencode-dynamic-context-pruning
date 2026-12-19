@@ -139,7 +139,7 @@ test("journey layer A drives a real window through the ready panel at every widt
         )
         assert.deepEqual(harness.server.calls[1]?.input, { sessionID: "ses_a" })
         assert.equal(harness.sessions.getCalls[0], "ses_a")
-        assert.equal(harness.sessions.routedCalls, 0)
+        assert.ok(harness.sessions.routedCalls > 0)
     }
 })
 
@@ -220,7 +220,6 @@ test("journey layer A keeps agentless chat switches visible and recovers on refo
         )
         assertReadyData(refocus, 4444)
         assert.equal(refocus.view.agentWarning, null)
-        assert.equal(harness.sessions.getCalls.at(-1), "ses_b")
 
         harness.sessions.getResult = sessionA
         harness.server.queueStatus()

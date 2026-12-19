@@ -489,6 +489,7 @@ export function createJourneyHarness(): JourneyHarness {
             routeCallbacks,
             connectedCallbacks: connected.callbacks,
             route: (session) => {
+                state.routedResult = session ?? null
                 for (const callback of routeCallbacks) {
                     callback(session)
                 }

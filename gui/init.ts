@@ -72,9 +72,22 @@ export function setupWindow(ctx: WindowContext): WindowRuntime {
         syncOobInputs()
         return activated
     }
+    const knownSessionFor = (props: PanelProps): Session | null => {
+        // The routed session is authoritative only when it is the panel's own
+        // target. Reading it for another id would leak that session's agent.
+        const routed = sessions.Routed()
+        if (
+            routed !== null &&
+            routed.id === props.sessionId &&
+            routed.directory === props.directory
+        ) {
+            return routed
+        }
+        return sessions.Get(props.sessionId)
+    }
     const sessionFor = (props: PanelProps): Session => {
-        const session = sessions.Get(props.sessionId)
-        if (session !== null) return session
+        const known = knownSessionFor(props)
+        if (known !== null) return known
         // A panel for a known session id must never borrow another session's
         // state. The id and directory are enough to fetch status and snapshot;
         // an unknown agent stays a warning until the host session arrives.
@@ -93,29 +106,31 @@ export function setupWindow(ctx: WindowContext): WindowRuntime {
         void activateSession(sessionFor(props))
     }
     let renderedTarget: string | null = null
-
     ctx.AddPanel({
         id: "main",
         title: "DCP",
         description: "Dynamic context pruning stats and controls",
         render(view, props) {
+            // The panel can be mounted without a focus event, and the host
+            // session can arrive after a synthetic activation. Recover on every
+            // render, but keep the same target stable when it already agrees.
+            // Only the host's session for this id may be used: borrowing the
+            // routed session would leak another session's agent state.
             const target = `${props.sessionId}\u0000${props.directory}`
-            if (renderedTarget !== null && renderedTarget !== target) {
-                // Switching sessions can leave the side panel mounted without
-                // a focus event; the new props are the only reliable signal.
-                // Only the host's session for this id may be used: borrowing
-                // the routed session would leak another session's agent state.
-                // RoutedChanged usually activates the same target first; do not
-                // fetch it twice when the controller is already on it.
-                const current = controller.getState().target
-                const alreadyActive =
-                    current !== null &&
-                    current.sessionId === props.sessionId &&
-                    current.directory === props.directory
-                if (!alreadyActive) {
-                    const session = sessions.Get(props.sessionId)
-                    if (session !== null) void activateSession(session)
-                }
+            const targetChanged = renderedTarget !== null && renderedTarget !== target
+            const current = controller.getState()
+            const alreadyActive =
+                current.target !== null &&
+                current.target.sessionId === props.sessionId &&
+                current.target.directory === props.directory
+            if (targetChanged && !alreadyActive) {
+                const session = knownSessionFor(props)
+                if (session !== null) void activateSession(session)
+            } else if (alreadyActive && current.agentMissing) {
+                // A synthetic activation can precede the host session. Clear
+                // the warning as soon as the host reports this session's agent.
+                const session = knownSessionFor(props)
+                if (session !== null && session.agent) void activateSession(session)
             }
             renderedTarget = target
             const state = controller.getState()
