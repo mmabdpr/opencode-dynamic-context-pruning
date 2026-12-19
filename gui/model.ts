@@ -174,12 +174,31 @@ function padTwo(value: number): string {
     return String(value).padStart(2, "0")
 }
 
-export function statusSecondary(status: DcpStatus | null): string | null {
-    if (status === null) {
+export const DCP_STATUS_FALLBACK_LABEL = "DCP"
+
+export interface StatusSecondaryInput {
+    readonly version?: unknown
+    readonly commit?: unknown
+}
+
+function statusText(value: unknown): string | null {
+    if (typeof value !== "string") {
         return null
     }
-    const commit = status.commit.slice(0, 7)
-    return commit.length > 0 ? `v${status.version} · ${commit}` : `v${status.version}`
+    const trimmed = value.trim()
+    return trimmed.length > 0 ? trimmed : null
+}
+
+export function statusSecondary(status: StatusSecondaryInput | null | undefined): string | null {
+    if (status === null || status === undefined) {
+        return null
+    }
+    const version = statusText(status.version)
+    if (version === null) {
+        return DCP_STATUS_FALLBACK_LABEL
+    }
+    const commit = statusText(status.commit)
+    return commit === null ? `v${version}` : `v${version} · ${commit.slice(0, 7)}`
 }
 
 export function staleLabel(updatedAt: number | null, stale: boolean): string | null {

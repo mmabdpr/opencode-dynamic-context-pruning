@@ -211,13 +211,54 @@ test("formatTimestamp returns UTC time or unknown for invalid values", () => {
     assert.equal(formatTimestamp(Date.UTC(2026, 11, 18, 3, 4, 5)), "03:04:05 UTC")
 })
 
+function rawStatus(overrides: Record<string, unknown> = {}): DcpStatus {
+    return {
+        enabled: true,
+        version: "4.0.0",
+        commit: "4f87ac812345",
+        ...overrides,
+    } as unknown as DcpStatus
+}
+
 test("statusSecondary includes a short commit when present", () => {
     assert.equal(statusSecondary(null), null)
+    assert.equal(statusSecondary(undefined), null)
+    assert.equal(statusSecondary(rawStatus()), "v4.0.0 · 4f87ac8")
+    assert.equal(statusSecondary({ version: "4.0.0", commit: "" }), "v4.0.0")
+})
+
+test("statusSecondary omits missing, null, empty and non-string commits", () => {
+    for (const commit of [undefined, null, "", "   ", 42, false, {}, ["4f87ac8"]]) {
+        assert.equal(statusSecondary(rawStatus({ commit })), "v4.0.0")
+    }
     assert.equal(
-        statusSecondary({ enabled: true, version: "4.0.0", commit: "4f87ac812345" }),
-        "v4.0.0 · 4f87ac8",
+        statusSecondary({ enabled: true, version: "4.0.0" } as unknown as DcpStatus),
+        "v4.0.0",
     )
-    assert.equal(statusSecondary({ enabled: true, version: "4.0.0", commit: "" }), "v4.0.0")
+    assert.equal(statusSecondary(rawStatus({ commit: " 4f87ac812345 " })), "v4.0.0 · 4f87ac8")
+})
+
+test("statusSecondary falls back to DCP when version is absent or invalid", () => {
+    for (const version of [undefined, null, "", "   ", 42, false, {}]) {
+        assert.equal(statusSecondary(rawStatus({ version })), "DCP")
+    }
+    assert.equal(
+        statusSecondary({ enabled: true, commit: "4f87ac8" } as unknown as DcpStatus),
+        "DCP",
+    )
+})
+
+test("buildPanelViewModel renders without throwing for incomplete status payloads", () => {
+    for (const commit of [undefined, null, "", "   ", 42, false, {}]) {
+        const model = buildPanelViewModel(readyState({ status: rawStatus({ commit }) }))
+        assert.equal(model.header.secondary, "v4.0.0")
+        assert.equal(model.body.kind, "data")
+    }
+    for (const version of [undefined, null, "", "   ", 42, false, {}]) {
+        const model = buildPanelViewModel(readyState({ status: rawStatus({ version }) }))
+        assert.equal(model.header.secondary, "DCP")
+        assert.equal(model.body.kind, "data")
+    }
 })
 
 test("staleLabel reports last update time only for stale data", () => {
