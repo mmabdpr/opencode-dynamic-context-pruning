@@ -1,0 +1,11 @@
+{
+    "$schema": "https://json.schemastore.org/tsconfig",
+    "extends": "../tsconfig.json",
+    "compilerOptions": {
+        "paths": {
+            "@opencode/plugin": ["./host-plugin.d.ts"],
+            "@opencode/ui": ["./host-ui.d.ts"]
+        }
+    },
+    "include": ["./**/*.ts"]
+}

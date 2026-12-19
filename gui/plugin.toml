@@ -1,0 +1,7 @@
+id = "dcp"
+name = "DCP"
+version = "4.0.0"
+contract = "1.22"
+description = "Dynamic context pruning stats and controls for OpenCode Desktop."
+entry = "init.ts"
+capabilities = ["server-rpc"]
