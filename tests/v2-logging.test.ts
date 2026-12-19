@@ -117,6 +117,7 @@ function loggingHarness() {
         permissions: [{ action: "compress", resource: "*", effect: "allow" }],
     }
     let contextEntries: unknown[] = []
+    let rpcHandlers: Record<string, (input: unknown) => Promise<unknown>> | undefined
 
     const ctx = {
         app: { name: "test", version: "0", channel: "test" },
@@ -176,6 +177,7 @@ function loggingHarness() {
         rpc: {
             register: async (_definition: unknown, registered: Record<string, unknown>) => {
                 assert.ok(registered)
+                rpcHandlers = registered as Record<string, (input: unknown) => Promise<unknown>>
                 return {
                     events: { emit: async () => {} },
                     dispose: async () => {},
@@ -187,6 +189,10 @@ function loggingHarness() {
     return {
         ctx,
         hooks,
+        get rpcHandlers() {
+            assert.ok(rpcHandlers, "RPC handlers were registered")
+            return rpcHandlers
+        },
         setContextEntries(entries: unknown[]) {
             contextEntries = entries
         },
@@ -329,6 +335,113 @@ test("the context hook emits one aggregate summary event with counts", async () 
     } finally {
         await (cleanup as () => void)()
     }
+})
+
+test("status and snapshot RPCs emit one metadata-only completion each", async () => {
+    const h = loggingHarness()
+    const logging = loggingRuntime()
+    const cleanup = await setup(h.ctx as never, setupOptions(logging))
+    try {
+        const status = await h.rpcHandlers.status({})
+        assert.equal(typeof (status as { enabled?: unknown }).enabled, "boolean")
+
+        const snapshot = await h.rpcHandlers.snapshot({ sessionID: SESSION_ID })
+        assert.equal(typeof snapshot, "object")
+        await flush(logging)
+
+        const completes = logging.sink
+            .records()
+            .filter((record) => record.event === "dcp.rpc.complete")
+        assert.equal(completes.length, 2)
+        assert.deepEqual(
+            completes.map((record) => ({
+                opId: record.opId,
+                outcome: record.outcome,
+                sessionId: record.sessionId,
+                reason: record.reason,
+            })),
+            [
+                {
+                    opId: "op-rpc-status",
+                    outcome: "completed",
+                    sessionId: undefined,
+                    reason: undefined,
+                },
+                {
+                    opId: "op-rpc-snapshot",
+                    outcome: "completed",
+                    sessionId: SESSION_ID,
+                    reason: undefined,
+                },
+            ],
+        )
+        for (const record of completes) {
+            assert.equal(typeof record.durationMs, "number")
+            assert.ok((record.durationMs as number) >= 0)
+            const encoded = JSON.stringify(record)
+            assert.equal(encoded.includes(DIRECTORY), false)
+            assert.equal(encoded.includes("hello"), false)
+            assert.equal(encoded.includes("opencode-dynamic"), false)
+        }
+    } finally {
+        await (cleanup as () => void)()
+    }
+})
+
+test("a failing RPC records a fixed internal reason without the raw error", async () => {
+    const h = loggingHarness()
+    const logging = loggingRuntime()
+    const cleanup = await setup(h.ctx as never, setupOptions(logging))
+    try {
+        await assert.rejects(
+            h.rpcHandlers.snapshot({ sessionID: "ses_missing" }),
+            /unknown session ses_missing/,
+        )
+        await flush(logging)
+
+        const completes = logging.sink
+            .records()
+            .filter((record) => record.event === "dcp.rpc.complete")
+        assert.equal(completes.length, 1)
+        assert.equal(completes[0]?.opId, "op-rpc-snapshot")
+        assert.equal(completes[0]?.outcome, "failed")
+        assert.equal(completes[0]?.reason, "internal")
+        assert.equal(completes[0]?.sessionId, "ses_missing")
+        assert.equal(JSON.stringify(completes[0]).includes("unknown session"), false)
+    } finally {
+        await (cleanup as () => void)()
+    }
+})
+
+test("RPC boundaries emit nothing when info is disabled", async () => {
+    const h = loggingHarness()
+    const events: string[] = []
+    const disabled: StructuredLogger = {
+        level: "warn",
+        isEnabled: () => false,
+        error: () => {},
+        warn: () => {},
+        info: (event) => events.push(event),
+        debug: () => {},
+        child: () => disabled,
+        close: async () => {},
+    }
+    const cleanup = await setup(h.ctx as never, {
+        config: configSeam(),
+        logger: loggerSeam(),
+        prompts: promptSeam(),
+        storage: storageSeam(),
+        lock: lockSeam(),
+        now: () => 1_000,
+        logging: { runtime: { logger: disabled, close: async () => {} } },
+    })
+    try {
+        await h.rpcHandlers.status({})
+        assert.deepEqual(events, ["dcp.plugin.start"], "no RPC fields were built")
+    } finally {
+        await (cleanup as () => void)()
+    }
+    assert.deepEqual(events, ["dcp.plugin.start", "dcp.plugin.stop"])
 })
 
 test("a setup without an injected runtime resolves the production warn default", async () => {

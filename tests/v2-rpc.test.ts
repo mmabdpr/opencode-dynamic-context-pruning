@@ -63,6 +63,7 @@ import {
     type CompressRunInput,
 } from "../lib/v2/compress-rpc"
 import { rpc, type CompressInput, type CompressResult } from "../lib/v2/rpc"
+import type { BoundaryLogger } from "../lib/v2/observability"
 import { getV2CommandHost } from "../lib/v2/command-host"
 import {
     createStagedPublicationFence,
@@ -232,6 +233,42 @@ interface HarnessOptions {
     emit?: CompressEmit
     now?: () => number
     releaseTimeoutMs?: number
+    logger?: BoundaryLogger
+}
+
+interface RecordedLog {
+    level: string
+    event: string
+    fields: Record<string, unknown> | undefined
+}
+
+function recordingLogger(options: { enabled?: boolean; throwOn?: string } = {}): {
+    logger: BoundaryLogger
+    calls: RecordedLog[]
+} {
+    const calls: RecordedLog[] = []
+    const record =
+        (level: string) =>
+        (event: string, fields?: unknown): void => {
+            if (options.throwOn === level) {
+                throw new Error("injected logger failure carries no product meaning")
+            }
+            calls.push({
+                level,
+                event,
+                fields: fields as Record<string, unknown> | undefined,
+            })
+        }
+    return {
+        calls,
+        logger: {
+            isEnabled: () => options.enabled ?? true,
+            error: record("error"),
+            warn: record("warn"),
+            info: record("info"),
+            debug: record("debug"),
+        },
+    }
 }
 
 function failWith(
@@ -312,6 +349,7 @@ function harness(options: HarnessOptions = {}) {
         now: options.now,
         releaseTimeoutMs: options.releaseTimeoutMs,
         emit,
+        logger: options.logger,
         onChildSessionCreated: (childSessionID) => calls.created.push(childSessionID),
         onChildSessionRemoved: (childSessionID) => calls.removed.push(childSessionID),
     }
@@ -613,6 +651,128 @@ test("success streams progress, rounds, and a final result under one lock", asyn
         childSessionID: "child-2",
     })
     assert.equal((h.events[4]?.data as CompressResult).stopped, "completed")
+})
+
+test("a completed compress run logs metadata-only OOB boundaries", async () => {
+    const { logger, calls } = recordingLogger()
+    const h = harness({
+        logger,
+        now: () => 500,
+        run: async () =>
+            result({
+                runId: "run-logged",
+                report: "SECRET REPORT BODY",
+                childSessionID: "ses_child_logged",
+            }),
+    })
+
+    const output = (await h.handler(
+        input({ instruction: "SECRET INSTRUCTION TEXT" }),
+        failWith,
+    )) as CompressResult
+
+    assert.equal(output.stopped, "completed")
+    assert.deepEqual(
+        calls.map((call) => call.event),
+        ["dcp.oob.start", "dcp.oob.end"],
+    )
+    assert.deepEqual(calls[0]?.fields, { sessionId: SESSION_ID, outcome: "started" })
+    assert.deepEqual(calls[1]?.fields, {
+        sessionId: SESSION_ID,
+        runId: "run-logged",
+        outcome: "completed",
+        reason: undefined,
+        durationMs: 0,
+        counts: { tokens: 40 },
+    })
+    const encoded = JSON.stringify(calls)
+    for (const forbidden of [
+        "SECRET",
+        "instruction",
+        "report",
+        "child",
+        "/locks",
+        "/mem",
+        "opencode-dynamic",
+    ]) {
+        assert.equal(encoded.includes(forbidden), false)
+    }
+})
+
+test("a failing compress run logs a fixed reason and preserves the product failure", async () => {
+    const { logger, calls } = recordingLogger()
+    const h = harness({
+        logger,
+        now: () => 900,
+        run: async () => {
+            throw new OobPersistenceError("SECRET PERSISTENCE DETAIL")
+        },
+    })
+
+    const output = await h.handler(input({ instruction: "SECRET INSTRUCTION TEXT" }), failWith)
+
+    assert.equal(failureType(output), "runFailed")
+    assert.equal((output as { message: string }).message, COMPRESS_PUBLIC_ERRORS.persistFailed)
+    assert.deepEqual(
+        calls.map((call) => call.event),
+        ["dcp.oob.start", "dcp.oob.end"],
+    )
+    assert.deepEqual(calls[1]?.fields, {
+        sessionId: SESSION_ID,
+        outcome: "failed",
+        reason: "write_failed",
+        durationMs: 0,
+    })
+    assert.equal(JSON.stringify(calls).includes("SECRET"), false)
+})
+
+test("a held lock logs a conflict skip with no run", async () => {
+    const { logger, calls } = recordingLogger()
+    const h = harness({
+        logger,
+        tryAcquire: async () => {
+            throw new OobLockedError("busy", SESSION_ID, `/locks/${SESSION_ID}.lock`)
+        },
+    })
+
+    const output = await h.handler(input(), failWith)
+
+    assert.equal(failureType(output), "alreadyRunning")
+    assert.deepEqual(calls, [
+        {
+            level: "info",
+            event: "dcp.compression.skipped",
+            fields: { sessionId: SESSION_ID, outcome: "skipped", reason: "conflict" },
+        },
+    ])
+})
+
+test("a disabled logger records nothing and leaves results unchanged", async () => {
+    const disabled = recordingLogger({ enabled: false })
+    const h = harness({ logger: disabled.logger, run: async () => result() })
+
+    const output = (await h.handler(input(), failWith)) as CompressResult
+
+    assert.equal(output.stopped, "completed")
+    assert.deepEqual(disabled.calls, [])
+})
+
+test("a throwing logger never changes a product result or failure", async () => {
+    const success = harness({
+        logger: recordingLogger({ throwOn: "info" }).logger,
+        run: async () => result(),
+    })
+    const successOutput = (await success.handler(input(), failWith)) as CompressResult
+    assert.equal(successOutput.stopped, "completed")
+
+    const failure = harness({
+        logger: recordingLogger({ throwOn: "info" }).logger,
+        run: async () => {
+            throw new OobWriteRevokedError("SECRET REVOCATION DETAIL")
+        },
+    })
+    const failureOutput = await failure.handler(input(), failWith)
+    assert.equal(failureType(failureOutput), "runFailed")
 })
 
 test("dry run returns the plan from the read-only loader without a lock, run, or persistence", async () => {

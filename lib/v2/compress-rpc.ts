@@ -28,6 +28,7 @@ import {
     type OobLockHandle,
     type OobSessionLock,
 } from "../compress/oob-lock"
+import { logCompressionSkipped, observeOobRun, type BoundaryLogger } from "./observability"
 import type { SessionState, StorageOptions, WithParts } from "../state"
 import type {
     CompressErrorEvent,
@@ -257,6 +258,12 @@ export interface CompressRpcDeps {
     now?: () => number
     /** Bound for awaiting the real lock release in the finally (tests). */
     releaseTimeoutMs?: number
+    /**
+     * Metadata-only boundary logger. Calls are synchronous and enqueue-only;
+     * none is awaited and none is placed inside a product critical section
+     * beyond the call site that already owns it.
+     */
+    logger?: BoundaryLogger
     onChildSessionCreated: (childSessionID: string) => void
     onChildSessionRemoved: (childSessionID: string) => void
 }
@@ -446,6 +453,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         // on, never from cached state: the state lookup fails open, so a
         // transient secondary failure must not admit a known subagent.
         if (target.parentID && !deps.config.experimental.allowSubAgents) {
+            logCompressionSkipped(deps.logger, sessionID, "permission")
             return reportFailure(
                 deps.emit,
                 fail,
@@ -457,6 +465,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         }
 
         if (permission !== "allow") {
+            logCompressionSkipped(deps.logger, sessionID, "permission")
             const message = `Out-of-band compression requires the "allow" compress permission for this session (current: ${permission}).`
             return reportFailure(
                 deps.emit,
@@ -472,6 +481,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         // when the absolute deadline expires before a stage starts. No load or
         // save runs after this point.
         const timeoutPartial = (): CompressResult => {
+            logCompressionSkipped(deps.logger, sessionID, "timeout")
             const blocks = planned.state.prune.messages.activeBlockIds.size
             const output: CompressResult = {
                 sessionID,
@@ -528,6 +538,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             held = lockOutcome.value
         } catch (error) {
             if (isOobLockedError(error)) {
+                logCompressionSkipped(deps.logger, sessionID, "conflict")
                 const message = `An out-of-band compression is already running for session ${sessionID}.`
                 return reportFailure(
                     deps.emit,
@@ -538,6 +549,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                     "alreadyRunning",
                 )
             }
+            logCompressionSkipped(deps.logger, sessionID, "unavailable")
             return reportFailure(
                 deps.emit,
                 fail,
@@ -567,6 +579,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             // lock another process can reclaim, so fail closed before any
             // write-capable stage and let the finally release it once.
             if (!held.freshFor(0)) {
+                logCompressionSkipped(deps.logger, sessionID, "conflict")
                 const message = `An out-of-band compression is already running for session ${sessionID}.`
                 return reportFailure(
                     deps.emit,
@@ -622,6 +635,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             }
             const lockedPermission = compressPermission(lockedPlan.value.state, deps.config)
             if (lockedPermission !== permission || lockedPermission !== "allow") {
+                logCompressionSkipped(deps.logger, sessionID, "permission")
                 const message = `Out-of-band compression requires the "allow" compress permission for this session (current: ${lockedPermission}).`
                 return reportFailure(
                     deps.emit,
@@ -673,6 +687,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
                 // (or became a subagent) after the read-only plan. No state was
                 // initialized or saved.
                 const subagent = loadOutcome.error.reason === "subagent"
+                logCompressionSkipped(deps.logger, sessionID, "permission")
                 return reportFailure(
                     deps.emit,
                     fail,
@@ -705,6 +720,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             current = loadOutcome.value
             const reloadedPermission = compressPermission(current.state, deps.config)
             if (reloadedPermission !== "allow") {
+                logCompressionSkipped(deps.logger, sessionID, "permission")
                 const message = `Out-of-band compression requires the "allow" compress permission for this session (current: ${reloadedPermission}).`
                 return reportFailure(
                     deps.emit,
@@ -761,27 +777,29 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             let round = 0
             let result: OutOfBandResult
             try {
-                result = await deps.run({
-                    sessionID,
-                    state: current.state,
-                    messages: current.messages,
-                    instruction,
-                    timeoutMs: remainingMs(deadline, now),
-                    deadlineAt: deadline,
-                    now,
-                    lock: createHeldLock(deps.lock.directory, held),
-                    onChildSessionCreated: deps.onChildSessionCreated,
-                    onChildSessionRemoved: deps.onChildSessionRemoved,
-                    onRound: ({ runId, childSessionID }) => {
-                        round += 1
-                        emitBestEffort(deps.emit, "compressRound", {
-                            sessionID,
-                            round,
-                            runId,
-                            childSessionID,
-                        })
-                    },
-                })
+                result = await observeOobRun(deps.logger, sessionID, now, () =>
+                    deps.run({
+                        sessionID,
+                        state: current.state,
+                        messages: current.messages,
+                        instruction,
+                        timeoutMs: remainingMs(deadline, now),
+                        deadlineAt: deadline,
+                        now,
+                        lock: createHeldLock(deps.lock.directory, held),
+                        onChildSessionCreated: deps.onChildSessionCreated,
+                        onChildSessionRemoved: deps.onChildSessionRemoved,
+                        onRound: ({ runId, childSessionID }) => {
+                            round += 1
+                            emitBestEffort(deps.emit, "compressRound", {
+                                sessionID,
+                                round,
+                                runId,
+                                childSessionID,
+                            })
+                        },
+                    }),
+                )
             } catch (error) {
                 if (isOobLockedError(error)) {
                     const message = `An out-of-band compression is already running for session ${sessionID}.`
@@ -895,6 +913,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
         // names the record path for the documented manual reclaim.
         const activeRunError = await activeOobRunError(deps.activeRuns, input.sessionID)
         if (activeRunError) {
+            logCompressionSkipped(deps.logger, input.sessionID, "conflict")
             return fail("alreadyRunning", activeRunError.message, {
                 sessionID: input.sessionID,
             })
@@ -904,6 +923,7 @@ export function createCompressRpcHandler(deps: CompressRpcDeps) {
             // The caller learns immediately that this session is busy; a
             // discarded request must not broadcast a compressError event or
             // perform any side effect.
+            logCompressionSkipped(deps.logger, input.sessionID, "conflict")
             return fail(
                 "alreadyRunning",
                 `An out-of-band compression is already running for session ${input.sessionID}.`,
