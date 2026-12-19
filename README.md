@@ -309,6 +309,26 @@ the `server-rpc` capability and calls the existing DCP `status`, `snapshot`, and
 RPC methods. It makes no server-side changes and cannot start, cancel, or subscribe to
 out-of-band compression runs.
 
+### Desktop host contract
+
+The declarations in `gui/host-plugin.d.ts` and `gui/host-ui.d.ts` target Desktop GUI
+Contract `1.22`. They were checked on 2026-12-18 against the published generated host
+contract: the [GUI plugin guide](https://opencode.ai/docs/build/plugins/gui),
+`packages/desktop/crates/opencode-plugin-spec/docs/api.md`, `plugins/opencode.d.ts`, and
+`plugins/types/ui.d.ts` from the OpenCode Desktop source. The covered subset is the
+`ui.box`/`ui.row`/`ui.col`/`ui.text`/`ui.badge`/`ui.button`/`ui.switch`/`ui.progressBar`/
+`ui.collapsible` factories, the `checked` and `open` fields of the `UiEvent` handler
+payloads, `Session.serverId`, `Sessions.Get`/`Routed`/`RoutedChanged`,
+`Server.RpcAsync`/`Connected`, `Layout.OpenPanel`, `System.Now`, and the panel and command
+specs. `tests/gui-host-contract.test.ts` fails if a factory, prop, or handler payload
+drifts from those declarations.
+
+Caveat: this repository and its CI do not install `@opencode/ui` or run a Desktop 1.22
+host, so the check is source-level against the published contract rather than a live host
+smoke run. If a Desktop release changes the experimental GUI contract, update both
+declaration files and that test together; the host only warns and falls back for unknown
+optional props, so drift must be caught here.
+
 Open the `DCP` panel from the side-panel launcher, or use the command palette entry
 `DCP: Open panel` (also available as `/dcp-panel`; it requires a session). The command calls
 `OpenPanel` so invoking it again focuses the DCP panel instead of closing it. The panel does
@@ -534,8 +554,10 @@ npm run verify:package
   gates selected modules; `npm run test:coverage:strict` enforces 100% line, branch,
   function, and statement coverage per included file. Coverage includes unimported modules
   via the `--all` setting in `.c8rc.json`; only type-only modules, generated prompt files,
-  and dev-only test/script directories are excluded. CI runs the strict gate on every pull
-  request and on `main`.
+  and dev-only test/script directories are excluded. The include list lives only in
+  `.c8rc.json` and covers `lib/`, the TUI entries, `cli/`, and `gui/`, so the strict gate
+  enforces 100% on every Desktop GUI runtime module too. CI runs the strict gate on every
+  pull request and on `main`.
 - `npm run format` writes Prettier formatting; `npm run format:check` verifies it.
 - `npm run verify:package` validates the built package contents, exports (including the
   experimental `./gui-experimental` entry), declarations, the Desktop GUI manifest and

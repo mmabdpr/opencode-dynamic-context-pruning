@@ -6,13 +6,6 @@ import { buildPanelViewModel } from "./model"
 import { renderPanel } from "./render"
 import type { GuiUi, PanelActions } from "./render"
 
-interface SessionLike {
-    id: string
-    serverId: string
-    directory: string
-    agent?: string
-}
-
 export default plugin.defineWindow((ctx) => {
     const sessions = ctx.GetService("Sessions")
     const server = ctx.GetService("Server")
@@ -32,7 +25,7 @@ export default plugin.defineWindow((ctx) => {
             controller.setAllTimeOpen(open)
         },
     }
-    const activateSession = (session: SessionLike | null | undefined): Promise<void> => {
+    const activateSession = (session: Session | null | undefined): Promise<void> => {
         if (session == null) {
             return controller.activate(null)
         }
@@ -47,7 +40,7 @@ export default plugin.defineWindow((ctx) => {
         }
         return controller.activate(activation)
     }
-    const focus = (props: { sessionId: string; directory: string }): void => {
+    const focus = (props: PanelProps): void => {
         const session = sessions.Get(props.sessionId) ?? sessions.Routed()
         void activateSession(session)
     }
@@ -62,6 +55,8 @@ export default plugin.defineWindow((ctx) => {
             return view.Memo("dcp-panel", version, () => {
                 const current = controller.getState()
                 return renderPanel(
+                    // The renderer stays host-free for unit tests; the contract
+                    // test checks its factories and props against these typings.
                     ui as unknown as GuiUi,
                     buildPanelViewModel(current),
                     actions,
