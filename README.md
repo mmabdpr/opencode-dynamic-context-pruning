@@ -189,6 +189,33 @@ a reload.
 arrays support `*` and `?` wildcards, and the V2 runtime also adds the aliases `subagent`
 for `task`, `shell` for `bash`, and `patch` for `apply_patch` to each list.
 
+### Logging
+
+DCP writes metadata-only NDJSON logs. Records carry event names, fixed outcomes, ids,
+durations, and aggregate counts, and never contain prompts, message text, tool I/O,
+summaries, or other conversation content. Enable a local debug session in
+`~/.config/opencode/dcp.jsonc`:
+
+```jsonc
+{
+    "logging": { "level": "debug" },
+}
+```
+
+`DCP_LOG_LEVEL` overrides the configured level and `DCP_LOG_DIR` overrides
+`logging.dir`. The default directory is
+`${XDG_STATE_HOME:-$HOME/.local/state}/opencode/dcp/logs`; segments rotate at 8 MiB or
+one hour and are retained for 7 days under a 128 MiB budget. Follow them with:
+
+```bash
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/dcp/logs"
+tail -F "$LOG_DIR"/server-*.ndjson | jq -c '{ts, level, event, outcome, reason, durationMs}'
+```
+
+The level defaults to `warn`; the legacy `debug: true` flag maps to debug when no level
+is set. Use `"level": "off"` to disable logging. See [docs/logging.md](docs/logging.md)
+for the full schema, retention and queue budgets, and the fail-open behavior.
+
 ### `compress`
 
 | Key                       | Default       | Description                                                                                                                   |

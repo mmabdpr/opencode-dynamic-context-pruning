@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto"
 import { homedir as osHomedir } from "node:os"
 import { createNodeLogScheduler, createSystemLogClock } from "./adapters"
-import { createNodeLogFs } from "./fs"
+import { createNodeLogFs, type LogFs } from "./fs"
 import { createStructuredLogger, type LogLimits, type StructuredLogger } from "./logger"
 import { createNdjsonSink, defaultLogDirectory, type LogSink } from "./sink"
 import type { LogClock, LogScheduler } from "./types"
@@ -30,6 +30,11 @@ export interface LoggingRuntimeOptions {
     scheduler?: LogScheduler
     random?: () => string
     limits?: Partial<LogLimits>
+    /** Injects the sink filesystem so tests never touch a real directory. */
+    fs?: LogFs
+    retentionDays?: number
+    maxFileMB?: number
+    maxTotalMB?: number
 }
 
 export interface LoggingRuntime {
@@ -50,6 +55,14 @@ function createInstanceId(role: LogRole, pid: number, random: () => string): str
 }
 
 function noop(): void {}
+
+function megabytesToBytes(megabytes: number | undefined): number | undefined {
+    return megabytes === undefined ? undefined : Math.round(megabytes * 1024 * 1024)
+}
+
+function queueBytesFor(queueMB: number): number {
+    return Math.max(1, Math.round(queueMB * 1024 * 1024))
+}
 
 /**
  * Logging is an observability side channel: if composition fails for any
@@ -81,7 +94,7 @@ function composeRuntime(options: LoggingRuntimeOptions): LoggingRuntime {
     if (!sink) {
         const home = homedir()
         sink = createNdjsonSink({
-            fs: createNodeLogFs(),
+            fs: options.fs ?? createNodeLogFs(),
             clock,
             directory: options.directory ?? defaultLogDirectory(env, home),
             role: options.role,
@@ -89,6 +102,9 @@ function composeRuntime(options: LoggingRuntimeOptions): LoggingRuntime {
             random,
             env,
             homedir: home,
+            retentionDays: options.retentionDays,
+            maxFileBytes: megabytesToBytes(options.maxFileMB),
+            maxTotalBytes: megabytesToBytes(options.maxTotalMB),
         })
     }
     const logger = createStructuredLogger({
@@ -119,9 +135,23 @@ export function createLoggingRuntime(options: LoggingRuntimeOptions): LoggingRun
 }
 
 /**
- * Setup-level logging seam. Tests provide a fully injected runtime; until the
- * config slice lands, the legacy `debug` flag selects debug vs the warn
- * default. The role/component identify the server runtime in every record.
+ * Effective plugin logging policy resolved once by the V2 setup composition
+ * root from the plugin config, the legacy `debug` flag, and the process
+ * environment. `dir: null` means "use the default XDG state directory".
+ */
+export interface PluginLoggingPolicy {
+    level: LogLevel
+    dir: string | null
+    retentionDays: number
+    maxFileMB: number
+    maxTotalMB: number
+    queueMB: number
+}
+
+/**
+ * Setup-level logging seam. Tests provide a fully injected runtime; otherwise
+ * the policy supplies the level, directory, retention/rotation budgets, and
+ * queue cap. The role/component identify the server runtime in every record.
  */
 export interface PluginLoggingOptions extends Partial<
     Omit<LoggingRuntimeOptions, "level" | "role" | "component">
@@ -131,16 +161,31 @@ export interface PluginLoggingOptions extends Partial<
 }
 
 export function resolvePluginLogging(
-    debug: boolean,
+    policy: PluginLoggingPolicy,
     options: PluginLoggingOptions = {},
 ): LoggingRuntime {
     if (options.runtime) {
         return options.runtime
     }
     return createLoggingRuntime({
-        ...options,
-        level: options.level ?? (debug ? "debug" : "warn"),
+        level: options.level ?? policy.level,
         role: "server",
         component: "plugin",
+        directory: options.directory ?? policy.dir ?? undefined,
+        env: options.env,
+        homedir: options.homedir,
+        pid: options.pid,
+        instanceId: options.instanceId,
+        dcpVersion: options.dcpVersion,
+        commit: options.commit,
+        sink: options.sink,
+        clock: options.clock,
+        scheduler: options.scheduler,
+        random: options.random,
+        limits: { ...options.limits, queueBytes: queueBytesFor(policy.queueMB) },
+        fs: options.fs,
+        retentionDays: policy.retentionDays,
+        maxFileMB: policy.maxFileMB,
+        maxTotalMB: policy.maxTotalMB,
     })
 }

@@ -55,4 +55,5 @@ export type {
     LoggingRuntimeOptions,
     LogRole,
     PluginLoggingOptions,
+    PluginLoggingPolicy,
 } from "./lifecycle"
