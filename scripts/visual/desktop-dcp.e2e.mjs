@@ -1,0 +1,939 @@
+#!/usr/bin/env node
+/**
+ * Screenshot-backed Desktop GUI journey harness for the DCP panel.
+ *
+ * This driver runs the real OpenCode Desktop application in an isolated
+ * profile, injects a fixture plugin that serves deterministic dcp RPC data,
+ * drives the Rune inspector socket, captures a PNG at every journey step, and
+ * fails when the panel or any descendant overflows or is clipped.
+ *
+ * It is intentionally dependency-free (Node 22) and must run inside the
+ * isolated VM described in tests/visual/README.md. Host-window captures are
+ * never acceptable evidence.
+ *
+ * Usage:
+ *   node scripts/visual/desktop-dcp.e2e.mjs [options]
+ *   node scripts/visual/desktop-dcp.e2e.mjs --check <tree.json> [--width 480]
+ *
+ * Options:
+ *   --socket <path>        Inspector socket (default: temp file)
+ *   --attach               Do not launch OpenCode; attach to --socket
+ *   --app <path>           OpenCode executable
+ *   --plugin <path>        Built plugin package (default: repository root)
+ *   --workspace <path>     Session workspace
+ *   --artifacts <path>     Artifact directory
+ *   --widths <list>        Comma-separated widths (default 320,480,768,1128)
+ *   --height <px>          Window height (default 900)
+ *   --keep                 Leave OpenCode running
+ *   --check <tree.json>    Validate geometry of an existing captured tree
+ */
+
+import { execFileSync, spawn } from "node:child_process"
+import {
+    copyFileSync,
+    existsSync,
+    mkdirSync,
+    openSync,
+    readFileSync,
+    readdirSync,
+    rmSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs"
+import net from "node:net"
+import os from "node:os"
+import path from "node:path"
+import process from "node:process"
+import { fileURLToPath } from "node:url"
+
+const scriptDir = path.dirname(fileURLToPath(import.meta.url))
+const repoRoot = path.resolve(scriptDir, "..", "..")
+const DEFAULT_APP = "/Applications/OpenCode.app/Contents/MacOS/OpenCode"
+const DEFAULT_WIDTHS = [320, 480, 768, 1128]
+const EPSILON = 0.5
+
+function parseArgs(argv) {
+    const options = {
+        app: process.env.DCP_E2E_APP ?? DEFAULT_APP,
+        plugin: process.env.DCP_E2E_PLUGIN ?? repoRoot,
+        workspace: process.env.DCP_E2E_WORKSPACE ?? null,
+        artifacts: process.env.DCP_VISUAL_ARTIFACTS ?? null,
+        socket: process.env.DCP_INSPECT_SOCKET ?? null,
+        attach: false,
+        keep: false,
+        check: null,
+        widths: DEFAULT_WIDTHS,
+        height: Number(process.env.DCP_E2E_HEIGHT ?? 900),
+    }
+    for (let index = 0; index < argv.length; index += 1) {
+        const arg = argv[index]
+        const take = () => {
+            index += 1
+            if (index >= argv.length) throw new Error(`${arg} needs a value`)
+            return argv[index]
+        }
+        switch (arg) {
+            case "--socket":
+                options.socket = take()
+                break
+            case "--app":
+                options.app = take()
+                break
+            case "--plugin":
+                options.plugin = take()
+                break
+            case "--workspace":
+                options.workspace = take()
+                break
+            case "--artifacts":
+                options.artifacts = take()
+                break
+            case "--widths":
+                options.widths = take()
+                    .split(",")
+                    .map((value) => Number(value.trim()))
+                    .filter((value) => Number.isFinite(value) && value > 0)
+                break
+            case "--height":
+                options.height = Number(take())
+                break
+            case "--attach":
+                options.attach = true
+                break
+            case "--keep":
+                options.keep = true
+                break
+            case "--check":
+                options.check = take()
+                break
+            case "--help":
+            case "-h":
+                process.stdout.write(
+                    readFileSync(fileURLToPath(import.meta.url), "utf8").split("*/")[0],
+                )
+                process.exit(0)
+                break
+            default:
+                throw new Error(`unknown argument: ${arg}`)
+        }
+    }
+    if (!(options.height > 0)) throw new Error("--height must be a positive number")
+    if (options.widths.length === 0) throw new Error("--widths must include a positive width")
+    return options
+}
+
+function gitHead() {
+    try {
+        return execFileSync("git", ["rev-parse", "HEAD"], {
+            cwd: repoRoot,
+            encoding: "utf8",
+        }).trim()
+    } catch {
+        return "unknown"
+    }
+}
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function log(message) {
+    process.stdout.write(`[dcp-e2e] ${message}\n`)
+}
+
+function assert(condition, message) {
+    if (!condition) throw new Error(message)
+}
+
+class Inspector {
+    constructor(socketPath) {
+        this.socketPath = socketPath
+        this.nextId = 1
+        this.buffer = ""
+        this.pending = new Map()
+        this.socket = null
+    }
+
+    async connect() {
+        this.socket = await new Promise((resolve, reject) => {
+            const socket = net.createConnection(this.socketPath)
+            socket.setEncoding("utf8")
+            socket.once("connect", () => resolve(socket))
+            socket.once("error", reject)
+        })
+        this.socket.on("data", (chunk) => {
+            this.buffer += chunk
+            let newline = this.buffer.indexOf("\n")
+            while (newline >= 0) {
+                const line = this.buffer.slice(0, newline).trim()
+                this.buffer = this.buffer.slice(newline + 1)
+                if (line) this.handleLine(line)
+                newline = this.buffer.indexOf("\n")
+            }
+        })
+        this.socket.on("error", (error) => {
+            for (const pending of this.pending.values()) pending.reject(error)
+            this.pending.clear()
+        })
+        return this
+    }
+
+    handleLine(line) {
+        let message
+        try {
+            message = JSON.parse(line)
+        } catch {
+            return
+        }
+        const pending = this.pending.get(message.id)
+        if (!pending) return
+        this.pending.delete(message.id)
+        if (message.error) {
+            pending.reject(
+                new Error(
+                    `${pending.method}: ${message.error.message ?? JSON.stringify(message.error)}`,
+                ),
+            )
+        } else {
+            pending.resolve(message.result)
+        }
+    }
+
+    request(method, params = {}, timeoutMs = 30_000) {
+        assert(this.socket !== null, "inspector is not connected")
+        const id = this.nextId
+        this.nextId += 1
+        const payload = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pending.delete(id)
+                reject(new Error(`${method} timed out after ${timeoutMs}ms`))
+            }, timeoutMs)
+            this.pending.set(id, {
+                method,
+                resolve: (value) => {
+                    clearTimeout(timer)
+                    resolve(value)
+                },
+                reject: (error) => {
+                    clearTimeout(timer)
+                    reject(error)
+                },
+            })
+            this.socket.write(payload)
+        })
+    }
+
+    close() {
+        if (this.socket) this.socket.destroy()
+        this.socket = null
+    }
+}
+
+function flatten(tree) {
+    return tree.elements ?? []
+}
+
+function parentPath(nodePath) {
+    const index = nodePath.lastIndexOf("/")
+    return index < 0 ? null : nodePath.slice(0, index)
+}
+
+function center(rect) {
+    return { x: rect[0] + rect[2] / 2, y: rect[1] + rect[3] / 2 }
+}
+
+function findElement(elements, selector) {
+    return elements.find((element) => {
+        if (selector.key !== undefined && element.key !== selector.key) return false
+        if (selector.role !== undefined && element.role !== selector.role) return false
+        if (selector.label !== undefined && element.label !== selector.label) return false
+        if (selector.text !== undefined) {
+            const text = typeof element.text === "string" ? element.text : ""
+            if (!text.includes(selector.text)) return false
+        }
+        if (selector.within !== undefined) {
+            const within = elements.find((candidate) => candidate.key === selector.within)
+            if (!within || !element.path.startsWith(`${within.path}/`)) return false
+        }
+        return true
+    })
+}
+
+function requireElement(elements, selector, description = JSON.stringify(selector)) {
+    const element = findElement(elements, selector)
+    assert(element, `could not find ${description}`)
+    return element
+}
+
+function rectInside(inner, outer, epsilon = EPSILON) {
+    return (
+        inner[0] >= outer[0] - epsilon &&
+        inner[1] >= outer[1] - epsilon &&
+        inner[0] + inner[2] <= outer[0] + outer[2] + epsilon &&
+        inner[1] + inner[3] <= outer[1] + outer[3] + epsilon
+    )
+}
+
+function horizontalOverflow(inner, outer, epsilon = EPSILON) {
+    const left = outer[0] - (inner[0] + inner[2])
+    const right = inner[0] + inner[2] - (outer[0] + outer[2])
+    return Math.max(0, left, right) > epsilon
+}
+
+function verticalOverflow(inner, outer, epsilon = EPSILON) {
+    const top = outer[1] - (inner[1] + inner[3])
+    const bottom = inner[1] + inner[3] - (outer[1] + outer[3])
+    return Math.max(0, top, bottom) > epsilon
+}
+
+/**
+ * Validates the captured tree for the DCP panel.
+ *
+ * - Every descendant must stay inside the panel's horizontal content box.
+ * - Every clipping container under the panel must not horizontally clip a
+ *   child; vertical clipping is only allowed inside explicit scroll owners.
+ * - The panel's own horizontal scroll extent must be zero.
+ */
+export function checkPanelGeometry(tree, options = {}) {
+    const elements = flatten(tree)
+    const panel = elements.find((element) => element.key === "dcp-panel")
+    if (!panel) {
+        return { ok: false, reason: "missing dcp-panel", panel: null, failures: [] }
+    }
+    const expectedWidth = options.width ?? null
+    if (expectedWidth !== null) {
+        assert(
+            panel.rect[2] <= expectedWidth + EPSILON,
+            `panel width ${panel.rect[2]} exceeds viewport ${expectedWidth}`,
+        )
+    }
+    const byPath = new Map(elements.map((element) => [element.path, element]))
+    const descendants = elements.filter((element) => element.path.startsWith(`${panel.path}/`))
+    const failures = []
+
+    for (const element of descendants) {
+        if (!Array.isArray(element.rect) || element.rect.some((value) => !Number.isFinite(value))) {
+            failures.push(`${element.path} has an invalid rect`)
+            continue
+        }
+        if (horizontalOverflow(element.rect, panel.rect)) {
+            failures.push(
+                `${element.key ?? element.path} overflows the panel horizontally ` +
+                    `(${JSON.stringify(element.rect)} vs ${JSON.stringify(panel.rect)})`,
+            )
+        }
+    }
+
+    for (const element of descendants) {
+        const parent = byPath.get(parentPath(element.path))
+        if (!parent || parent.clips !== true) continue
+        if (horizontalOverflow(element.rect, parent.rect)) {
+            failures.push(
+                `${element.key ?? element.path} is horizontally clipped by ${parent.key ?? parent.path} ` +
+                    `(${JSON.stringify(element.rect)} vs ${JSON.stringify(parent.rect)})`,
+            )
+        }
+        const scrollOwner =
+            parent.key === "dcp-panel" ||
+            String(parent.key ?? "").includes("scroll") ||
+            String(parent.path).includes("scroll")
+        if (!scrollOwner && verticalOverflow(element.rect, parent.rect)) {
+            failures.push(
+                `${element.key ?? element.path} is vertically clipped by ${parent.key ?? parent.path} ` +
+                    `(${JSON.stringify(element.rect)} vs ${JSON.stringify(parent.rect)})`,
+            )
+        }
+    }
+
+    for (const element of descendants) {
+        if (!Array.isArray(element.rect) || element.rect[2] < 0 || element.rect[3] < 0) {
+            failures.push(`${element.path} has a negative size`)
+        }
+    }
+
+    return {
+        ok: failures.length === 0,
+        reason: failures.length === 0 ? null : failures[0],
+        panel,
+        failures,
+    }
+}
+
+async function waitForSocket(socketPath, timeoutMs = 30_000) {
+    const started = Date.now()
+    while (Date.now() - started < timeoutMs) {
+        if (existsSync(socketPath)) {
+            try {
+                const inspector = await new Inspector(socketPath).connect()
+                await inspector.request("hello", {})
+                inspector.close()
+                return
+            } catch {
+                // The socket file can exist before the listener accepts.
+            }
+        }
+        await sleep(200)
+    }
+    throw new Error(`inspector socket ${socketPath} did not become ready`)
+}
+
+function writeConfig(home, fixturePackage) {
+    const configDir = path.join(home, ".config", "opencode")
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(
+        path.join(configDir, "opencode.json"),
+        `${JSON.stringify(
+            {
+                $schema: "https://opencode.ai/config.json",
+                plugins: [{ package: fixturePackage }],
+                permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+            },
+            null,
+            4,
+        )}\n`,
+    )
+}
+
+function copyDirectory(source, target) {
+    mkdirSync(target, { recursive: true })
+    for (const entry of readdirSync(source, { withFileTypes: true })) {
+        const from = path.join(source, entry.name)
+        const to = path.join(target, entry.name)
+        if (entry.isDirectory()) {
+            copyDirectory(from, to)
+        } else if (entry.isFile() && /\.(?:ts|d\.ts|toml)$/.test(entry.name)) {
+            copyFileSync(from, to)
+        }
+    }
+}
+
+const FIXTURE_SERVER = `import { Plugin } from "@opencode/plugin"
+
+const manual = new Map()
+const status = { enabled: true, version: "4.0.0", commit: "8c2fff1" }
+const context = {
+    system: 2000,
+    user: 5000,
+    assistant: 12000,
+    tools: 9000,
+    summaries: 3000,
+    toolCount: 42,
+    toolsInContextCount: 17,
+    prunedTokens: 5500,
+    prunedToolCount: 6,
+    prunedMessageCount: 3,
+    total: 31000,
+    reportedTotal: 30000,
+    liveTotal: 31500,
+    systemKnown: true,
+    reportedFresh: true,
+}
+const stats = {
+    sessionTokens: 1200,
+    sessionSummaryTokens: 300,
+    sessionDurationMs: 3_725_000,
+    sessionTools: 42,
+    sessionMessages: 18,
+    allTime: {
+        totalTokens: 91000,
+        totalTools: 140,
+        totalMessages: 51,
+        sessionCount: 7,
+    },
+}
+const string = { type: "string" }
+const number = { type: "number" }
+const boolean = { type: "boolean" }
+const object = (properties, required) => ({
+    type: "object",
+    properties,
+    ...(required ? { required } : {}),
+    additionalProperties: false,
+})
+const inputObject = (properties, required) => ({
+    type: "object",
+    properties,
+    ...(required ? { required } : {}),
+    additionalProperties: true,
+})
+const sessionID = inputObject({ sessionID: string }, ["sessionID"])
+
+const definition = {
+    id: "dcp",
+    methods: {
+        status: { input: inputObject({}), output: object({ enabled: boolean, version: string, commit: string }, ["enabled", "version", "commit"]) },
+        snapshot: {
+            input: sessionID,
+            output: object(
+                {
+                    manualMode: boolean,
+                    canCompress: boolean,
+                    blockedReason: string,
+                    context: object(
+                        {
+                            system: number,
+                            user: number,
+                            assistant: number,
+                            tools: number,
+                            summaries: number,
+                            toolCount: number,
+                            toolsInContextCount: number,
+                            prunedTokens: number,
+                            prunedToolCount: number,
+                            prunedMessageCount: number,
+                            total: number,
+                            reportedTotal: number,
+                            liveTotal: number,
+                            systemKnown: boolean,
+                            reportedFresh: boolean,
+                        },
+                        ["system", "user", "assistant", "tools", "summaries", "toolCount", "toolsInContextCount", "prunedTokens", "prunedToolCount", "prunedMessageCount", "total", "reportedTotal", "liveTotal", "systemKnown", "reportedFresh"],
+                    ),
+                    stats: object(
+                        {
+                            sessionTokens: number,
+                            sessionSummaryTokens: number,
+                            sessionDurationMs: number,
+                            sessionTools: number,
+                            sessionMessages: number,
+                            allTime: object(
+                                { totalTokens: number, totalTools: number, totalMessages: number, sessionCount: number },
+                                ["totalTokens", "totalTools", "totalMessages", "sessionCount"],
+                            ),
+                        },
+                        ["sessionTokens", "sessionSummaryTokens", "sessionDurationMs", "sessionTools", "sessionMessages", "allTime"],
+                    ),
+                },
+                ["manualMode", "canCompress", "context", "stats"],
+            ),
+        },
+        manual: {
+            input: inputObject({ sessionID: string, enabled: boolean }, ["sessionID", "enabled"]),
+            output: object({}, []),
+        },
+        compress: {
+            input: inputObject({ sessionID: string, instruction: string, timeoutMinutes: number, dryRun: boolean }, ["sessionID", "instruction", "timeoutMinutes"]),
+            output: object({ sessionID: string, dryRun: boolean, plan: object({ sessionID: string, instruction: string, timeoutMinutes: number, permission: string, before: number }, ["sessionID", "instruction", "timeoutMinutes", "permission", "before"]), before: number, after: number, chunks: number, rounds: number, blocks: number }),
+        },
+    },
+    events: {},
+}
+
+export default Plugin.define({
+    id: "dcp-e2e-fixture",
+    async setup(ctx) {
+        await ctx.rpc.register(definition, {
+            status: async () => status,
+            snapshot: async (input) => {
+                const delay = Number(process.env.DCP_E2E_DELAY_MS ?? 0)
+                if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay))
+                const sessionID = input.sessionID
+                return {
+                    manualMode: manual.get(sessionID) === true,
+                    canCompress: true,
+                    blockedReason: "",
+                    context,
+                    stats,
+                }
+            },
+            manual: async (input) => {
+                manual.set(input.sessionID, input.enabled === true)
+                return {}
+            },
+            compress: async (input) => ({
+                sessionID: input.sessionID,
+                dryRun: input.dryRun === true,
+                plan: {
+                    sessionID: input.sessionID,
+                    instruction: input.instruction,
+                    timeoutMinutes: input.timeoutMinutes,
+                    permission: "allow",
+                    before: context.total,
+                },
+                before: context.total,
+                after: 24500,
+                chunks: 3,
+                rounds: 1,
+                blocks: 2,
+            }),
+        })
+    },
+})
+`
+
+function prepareFixture(options) {
+    assert(
+        existsSync(path.join(options.plugin, "gui", "plugin.toml")),
+        `plugin ${options.plugin} has no gui/plugin.toml`,
+    )
+    const fixture = path.join(os.tmpdir(), `dcp-e2e-fixture-${process.pid}`)
+    rmSync(fixture, { recursive: true, force: true })
+    mkdirSync(fixture, { recursive: true })
+    copyDirectory(path.join(options.plugin, "gui"), path.join(fixture, "gui"))
+    writeFileSync(path.join(fixture, "server.mjs"), FIXTURE_SERVER)
+    writeFileSync(
+        path.join(fixture, "package.json"),
+        `${JSON.stringify(
+            {
+                name: "dcp-e2e-fixture",
+                private: true,
+                type: "module",
+                main: "./server.mjs",
+                exports: { "./gui-experimental": "./gui/plugin.toml" },
+            },
+            null,
+            4,
+        )}\n`,
+    )
+    const modules = path.join(options.plugin, "node_modules")
+    if (existsSync(modules)) {
+        try {
+            symlinkSync(modules, path.join(fixture, "node_modules"), "dir")
+        } catch (error) {
+            if (error?.code !== "EEXIST") throw error
+        }
+    }
+    return fixture
+}
+
+function prepareProfile(options) {
+    const home = path.join(os.tmpdir(), `dcp-e2e-home-${process.pid}`)
+    rmSync(home, { recursive: true, force: true })
+    mkdirSync(home, { recursive: true })
+    const workspace = options.workspace ?? path.join(home, "workspace")
+    mkdirSync(workspace, { recursive: true })
+    return { home, workspace }
+}
+
+async function launchApp(options) {
+    const fixture = prepareFixture(options)
+    const { home, workspace } = prepareProfile(options)
+    writeConfig(home, fixture)
+    const logPath = path.join(home, "opencode.log")
+    const log = openSync(logPath, "w")
+    const socketPath =
+        options.socket ?? path.join(os.tmpdir(), `dcp-e2e-${process.pid}`, "inspect.sock")
+    mkdirSync(path.dirname(socketPath), { recursive: true })
+    try {
+        rmSync(socketPath, { force: true })
+    } catch {
+        // ignore
+    }
+    const env = {
+        ...process.env,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        XDG_DATA_HOME: path.join(home, ".local", "share"),
+        XDG_STATE_HOME: path.join(home, ".local", "state"),
+        XDG_CACHE_HOME: path.join(home, ".cache"),
+        RUNE_PREFS_DIR: path.join(home, ".rune"),
+        OPENCODE_CONFIG_DIR: path.join(home, ".config", "opencode"),
+        DCP_E2E_DELAY_MS: process.env.DCP_E2E_DELAY_MS ?? "450",
+    }
+    const child = spawn(
+        options.app,
+        ["--inspect-socket", socketPath, "--inspect-background", "--directory", workspace],
+        { env, stdio: ["ignore", log, log], detached: true },
+    )
+    child.unref()
+    try {
+        await waitForSocket(socketPath)
+    } catch (error) {
+        const tail = existsSync(logPath)
+            ? readFileSync(logPath, "utf8").split("\n").slice(-40).join("\n")
+            : ""
+        throw new Error(`${error.message}\nOpenCode log tail:\n${tail}`)
+    }
+    return { child, socketPath, home, workspace, logPath, fixture }
+}
+
+async function click(inspector, elements, selector) {
+    const element = requireElement(elements, selector)
+    const point = center(element.rect)
+    await inspector.request("input", {
+        events: [{ type: "click", x: point.x, y: point.y }],
+        awaitFrame: false,
+        timeout: 5,
+    })
+}
+
+async function readTree(inspector) {
+    const result = await inspector.request("tree", {})
+    return {
+        elements: result.tree.elements,
+        revision: result.revision,
+        viewport: result.tree.viewport,
+    }
+}
+
+async function waitForTree(inspector, predicate, description, timeoutMs = 15_000) {
+    const started = Date.now()
+    let last = null
+    while (Date.now() - started < timeoutMs) {
+        last = await readTree(inspector)
+        if (predicate(last.elements)) return last
+        await sleep(150)
+    }
+    const keys = last?.elements
+        ?.map((element) => element.key)
+        .filter(Boolean)
+        .slice(-30)
+        .join(", ")
+    throw new Error(`timed out waiting for ${description}; last keys: ${keys}`)
+}
+
+function captureStep(context, journey, step, tree, width) {
+    const panel = requireElement(tree.elements, { key: "dcp-panel" }, "dcp-panel")
+    const report = checkPanelGeometry(tree, { width })
+    const directory = path.join(context.artifactRoot, journey, String(width))
+    mkdirSync(directory, { recursive: true })
+    const png = path.join(directory, `${step}.png`)
+    const treePath = path.join(directory, `${step}.tree.json`)
+    writeFileSync(treePath, `${JSON.stringify(tree, null, 2)}\n`)
+    return context.inspector
+        .request("snap", {
+            path: png,
+            rect: panel.rect,
+        })
+        .then((snap) => {
+            if (!report.ok) {
+                throw new Error(`${journey}/${width}/${step}: ${report.failures.join("; ")}`)
+            }
+            context.manifest.steps.push({
+                journey,
+                width,
+                step,
+                png: path.relative(context.artifactRoot, png),
+                tree: path.relative(context.artifactRoot, treePath),
+                panel: panel.rect,
+                viewport: tree.viewport,
+                snap: snap ?? null,
+                geometry: report,
+            })
+            log(`${journey} ${width} ${step}: ${png}`)
+            return { tree, report, png }
+        })
+}
+
+async function createSession(inspector, elements) {
+    if (!findElement(elements, { key: "dcp-panel" })) {
+        throw new Error("DCP panel is not mounted; the GUI plugin did not load")
+    }
+    await click(inspector, elements, { key: "new" })
+    return waitForTree(
+        inspector,
+        (next) =>
+            Boolean(findElement(next, { key: "composer" })) ||
+            (Boolean(findElement(next, { key: "dcp-panel" })) &&
+                next.some((element) => element.key === "dcp-panel" && element.rect[2] > 0) &&
+                !next.some((element) => element.key === "first-launch-splash")),
+        "a routed session",
+        30_000,
+    )
+}
+
+async function journeyReadyPanel(context, width) {
+    const { inspector } = context
+    await inspector.request("window.resize", {
+        width,
+        height: context.height,
+        awaitFrame: false,
+        timeout: 5,
+    })
+    await sleep(300)
+    let tree = await waitForTree(
+        inspector,
+        (elements) => findElement(elements, { key: "dcp-panel" }),
+        "dcp-panel",
+    )
+    if (findElement(tree.elements, { key: "first-launch-splash" })) {
+        await waitForTree(
+            inspector,
+            (elements) => !findElement(elements, { key: "first-launch-splash" }),
+            "the first-launch splash to reveal",
+            40_000,
+        )
+        tree = await readTree(inspector)
+    }
+    if (!findElement(tree.elements, { key: "composer" })) {
+        tree = await createSession(inspector, tree.elements)
+    }
+    await waitForTree(
+        inspector,
+        (elements) =>
+            Boolean(findElement(elements, { key: "context-card" })) ||
+            Boolean(findElement(elements, { key: "panel-message" })) ||
+            Boolean(findElement(elements, { key: "panel-loading" })),
+        "the panel body",
+        30_000,
+    )
+    const before = await readTree(inspector)
+    await captureStep(context, "wide-ready-panel", "before", before, width)
+    await click(inspector, before.elements, { text: "Refresh" })
+    const action = await waitForTree(
+        inspector,
+        (elements) =>
+            Boolean(findElement(elements, { key: "panel-loading" })) ||
+            Boolean(findElement(elements, { key: "context-card" })),
+        "the refresh action",
+        5_000,
+    )
+    await captureStep(context, "wide-ready-panel", "action", action, width)
+    const after = await waitForTree(
+        inspector,
+        (elements) => Boolean(findElement(elements, { key: "context-card" })),
+        "ready panel data",
+        30_000,
+    )
+    await captureStep(context, "wide-ready-panel", "after", after, width)
+    const titles = after.elements
+        .filter((element) => element.role === "text")
+        .map((element) => element.text)
+    assert(
+        titles.some((text) => typeof text === "string" && text.includes("v4.0.0 · 8c2fff1")),
+        "header shows the short commit, not unknown",
+    )
+}
+
+async function journeyChatSwitch(context, width) {
+    const { inspector } = context
+    await inspector.request("window.resize", {
+        width,
+        height: context.height,
+        awaitFrame: false,
+        timeout: 5,
+    })
+    await sleep(300)
+    let tree = await readTree(inspector)
+    if (!findElement(tree.elements, { key: "dcp-panel" })) {
+        tree = await createSession(inspector, tree.elements)
+    }
+    if (!findElement(tree.elements, { key: "context-card" })) {
+        tree = await waitForTree(
+            inspector,
+            (elements) => Boolean(findElement(elements, { key: "context-card" })),
+            "first session data",
+        )
+    }
+    await captureStep(context, "chat-switch-no-agent", "before", tree, width)
+    await click(inspector, tree.elements, { key: "new" })
+    const action = await waitForTree(
+        inspector,
+        (elements) =>
+            Boolean(findElement(elements, { key: "agent-warning" })) ||
+            Boolean(findElement(elements, { key: "panel-message" })) ||
+            Boolean(findElement(elements, { key: "context-card" })),
+        "the second session panel state",
+        30_000,
+    )
+    await captureStep(context, "chat-switch-no-agent", "action", action, width)
+    const warned = await waitForTree(
+        inspector,
+        (elements) => Boolean(findElement(elements, { key: "agent-warning" })),
+        "the missing-agent warning",
+        15_000,
+    )
+    assert(
+        findElement(warned.elements, { text: "No agent selected for this session." }),
+        "missing-agent warning copy is visible",
+    )
+    const refresh = requireElement(warned.elements, { text: "Refresh" })
+    assert(refresh.disabled !== true, "Refresh stays enabled for an agentless session")
+    await captureStep(context, "chat-switch-no-agent", "after", warned, width)
+    await click(inspector, warned.elements, { text: "Refresh" })
+    const refocus = await waitForTree(
+        inspector,
+        (elements) => Boolean(findElement(elements, { key: "context-card" })),
+        "agentless session data",
+        30_000,
+    )
+    await captureStep(context, "chat-switch-no-agent", "refocus", refocus, width)
+}
+
+function writeManifest(context) {
+    mkdirSync(context.artifactRoot, { recursive: true })
+    writeFileSync(
+        path.join(context.artifactRoot, "manifest.json"),
+        `${JSON.stringify(
+            {
+                head: context.head,
+                app: context.app,
+                plugin: context.plugin,
+                startedAt: context.startedAt,
+                finishedAt: new Date().toISOString(),
+                widths: context.widths,
+                steps: context.manifest.steps,
+            },
+            null,
+            2,
+        )}\n`,
+    )
+}
+
+async function main() {
+    const options = parseArgs(process.argv.slice(2))
+    if (options.check) {
+        const tree = JSON.parse(readFileSync(options.check, "utf8"))
+        const report = checkPanelGeometry(tree, { width: options.widths[0] })
+        if (!report.ok) {
+            process.stderr.write(`${report.failures.join("\n")}\n`)
+            process.exit(1)
+        }
+        process.stdout.write(`ok panel=${JSON.stringify(report.panel.rect)}\n`)
+        return
+    }
+    const head = gitHead()
+    const artifactRoot =
+        options.artifacts ?? path.join(repoRoot, "tests", "visual", "artifacts", head, "layer-b")
+    mkdirSync(artifactRoot, { recursive: true })
+    let launched = null
+    let inspector = null
+    const context = {
+        head,
+        app: options.app,
+        plugin: options.plugin,
+        widths: options.widths,
+        height: options.height,
+        artifactRoot,
+        startedAt: new Date().toISOString(),
+        manifest: { steps: [] },
+    }
+    try {
+        if (options.attach) {
+            assert(options.socket, "--attach requires --socket")
+        } else {
+            launched = await launchApp(options)
+            options.socket = launched.socketPath
+        }
+        inspector = await new Inspector(options.socket).connect()
+        context.inspector = inspector
+        const hello = await inspector.request("hello", {})
+        log(`connected to ${hello.protocol} v${hello.version} (${hello.defaultWindow})`)
+        await inspector
+            .request("window.appearance", { scheme: "light", awaitFrame: false, timeout: 5 })
+            .catch(() => {})
+        for (const width of options.widths) {
+            await journeyReadyPanel(context, width)
+            await journeyChatSwitch(context, width)
+        }
+        writeManifest(context)
+        log(`wrote ${context.manifest.steps.length} step captures to ${artifactRoot}`)
+    } finally {
+        inspector?.close()
+        if (launched && !options.keep) {
+            try {
+                process.kill(-launched.child.pid, "SIGTERM")
+            } catch {
+                // The app may already be gone.
+            }
+        }
+    }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    main().catch((error) => {
+        process.stderr.write(`[dcp-e2e] FAILED: ${error.stack ?? error.message}\n`)
+        process.exit(1)
+    })
+}
