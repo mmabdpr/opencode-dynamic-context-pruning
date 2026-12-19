@@ -1,0 +1,38 @@
+viewport [480,800]
+{"key":"titlebar-tabs","rect":[50,8,416,28]}
+{"key":"narrow-tabs-trigger","rect":[50,8,416,28],"label":"Tabs"}
+{"key":"sidebar","rect":[0,0,8,800],"label":"Sessions"}
+{"key":"narrow-view-tabs","rect":[1,44,478,36],"label":"Session view"}
+{"key":"narrow-view-session","rect":[1,44,159.33,36],"label":"Session"}
+{"key":"narrow-view-review:changes","rect":[160.33,44,159.33,36],"label":"Changes"}
+{"key":"narrow-view-more","rect":[319.67,44,159.33,36],"label":"More..."}
+{"key":"narrow-view-panel","rect":[1,80,478,712]}
+{"key":"narrow-location","rect":[1,80,478,36]}
+{"key":"side-region-wrap","rect":[480,0,0,800]}
+{"key":"side-region","rect":[480,0,0,800],"label":"Side panel"}
+{"key":"side-region-clip","rect":[476,0,4,800]}
+{"key":"side-column-area","rect":[476,0,4,800]}
+{"key":"side-column","rect":[480,44,189.5,748]}
+{"key":"side-panel","rect":[480,44,189.5,748],"label":"Review and files"}
+{"key":"side-body-clip","rect":[480,44,189.5,748]}
+{"key":"side-body-ses_d72e58990ffeOjqHWOWeZlf2NN","rect":[480,44,189.5,748]}
+{"key":"side-body","rect":[480,44,189.5,748]}
+{"key":"pane-side","rect":[480,44,189.5,748]}
+{"key":"side-tabbar-side-ses_d72e58990ffeOjqHWOWeZlf2NN","rect":[480,44,189.5,48]}
+{"key":"side-tabbar-side","rect":[480,44,189.5,48]}
+{"key":"side-tabs-side","rect":[492,54,129.5,28]}
+{"key":"side-tab-frame-side","rect":[492,54,92,28]}
+{"key":"side-tab-scroll-side","rect":[492,54,92,28]}
+{"key":"side-tab-list-side","rect":[492,54,92,28]}
+{"key":"side-tab-dcp-main","rect":[492,54,92,28],"label":"DCP"}
+{"key":"side-tab-close-dcp-main","rect":[559.11,58,20,20],"label":"Close tab DCP"}
+{"key":"side-tab-fade-start-side","rect":[492,54,0,28]}
+{"key":"side-tab-fade-end-side","rect":[584,54,0,28]}
+{"key":"side-add-side","rect":[592,54,28,28],"label":"Add tab"}
+{"key":"side-toggle-slot","rect":[629.5,54,28,28]}
+{"key":"pane-panel-side","rect":[480,93,189.5,699]}
+{"key":"panel-dcp:main","rect":[480,93,189.5,699]}
+{"key":"plugin-dcp-main","rect":[480,93,189.5,699]}
+{"key":"js:dcp:panel:main:ses_d72e58990ffeOjqHWOWeZlf2NN:","rect":[480,93,189.5,699]}
+{"key":"side-dim","rect":[480,44,189.5,748]}
+{"key":"side-bottom-spacer","rect":[476,800,4,0]}

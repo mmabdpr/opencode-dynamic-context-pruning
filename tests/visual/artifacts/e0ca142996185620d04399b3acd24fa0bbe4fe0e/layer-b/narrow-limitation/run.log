@@ -1,0 +1,8 @@
+[dcp-e2e] connected to rune-inspect v2 (window-d72e58e84ffe92secI2nVyyWwI)
+[dcp-e2e] sessions primary=ses_d72e58990ffeOjqHWOWeZlf2NN agentless=ses_d72e52d87ffe1xoG6BXn7aqg1o
+[dcp-e2e] FAILED: Error: timed out waiting for the review side-panel controls; last keys: context-card, bar-system, bar-user, bar-assistant, bar-tools, bar-summaries, session-stats-card, manual-card, switch, control, thumb, oob-card, oob-instruction, value, input, oob-timeout, value, input, oob-preview, label, oob-run, label, all-time, all-time-trigger, title, arrow, side-dim, side-bottom-spacer, overlay-target-popovers, knobs-layer
+    at waitForTreeWithTrust (file:///home/mm/t0130-src3/scripts/visual/desktop-dcp.e2e.mjs:889:11)
+    at async ensureSidePanelOpen (file:///home/mm/t0130-src3/scripts/visual/desktop-dcp.e2e.mjs:1076:16)
+    at async ensurePanel (file:///home/mm/t0130-src3/scripts/visual/desktop-dcp.e2e.mjs:1110:12)
+    at async journeyReadyPanel (file:///home/mm/t0130-src3/scripts/visual/desktop-dcp.e2e.mjs:1206:5)
+    at async main (file:///home/mm/t0130-src3/scripts/visual/desktop-dcp.e2e.mjs:1381:13)
