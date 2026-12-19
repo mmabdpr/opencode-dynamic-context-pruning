@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
-import { getConfig, type ConfigOptions, type PluginConfig } from "../config"
+import { getConfig, resolveLoggingConfig, type ConfigOptions, type PluginConfig } from "../config"
 import { Logger, type LoggerDependencies } from "../logger"
 import { PromptStore, type PromptStoreOptions } from "../prompts/store"
 import { createCompressMessageDescriptor } from "../compress/message"
@@ -391,7 +391,8 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         return
     }
     const logger = new Logger(config.debug, options.logger)
-    const logging = resolvePluginLogging(config.debug, options.logging)
+    const loggingPolicy = resolveLoggingConfig(config, options.logging?.env ?? process.env)
+    const logging = resolvePluginLogging(loggingPolicy, options.logging)
     const structuredLog = logging.logger
     // The state leaf receives the same structured logger through its storage
     // seam, so load/save/refusal/migration outcomes reach the shared sink.

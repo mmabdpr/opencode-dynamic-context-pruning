@@ -3,6 +3,7 @@ import test from "node:test"
 import { createNodeLogScheduler, createSystemLogClock } from "../lib/logging/adapters"
 import { createNodeLogFs, defaultLogFs } from "../lib/logging/fs"
 import { createLoggingRuntime, resolvePluginLogging } from "../lib/logging/lifecycle"
+import type { PluginLoggingPolicy } from "../lib/logging/lifecycle"
 import type { LogFs, NodeLogFsModule } from "../lib/logging/fs"
 import {
     FIXED_NOW,
@@ -165,6 +166,18 @@ test("the fully default runtime resolves real process adapters", async () => {
     await runtime.close()
 })
 
+function pluginPolicy(overrides: Partial<PluginLoggingPolicy> = {}): PluginLoggingPolicy {
+    return {
+        level: "warn",
+        dir: null,
+        retentionDays: 7,
+        maxFileMB: 8,
+        maxTotalMB: 128,
+        queueMB: 4,
+        ...overrides,
+    }
+}
+
 test("resolvePluginLogging returns an injected runtime untouched", () => {
     const sink = memoryLogSink()
     const runtime = createLoggingRuntime({
@@ -179,13 +192,13 @@ test("resolvePluginLogging returns an injected runtime untouched", () => {
         pid: 1,
         instanceId: "server-1-injected",
     })
-    assert.equal(resolvePluginLogging(false, { runtime }), runtime)
+    assert.equal(resolvePluginLogging(pluginPolicy({ level: "debug" }), { runtime }), runtime)
 })
 
-test("resolvePluginLogging maps the legacy debug flag to the warn default", async () => {
+test("resolvePluginLogging applies the resolved policy level to the plugin logger", async () => {
     const sink = memoryLogSink()
     const scheduler = manualScheduler()
-    const runtime = resolvePluginLogging(false, {
+    const runtime = resolvePluginLogging(pluginPolicy(), {
         sink: sink.sink,
         clock: fixedClock(),
         scheduler: scheduler.scheduler,
@@ -200,25 +213,25 @@ test("resolvePluginLogging maps the legacy debug flag to the warn default", asyn
     await flushMicrotasks()
     assert.deepEqual(sink.records(), [], "warn is the production default")
 
-    const secondSink = memoryLogSink()
-    const secondScheduler = manualScheduler()
-    const debugRuntime = resolvePluginLogging(true, {
-        sink: secondSink.sink,
+    const debugSink = memoryLogSink()
+    const debugScheduler = manualScheduler()
+    const debugRuntime = resolvePluginLogging(pluginPolicy({ level: "debug" }), {
+        sink: debugSink.sink,
         clock: fixedClock(),
-        scheduler: secondScheduler.scheduler,
+        scheduler: debugScheduler.scheduler,
         env: {},
         homedir: () => "/mem/home",
         pid: 1,
         instanceId: "server-1-debug",
     })
     debugRuntime.logger.debug("dcp.plugin.start")
-    secondScheduler.runAll()
+    debugScheduler.runAll()
     await flushMicrotasks()
-    assert.equal(secondSink.records()[0]?.level, "debug")
+    assert.equal(debugSink.records()[0]?.level, "debug")
 
     const explicitSink = memoryLogSink()
     const explicitScheduler = manualScheduler()
-    const explicit = resolvePluginLogging(true, {
+    const explicit = resolvePluginLogging(pluginPolicy({ level: "debug" }), {
         level: "error",
         sink: explicitSink.sink,
         clock: fixedClock(),
@@ -234,8 +247,149 @@ test("resolvePluginLogging maps the legacy debug flag to the warn default", asyn
     assert.deepEqual(explicitSink.records(), [], "the explicit level wins")
 })
 
+test("the policy directory, retention, rotation, and modes reach the sink", async () => {
+    const mem = memoryLogFs()
+    const clock = fixedClock()
+    const scheduler = manualScheduler()
+    const directory = "/mem/dcp-logs"
+    // Seed one segment past a one-day retention and one recent segment above
+    // a 1 KiB total budget; both must be pruned when the first record opens.
+    mem.files.set(`${directory}/server-2025-01-01T00-00-00-000Z-1-expired.ndjson`, {
+        content: "old\n",
+        mode: 0o600,
+        mtimeMs: FIXED_NOW - 2 * 24 * 60 * 60 * 1000,
+    })
+    mem.files.set(`${directory}/server-2025-01-01T00-00-00-000Z-1-large.ndjson`, {
+        content: "x".repeat(2048),
+        mode: 0o600,
+        mtimeMs: FIXED_NOW,
+    })
+    const runtime = resolvePluginLogging(
+        pluginPolicy({
+            level: "debug",
+            dir: directory,
+            retentionDays: 1,
+            maxFileMB: 0.0002,
+            maxTotalMB: 0.001,
+            queueMB: 1,
+        }),
+        {
+            fs: mem.fs,
+            clock,
+            scheduler: scheduler.scheduler,
+            env: {},
+            homedir: () => "/mem/home",
+            pid: 2,
+            instanceId: "server-2-policy",
+        },
+    )
+    for (let index = 0; index < 3; index += 1) {
+        runtime.logger.debug("dcp.plugin.start")
+        scheduler.runAll()
+        await flushMicrotasks()
+    }
+    await runtime.close()
+
+    assert.equal(mem.directories.get(directory), 0o700, "the policy directory is private")
+    const segments = [...mem.files.keys()].filter((path) => path.startsWith(`${directory}/`))
+    assert.ok(segments.length >= 2, "a small policy file budget rotates the segment")
+    assert.equal(
+        mem.files.has(`${directory}/server-2025-01-01T00-00-00-000Z-1-expired.ndjson`),
+        false,
+        "the retention budget prunes an expired segment",
+    )
+    assert.equal(
+        mem.files.has(`${directory}/server-2025-01-01T00-00-00-000Z-1-large.ndjson`),
+        false,
+        "the total budget prunes an oversized segment",
+    )
+    for (const path of segments) {
+        assert.match(path, /\/server-.*\.ndjson$/)
+        assert.equal(mem.files.get(path)?.mode, 0o600, "each segment is private")
+    }
+})
+
+test("the policy queue budget bounds the writer and drops debug first", async () => {
+    const sink = memoryLogSink()
+    const scheduler = manualScheduler()
+    const runtime = resolvePluginLogging(pluginPolicy({ level: "debug", queueMB: 0.0004 }), {
+        limits: { warnReserveBytes: 0 },
+        sink: sink.sink,
+        clock: fixedClock(),
+        scheduler: scheduler.scheduler,
+        env: {},
+        homedir: () => "/mem/home",
+        pid: 3,
+        instanceId: "server-3-queue",
+    })
+    runtime.logger.debug("dcp.plugin.start")
+    runtime.logger.debug("dcp.plugin.start")
+    runtime.logger.debug("dcp.plugin.start")
+    scheduler.runAll()
+    await flushMicrotasks()
+    scheduler.runAll()
+    await flushMicrotasks()
+    await runtime.close()
+
+    const records = sink.records()
+    assert.equal(records.filter((record) => record.level === "debug").length, 2)
+    assert.equal(
+        records.filter((record) => record.event === "dcp.logging.dropped").length,
+        1,
+        "the dropped debug record is coalesced into one summary",
+    )
+})
+
+test("a null policy directory uses XDG_STATE_HOME and an option overrides it", async () => {
+    const defaultMem = memoryLogFs()
+    const defaultScheduler = manualScheduler()
+    const defaultRuntime = resolvePluginLogging(pluginPolicy({ level: "debug", dir: null }), {
+        fs: defaultMem.fs,
+        clock: fixedClock(),
+        scheduler: defaultScheduler.scheduler,
+        env: { XDG_STATE_HOME: "/mem/state-home" },
+        homedir: () => "/mem/home",
+        pid: 5,
+        instanceId: "server-5-default",
+    })
+    defaultRuntime.logger.debug("dcp.plugin.start")
+    defaultScheduler.runAll()
+    await flushMicrotasks()
+    await defaultRuntime.close()
+    assert.ok(
+        [...defaultMem.files.keys()].some((path) =>
+            path.startsWith("/mem/state-home/opencode/dcp/logs/"),
+        ),
+        "the default directory comes from the XDG state home",
+    )
+
+    const overrideMem = memoryLogFs()
+    const overrideScheduler = manualScheduler()
+    const overrideRuntime = resolvePluginLogging(
+        pluginPolicy({ level: "debug", dir: "/mem/policy-logs" }),
+        {
+            directory: "/mem/injected-logs",
+            fs: overrideMem.fs,
+            clock: fixedClock(),
+            scheduler: overrideScheduler.scheduler,
+            env: {},
+            homedir: () => "/mem/home",
+            pid: 6,
+            instanceId: "server-6-override",
+        },
+    )
+    overrideRuntime.logger.debug("dcp.plugin.start")
+    overrideScheduler.runAll()
+    await flushMicrotasks()
+    await overrideRuntime.close()
+    assert.ok(
+        [...overrideMem.files.keys()].some((path) => path.startsWith("/mem/injected-logs/")),
+        "an injected directory wins over the policy",
+    )
+})
+
 test("resolvePluginLogging with no options resolves a default runtime", async () => {
-    const runtime = resolvePluginLogging(false)
+    const runtime = resolvePluginLogging(pluginPolicy())
     await runtime.close()
 })
 
@@ -266,7 +420,7 @@ test("creation is fail-open when home resolution throws", async () => {
 })
 
 test("plugin resolution is fail-open when instance id generation throws", async () => {
-    const runtime = resolvePluginLogging(true, {
+    const runtime = resolvePluginLogging(pluginPolicy({ level: "debug" }), {
         env: {},
         homedir: () => "/mem/home",
         pid: 4,

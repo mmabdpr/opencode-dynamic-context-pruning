@@ -11,7 +11,9 @@ import { setup, type SetupOptions } from "../lib/v2"
 import {
     fixedClock,
     manualScheduler,
+    memoryLogFs,
     memoryLogSink,
+    type MemoryLogFs,
     type MemoryLogSink,
     type ManualScheduler,
 } from "./helpers/logging"
@@ -33,6 +35,21 @@ function configSeam(): ConfigOptions {
         writeFile: () => {},
         mkdir: () => {},
         readFile: () => "",
+    }
+}
+
+const GLOBAL_CONFIG_PATH = "/mem/config/opencode/dcp.jsonc"
+
+/** Config seam whose global config file has exactly `contents`. */
+function configFileSeam(contents: string): ConfigOptions {
+    return {
+        ...configSeam(),
+        env: { XDG_CONFIG_HOME: "/mem/config" },
+        exists: (path) => path === GLOBAL_CONFIG_PATH,
+        readFile: (path) => {
+            assert.equal(path, GLOBAL_CONFIG_PATH, "only the injected config is read")
+            return contents
+        },
     }
 }
 
@@ -243,7 +260,7 @@ function setupOptions(
     }
 }
 
-async function flush(seams: LoggingSeams): Promise<void> {
+async function flush(seams: Pick<LoggingSeams, "scheduler">): Promise<void> {
     for (let attempt = 0; attempt < 4; attempt += 1) {
         seams.scheduler.runAll()
         await new Promise((resolve) => setImmediate(resolve))
@@ -567,4 +584,199 @@ test("the context hook neither scans nor emits when info is disabled", async () 
         await (cleanup as () => void)()
     }
     assert.deepEqual(events, ["dcp.plugin.start", "dcp.plugin.stop"])
+})
+
+/**
+ * Setup-level activation harness: the production sink/logger composition runs
+ * over an in-memory filesystem, clock, and scheduler, so these tests prove the
+ * resolved config/environment policy reaches the real NDJSON writer without
+ * touching the host's directories or timers.
+ */
+interface RealLoggingSeams {
+    mem: MemoryLogFs
+    scheduler: ManualScheduler
+    clock: ReturnType<typeof fixedClock>
+}
+
+function realLoggingSeams(): RealLoggingSeams {
+    return { mem: memoryLogFs(), scheduler: manualScheduler(), clock: fixedClock() }
+}
+
+function activationOptions(
+    seams: RealLoggingSeams,
+    overrides: Partial<SetupOptions> = {},
+): SetupOptions {
+    return {
+        config: configSeam(),
+        logger: loggerSeam(),
+        prompts: promptSeam(),
+        storage: storageSeam(),
+        lock: lockSeam(),
+        now: () => 1_000,
+        ...overrides,
+        logging: {
+            env: {},
+            homedir: () => "/mem/home",
+            fs: seams.mem.fs,
+            clock: seams.clock,
+            scheduler: seams.scheduler.scheduler,
+            pid: 11,
+            instanceId: "server-11-activation",
+            ...(overrides.logging ?? {}),
+        },
+    }
+}
+
+async function settle(scheduler: ManualScheduler): Promise<void> {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+        scheduler.runAll()
+        await new Promise((resolve) => setImmediate(resolve))
+    }
+}
+
+function writtenRecords(mem: MemoryLogFs): Array<Record<string, unknown>> {
+    return [...mem.files.values()].flatMap((file) =>
+        file.content
+            .split("\n")
+            .filter((line) => line.length > 0)
+            .map((line) => JSON.parse(line) as Record<string, unknown>),
+    )
+}
+
+test("plugin setup honors logging.level debug and records only redacted metadata", async () => {
+    const h = loggingHarness()
+    const seams = realLoggingSeams()
+    const directory = "/mem/home/.local/state/opencode/dcp/logs"
+    const cleanup = await setup(
+        h.ctx as never,
+        activationOptions(seams, {
+            config: configFileSeam(JSON.stringify({ logging: { level: "debug" } })),
+        }),
+    )
+    try {
+        const hook = h.hooks.get("context")
+        assert.ok(hook)
+        h.setContextEntries([
+            { id: "msg_user", type: "user", text: "SECRET_PROMPT_SENTINEL", time: { created: 1 } },
+        ])
+        await hook({
+            sessionID: SESSION_ID,
+            agent: "build",
+            model: { providerID: "provider", id: "model" },
+            system: [{ type: "text", text: "SECRET_PROMPT_SENTINEL" }],
+            messages: [
+                {
+                    id: "msg_user",
+                    role: "user",
+                    content: [{ type: "text", text: "SECRET_PROMPT_SENTINEL" }],
+                },
+            ],
+            tools: {},
+        })
+        const status = await h.rpcHandlers.status({})
+        assert.equal(typeof (status as { enabled?: unknown }).enabled, "boolean")
+        await h.rpcHandlers.manual({ sessionID: SESSION_ID, enabled: true })
+        await flush(seams)
+    } finally {
+        await (cleanup as () => void)()
+    }
+    await settle(seams.scheduler)
+
+    const files = [...seams.mem.files.entries()].filter(([path]) =>
+        path.startsWith(`${directory}/`),
+    )
+    assert.ok(files.length >= 1, "debug activation writes a server segment")
+    assert.match(files[0]?.[0] ?? "", /\/server-.*\.ndjson$/)
+    assert.equal(seams.mem.directories.get(directory), 0o700, "the log directory is private")
+    for (const [, file] of files) {
+        assert.equal(file.mode, 0o600, "the log file is private")
+        assert.equal(file.content.includes("SECRET_PROMPT_SENTINEL"), false)
+    }
+
+    const records = writtenRecords(seams.mem)
+    const events = records.map((record) => record.event)
+    assert.ok(events.includes("dcp.plugin.start"))
+    assert.ok(events.includes("dcp.plugin.stop"))
+    assert.ok(events.includes("dcp.context.summary"))
+    assert.ok(events.includes("dcp.rpc.complete"))
+    assert.ok(events.includes("dcp.state.save"))
+    for (const record of records) {
+        assert.equal(record.role, "server")
+    }
+})
+
+test("plugin setup honors DCP_LOG_LEVEL and DCP_LOG_DIR over the config", async () => {
+    const h = loggingHarness()
+    const seams = realLoggingSeams()
+    const directory = "/mem/env-logs"
+    const cleanup = await setup(
+        h.ctx as never,
+        activationOptions(seams, {
+            config: configFileSeam(JSON.stringify({ logging: { level: "error" } })),
+            logging: { env: { DCP_LOG_LEVEL: "debug", DCP_LOG_DIR: directory } },
+        }),
+    )
+    await (cleanup as () => void)()
+    await settle(seams.scheduler)
+
+    const files = [...seams.mem.files.keys()].filter((path) => path.startsWith(`${directory}/`))
+    assert.equal(files.length, 1, "the environment directory receives the server segment")
+    const events = writtenRecords(seams.mem).map((record) => record.event)
+    assert.ok(
+        events.includes("dcp.plugin.start"),
+        "the environment level beats the configured error level",
+    )
+})
+
+test("plugin setup still honors the legacy debug flag", async () => {
+    const h = loggingHarness()
+    const seams = realLoggingSeams()
+    const directory = "/mem/home/.local/state/opencode/dcp/logs"
+    const cleanup = await setup(
+        h.ctx as never,
+        activationOptions(seams, {
+            config: configFileSeam(JSON.stringify({ debug: true })),
+        }),
+    )
+    await (cleanup as () => void)()
+    await settle(seams.scheduler)
+
+    const files = [...seams.mem.files.keys()].filter((path) => path.startsWith(`${directory}/`))
+    assert.equal(files.length, 1)
+    const events = writtenRecords(seams.mem).map((record) => record.event)
+    assert.ok(events.includes("dcp.plugin.start"))
+})
+
+test("plugin setup with the default warn policy creates no log directory", async () => {
+    const h = loggingHarness()
+    const seams = realLoggingSeams()
+    const cleanup = await setup(h.ctx as never, activationOptions(seams))
+    await (cleanup as () => void)()
+    await settle(seams.scheduler)
+
+    assert.equal(seams.mem.files.size, 0, "info records stay suppressed at warn")
+    assert.equal(seams.mem.directories.size, 0, "the sink never opens a directory")
+})
+
+test("plugin setup without a logging seam reads the process environment", async () => {
+    const previous = process.env.DCP_LOG_LEVEL
+    process.env.DCP_LOG_LEVEL = "off"
+    try {
+        const h = loggingHarness()
+        const cleanup = await setup(h.ctx as never, {
+            config: configSeam(),
+            logger: loggerSeam(),
+            prompts: promptSeam(),
+            storage: storageSeam(),
+            lock: lockSeam(),
+            now: () => 1_000,
+        })
+        await (cleanup as () => void)()
+    } finally {
+        if (previous === undefined) {
+            delete process.env.DCP_LOG_LEVEL
+        } else {
+            process.env.DCP_LOG_LEVEL = previous
+        }
+    }
 })
