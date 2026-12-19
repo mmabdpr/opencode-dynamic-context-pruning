@@ -217,6 +217,18 @@ declare global {
         pad?: number
         /** The accessible name. */
         label?: string
+        /** Extra main-axis size weight. `0` keeps the intrinsic size. */
+        grow?: number
+        /** Whether the element may shrink below its intrinsic size. Defaults to false. */
+        shrink?: boolean
+        /** Minimum width in points. `0` lets a child shrink to its parent. */
+        minW?: number
+        /** Maximum width in points. */
+        maxW?: number
+        /** Minimum height in points. */
+        minH?: number
+        /** Maximum height in points. */
+        maxH?: number
     }
 
     /** A container's props: `ui.box`, `ui.row` and `ui.col`. */
@@ -249,6 +261,12 @@ declare global {
         tabular?: boolean
         /** Long text wraps onto more lines. */
         wrap?: boolean
+        /** Keeps the text on one line even when `wrap` is not set. */
+        noWrap?: boolean
+        /** Cuts the text short with an ellipsis where it has no room. */
+        truncate?: boolean
+        /** Clamps wrapped text to at most this many lines. */
+        maxLines?: number
     }
 
     /** A button's look, as the app's own buttons. */

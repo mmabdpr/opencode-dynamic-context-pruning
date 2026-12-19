@@ -65,6 +65,8 @@ export const MANUAL_HELP_TEXT =
     "Pauses automatic compression nudges for this session. Other automatic pruning may still run."
 export const VERIFY_FAILED_TEXT = "Couldn't verify change · Refresh"
 export const AGENT_REQUIRED_TEXT = "Select an agent to see DCP stats"
+export const AGENT_WARNING_TEXT =
+    "No agent selected for this session. Stats stay visible; manual mode and out-of-band compression are unavailable until an agent is selected."
 export const SYSTEM_UNKNOWN_TEXT = "System unknown · estimate is partial"
 export const COMPRESSION_UNAVAILABLE_TEXT = "Compression unavailable for this session"
 export const EMPTY_DATA_TEXT = "No DCP data for this session yet."
@@ -121,7 +123,7 @@ export function canMutateManual(state: PanelState): state is ReadyPanelState {
 }
 
 export function canRefreshPanel(state: PanelState): boolean {
-    return state.target !== null && !state.agentMissing && !state.refreshing && !state.manualPending
+    return state.target !== null && !state.refreshing && !state.manualPending
 }
 
 export function safeNonNegative(value: number): number {
@@ -176,6 +178,9 @@ function padTwo(value: number): string {
 
 export const DCP_STATUS_FALLBACK_LABEL = "DCP"
 
+/** A commit the panel can show: a full or abbreviated hexadecimal git hash. */
+const STATUS_COMMIT_PATTERN = /^[0-9a-f]{7,40}$/i
+
 export interface StatusSecondaryInput {
     readonly version?: unknown
     readonly commit?: unknown
@@ -189,6 +194,11 @@ function statusText(value: unknown): string | null {
     return trimmed.length > 0 ? trimmed : null
 }
 
+/**
+ * The panel's second line. `lib/plugin-identity.ts` reports the commit as
+ * "unknown" when no git metadata is available, so only a hexadecimal hash is
+ * treated as identity; anything else renders the version alone.
+ */
 export function statusSecondary(status: StatusSecondaryInput | null | undefined): string | null {
     if (status === null || status === undefined) {
         return null
@@ -198,7 +208,10 @@ export function statusSecondary(status: StatusSecondaryInput | null | undefined)
         return DCP_STATUS_FALLBACK_LABEL
     }
     const commit = statusText(status.commit)
-    return commit === null ? `v${version}` : `v${version} · ${commit.slice(0, 7)}`
+    if (commit === null || !STATUS_COMMIT_PATTERN.test(commit)) {
+        return `v${version}`
+    }
+    return `v${version} · ${commit.slice(0, 7)}`
 }
 
 export function staleLabel(updatedAt: number | null, stale: boolean): string | null {
@@ -578,6 +591,7 @@ export interface PanelViewModel {
     header: PanelHeaderViewModel
     staleLabel: string | null
     notice: PanelMessageViewModel | null
+    agentWarning: string | null
     body: PanelBodyViewModel
     allTimeOpen: boolean
     canRefresh: boolean
@@ -606,7 +620,7 @@ function buildDataBody(state: PanelState, snapshot: DcpSnapshot): PanelBodyViewM
 }
 
 function buildBody(state: PanelState): PanelBodyViewModel {
-    if (state.agentMissing && state.target !== null) {
+    if (state.agentMissing && state.target !== null && state.phase === "idle") {
         return { kind: "message", tone: "neutral", text: AGENT_REQUIRED_TEXT }
     }
     switch (state.phase) {
@@ -645,6 +659,8 @@ function buildBody(state: PanelState): PanelBodyViewModel {
 }
 
 export function buildPanelViewModel(state: PanelState): PanelViewModel {
+    const body = buildBody(state)
+    const agentDraft = body.kind === "message" && body.text === AGENT_REQUIRED_TEXT
     return {
         header: {
             badge: phaseBadge(state.phase),
@@ -652,7 +668,9 @@ export function buildPanelViewModel(state: PanelState): PanelViewModel {
         },
         staleLabel: staleLabel(state.updatedAt, state.stale),
         notice: buildNotice(state),
-        body: buildBody(state),
+        agentWarning:
+            state.agentMissing && state.target !== null && !agentDraft ? AGENT_WARNING_TEXT : null,
+        body,
         allTimeOpen: state.allTimeOpen,
         canRefresh: canRefreshPanel(state),
     }

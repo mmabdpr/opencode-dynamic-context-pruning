@@ -4,6 +4,7 @@ import { registerHooks } from "node:module"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { DcpSnapshot } from "../gui/rpc.ts"
+import { AGENT_WARNING_TEXT } from "../gui/model.ts"
 
 interface TestSession {
     id: string
@@ -628,14 +629,35 @@ test("routed changes activate, handle missing agents and clear sessions", async 
         serverId: "srv-c",
         directory: "/work/c",
     }
+    fixture.server.queue("status", {
+        ok: true,
+        status: 200,
+        json: { output: { enabled: true, version: "4.0.0", commit: "4f87ac8" } },
+    })
+    fixture.server.queue("snapshot", {
+        ok: true,
+        status: 200,
+        json: {
+            output: snapshotJson({
+                context: { ...snapshotJson().context, liveTotal: 1200 },
+            }),
+        },
+    })
     routed(noAgent)
     await flush()
-    assert.equal(fixture.server.calls.length, 2)
-    assert.ok(
-        texts(fixture.render("ses_no_agent", "/work/c").node).includes(
-            "Select an agent to see DCP stats",
-        ),
-    )
+    assert.equal(fixture.server.calls.length, 4)
+    assert.deepEqual(fixture.server.calls[2]?.options, {
+        server: "srv-c",
+        directory: "/work/c",
+    })
+    assert.deepEqual(fixture.server.calls[3]?.input, { sessionID: "ses_no_agent" })
+    const agentlessView = fixture.render("ses_no_agent", "/work/c")
+    const agentlessTexts = texts(agentlessView.node)
+    assert.ok(agentlessTexts.includes("This session"))
+    assert.ok(agentlessTexts.includes(AGENT_WARNING_TEXT))
+    assert.equal(agentlessTexts.includes("Select an agent to see DCP stats"), false)
+    assert.equal(findKind(agentlessView.node, "switch")[0]?.props.disabled, true)
+    assert.equal(findKind(agentlessView.node, "button")[0]?.props.disabled, false)
 
     routed(undefined)
     await flush()

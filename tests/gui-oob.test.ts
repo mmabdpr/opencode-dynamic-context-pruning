@@ -97,7 +97,7 @@ test("oobBlockedReason names each unavailable state distinctly", () => {
     )
     assert.equal(
         oobBlockedReason(gate({ agentMissing: true })),
-        "Select an agent to see DCP stats.",
+        "Select an agent to compress out of band.",
     )
     assert.equal(oobBlockedReason(gate({ refreshing: true })), "Refreshing DCP stats…")
     assert.equal(

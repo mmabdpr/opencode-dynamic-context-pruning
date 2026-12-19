@@ -1,14 +1,19 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import { createController } from "./controller"
-import type { Activation } from "./controller"
+import type { Activation, PanelController } from "./controller"
 import { createHostConsoleAdapter, DEFAULT_HOST_CONSOLE_LEVEL } from "./host-console"
 import { buildPanelViewModel } from "./model"
 import { DEFAULT_OOB_TIMEOUT_SECONDS } from "./oob"
 import { renderPanel } from "./render"
 import type { GuiUi, PanelActions, PanelEditors } from "./render"
 
-export default plugin.defineWindow((ctx) => {
+/** The runtime a window half builds; returned so tests can inspect its controller. */
+export interface WindowRuntime {
+    controller: PanelController
+}
+
+export function setupWindow(ctx: WindowContext): WindowRuntime {
     const sessions = ctx.GetService("Sessions")
     const server = ctx.GetService("Server")
     const layout = ctx.GetService("Layout")
@@ -115,4 +120,10 @@ export default plugin.defineWindow((ctx) => {
             layout.OpenPanel("main")
         },
     })
+
+    return { controller }
+}
+
+export default plugin.defineWindow((ctx) => {
+    setupWindow(ctx)
 })

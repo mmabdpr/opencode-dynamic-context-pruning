@@ -97,11 +97,14 @@ function propertyName(node: ts.PropertyName): string {
 interface RenderCall {
     factory: string
     props: Map<string, ts.ObjectLiteralElementLike>
+    node: ts.CallExpression
+    parents: RenderCall[]
 }
 
-function renderUiCalls(): RenderCall[] {
-    const source = parse("gui/render.ts")
+function renderUiCalls(sourceFile: ts.SourceFile = parse("gui/render.ts")): RenderCall[] {
+    const source = sourceFile
     const calls: RenderCall[] = []
+    const stack: RenderCall[] = []
     const visit = (node: ts.Node): void => {
         if (
             ts.isCallExpression(node) &&
@@ -125,12 +128,74 @@ function renderUiCalls(): RenderCall[] {
                     props.set(propertyName(property.name), property)
                 }
             }
-            calls.push({ factory, props })
+            const call: RenderCall = { factory, props, node, parents: [...stack] }
+            calls.push(call)
+            stack.push(call)
+            ts.forEachChild(node, visit)
+            stack.pop()
+            return
         }
         ts.forEachChild(node, visit)
     }
     visit(source)
     return calls
+}
+
+function propValue(call: RenderCall, name: string): unknown {
+    const value = optionalPropValue(call, name)
+    assert.notEqual(value, undefined, `ui.${call.factory} is missing prop ${name}`)
+    return value
+}
+
+function optionalPropValue(call: RenderCall, name: string): unknown {
+    const property = call.props.get(name)
+    if (property === undefined) {
+        return undefined
+    }
+    if (ts.isShorthandPropertyAssignment(property) || ts.isMethodDeclaration(property)) {
+        return "<expression>"
+    }
+    assert.ok(ts.isPropertyAssignment(property), `ui.${call.factory}.${name} must be a property`)
+    const initializer = property.initializer
+    if (ts.isStringLiteral(initializer) || ts.isNoSubstitutionTemplateLiteral(initializer)) {
+        return initializer.text
+    }
+    if (ts.isNumericLiteral(initializer)) {
+        return Number(initializer.text)
+    }
+    if (initializer.kind === ts.SyntaxKind.TrueKeyword) {
+        return true
+    }
+    if (initializer.kind === ts.SyntaxKind.FalseKeyword) {
+        return false
+    }
+    return "<expression>"
+}
+
+function directTextCalls(call: RenderCall): RenderCall[] {
+    const childrenArgument = call.node.arguments[1]
+    if (childrenArgument === undefined) {
+        return []
+    }
+    const source = call.node.getSourceFile()
+    const found: RenderCall[] = []
+    const visit = (node: ts.Node): void => {
+        if (
+            ts.isCallExpression(node) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            ts.isIdentifier(node.expression.expression) &&
+            node.expression.expression.text === "ui" &&
+            node.expression.name.text === "text"
+        ) {
+            const match = renderUiCalls(source).find((candidate) => candidate.node === node)
+            assert.ok(match, "text call must be discoverable")
+            found.push(match)
+            return
+        }
+        ts.forEachChild(node, visit)
+    }
+    visit(childrenArgument)
+    return found
 }
 
 function findTypeAlias(name: string): ts.TypeAliasDeclaration {
@@ -231,6 +296,169 @@ function assertRenderedColorsAreSemantic(source: ts.SourceFile = parse("gui/rend
     }
 }
 
+function renderSource(text: string = read("gui/render.ts")): ts.SourceFile {
+    return parseText("gui/render.ts", text)
+}
+
+function assertBetweenRowsAllowShrink(text: string = read("gui/render.ts")): void {
+    for (const call of renderUiCalls(renderSource(text))) {
+        if (call.factory !== "row" || optionalPropValue(call, "justify") !== "between") {
+            continue
+        }
+        for (const child of directTextCalls(call)) {
+            assert.equal(
+                optionalPropValue(child, "shrink"),
+                true,
+                "justify-between text must shrink",
+            )
+            assert.equal(optionalPropValue(child, "minW"), 0, "justify-between text needs minW 0")
+            assert.equal(
+                optionalPropValue(child, "noWrap"),
+                true,
+                "justify-between text must stay on one line",
+            )
+            assert.equal(
+                optionalPropValue(child, "truncate"),
+                true,
+                "justify-between text must truncate",
+            )
+        }
+    }
+}
+
+function assertWrappedCopySpansCards(text: string = read("gui/render.ts")): void {
+    for (const call of renderUiCalls(renderSource(text))) {
+        if (call.factory !== "text" || optionalPropValue(call, "wrap") !== true) {
+            continue
+        }
+        assert.equal(
+            optionalPropValue(call, "w"),
+            "full",
+            "wrapped copy must declare w:full inside its card",
+        )
+    }
+}
+
+function callsInsideFunction(text: string, name: string): RenderCall[] {
+    const source = renderSource(text)
+    let found: ts.FunctionDeclaration | undefined
+    const visit = (node: ts.Node): void => {
+        if (found === undefined && ts.isFunctionDeclaration(node) && node.name?.text === name) {
+            found = node
+        }
+        ts.forEachChild(node, visit)
+    }
+    visit(source)
+    assert.ok(found, `function ${name} is missing`)
+    const declaration = found!
+    return renderUiCalls(source).filter(
+        (call) =>
+            call.node.getStart(source) >= declaration.getStart(source) &&
+            call.node.end <= declaration.end,
+    )
+}
+
+function assertHeaderTextTruncates(text: string = read("gui/render.ts")): void {
+    const texts = callsInsideFunction(text, "renderHeader").filter(
+        (call) => call.factory === "text",
+    )
+    assert.ok(texts.length >= 2, "the header renders its title and secondary version")
+    for (const call of texts) {
+        assert.equal(optionalPropValue(call, "shrink"), true, "header text must shrink")
+        assert.equal(optionalPropValue(call, "minW"), 0, "header text needs minW 0")
+        assert.equal(optionalPropValue(call, "noWrap"), true, "header text stays on one line")
+        assert.equal(optionalPropValue(call, "truncate"), true, "header text must truncate")
+    }
+}
+
+function functionsIn(source: ts.SourceFile): ts.FunctionDeclaration[] {
+    const functions: ts.FunctionDeclaration[] = []
+    const visit = (node: ts.Node): void => {
+        if (ts.isFunctionDeclaration(node) && node.name !== undefined) {
+            functions.push(node)
+        }
+        ts.forEachChild(node, visit)
+    }
+    visit(source)
+    return functions
+}
+
+function functionNamed(source: ts.SourceFile, name: string): ts.FunctionDeclaration {
+    const found = functionsIn(source).find((candidate) => candidate.name?.text === name)
+    assert.ok(found, `function ${name} is missing`)
+    return found!
+}
+
+function assertProgressBarsLiveInCards(text: string = read("gui/render.ts")): void {
+    const source = renderSource(text)
+    const calls = renderUiCalls(source)
+    const bars = calls.filter((call) => call.factory === "progressBar")
+    assert.ok(bars.length > 0, "the panel renders progress bars")
+    const functions = functionsIn(source)
+    const cardKey = (call: RenderCall): string | undefined => {
+        if (call.factory !== "box") {
+            return undefined
+        }
+        const key = optionalPropValue(call, "key")
+        return typeof key === "string" && key.endsWith("-card") ? key : undefined
+    }
+    const contextCard = calls.find((call) => cardKey(call) === "context-card")
+    for (const bar of bars) {
+        const owner = functions.find(
+            (candidate) =>
+                bar.node.getStart(source) >= candidate.getStart(source) &&
+                bar.node.end <= candidate.end,
+        )
+        assert.ok(owner?.name, "a progress row must live inside a named render function")
+        if (owner.name!.text === "renderBar") {
+            assert.ok(
+                contextCard !== undefined,
+                "the context bars must be wrapped by the context card",
+            )
+            continue
+        }
+        const inside = calls.some(
+            (call) =>
+                cardKey(call) !== undefined &&
+                call.node.getStart(source) >= owner.getStart(source) &&
+                call.node.end <= owner.end,
+        )
+        assert.ok(inside, "a progress row must live inside a keyed card")
+    }
+}
+
+function assertCardsContainChildren(text: string = read("gui/render.ts")): void {
+    const cards = renderUiCalls(renderSource(text)).filter((call) => {
+        const key = optionalPropValue(call, "key")
+        return (
+            call.factory === "box" && typeof key === "string" && (key as string).endsWith("-card")
+        )
+    })
+    assert.ok(cards.length >= 4, "the panel renders its context, stats, manual and OOB cards")
+    for (const card of cards) {
+        assert.equal(optionalPropValue(card, "w"), "full", "cards span the panel width")
+        assert.equal(optionalPropValue(card, "minW"), 0, "a card child cannot force overflow")
+        assert.equal(optionalPropValue(card, "shrink"), true, "cards shrink with the panel")
+    }
+}
+
+function assertPanelClipsHorizontally(text: string = read("gui/render.ts")): void {
+    const panel = renderUiCalls(renderSource(text)).find(
+        (call) => call.factory === "col" && optionalPropValue(call, "key") === "dcp-panel",
+    )
+    assert.ok(panel, "the panel root is missing")
+    assert.equal(optionalPropValue(panel, "w"), "full")
+    assert.equal(optionalPropValue(panel, "h"), "full")
+    assert.equal(optionalPropValue(panel, "minW"), 0, "the panel must allow children to shrink")
+    assert.equal(optionalPropValue(panel, "shrink"), true, "the panel must not force its width")
+    assert.equal(optionalPropValue(panel, "scrollY"), true, "the panel scrolls vertically")
+    assert.equal(
+        optionalPropValue(panel, "scrollX"),
+        undefined,
+        "the panel is not a horizontal clip",
+    )
+}
+
 function handlerEventFields(call: RenderCall, handler: string): string[] {
     const property = call.props.get(handler)
     assert.ok(property !== undefined && ts.isPropertyAssignment(property))
@@ -307,6 +535,27 @@ test("every ui factory and prop the panel renders is declared for contract 1.22"
     }
 })
 
+test("layout and text declarations expose the contract 1.22 containment props", () => {
+    const hostSource = parse("gui/host-plugin.d.ts")
+    const expected: Array<[string, string, string]> = [
+        ["UiLayoutProps", "grow", "number"],
+        ["UiLayoutProps", "shrink", "boolean"],
+        ["UiLayoutProps", "minW", "number"],
+        ["UiLayoutProps", "maxW", "number"],
+        ["UiLayoutProps", "minH", "number"],
+        ["UiLayoutProps", "maxH", "number"],
+        ["UiTextProps", "noWrap", "boolean"],
+        ["UiTextProps", "truncate", "boolean"],
+        ["UiTextProps", "maxLines", "number"],
+    ]
+    for (const [interfaceName, name, type] of expected) {
+        const declared = member(hostSource, interfaceName, name)
+        assert.ok(ts.isPropertySignature(declared))
+        assert.notEqual(declared.questionToken, undefined, `${interfaceName}.${name} is optional`)
+        assert.equal(typeText(declared), type)
+    }
+})
+
 test("every color the renderer draws is a declared contract 1.22 semantic token", () => {
     assertRenderedColorsAreSemantic()
 })
@@ -324,6 +573,65 @@ test("the color guard catches invalid tokens in call arguments and template text
             /unknown semantic token/,
         )
     }
+})
+
+test("layer C AST guard rejects unshrinkable justify-between text", () => {
+    const source = read("gui/render.ts")
+    assert.doesNotThrow(() => assertBetweenRowsAllowShrink(source))
+    const mutated = source.replace(/shrink: true,(\s*)noWrap: true/, "noWrap: true")
+    assert.notEqual(mutated, source, "the mutation must remove a row text shrink")
+    assert.throws(() => assertBetweenRowsAllowShrink(mutated), /justify-between text must shrink/)
+})
+
+test("layer C AST guard rejects wrapped copy without an explicit full width", () => {
+    const source = read("gui/render.ts")
+    assert.doesNotThrow(() => assertWrappedCopySpansCards(source))
+    const mutated = source.replace('w: "full", ', "")
+    assert.notEqual(mutated, source, "the mutation must remove a wrapped text width")
+    assert.throws(() => assertWrappedCopySpansCards(mutated), /wrapped copy must declare w:full/)
+})
+
+test("layer C AST guard rejects header text without shrink and truncate", () => {
+    const source = read("gui/render.ts")
+    assert.doesNotThrow(() => assertHeaderTextTruncates(source))
+    const mutated = source.replace(
+        'size: 16,\n            weight: "bold",\n            color: "text-strong",\n            minW: 0,\n            shrink: true,\n            noWrap: true,\n            truncate: true,',
+        'size: 16,\n            weight: "bold",\n            color: "text-strong",',
+    )
+    assert.notEqual(mutated, source, "the mutation must remove the header containment props")
+    assert.throws(() => assertHeaderTextTruncates(mutated), /header text must shrink/)
+})
+
+test("layer C AST guard rejects progress rows outside cards", () => {
+    const source = read("gui/render.ts")
+    assert.doesNotThrow(() => assertProgressBarsLiveInCards(source))
+    const mutated = source.replace('key: "context-card"', 'key: "context-box"')
+    assert.notEqual(mutated, source, "the mutation must remove the context card key")
+    assert.throws(() => assertProgressBarsLiveInCards(mutated), /progress row|context card/)
+})
+
+test("layer C AST guard requires cards and the panel to contain horizontal overflow", () => {
+    const source = read("gui/render.ts")
+    assert.doesNotThrow(() => assertCardsContainChildren(source))
+    assert.doesNotThrow(() => assertPanelClipsHorizontally(source))
+    const cardMutation = source.replace(
+        'key: "session-stats-card",\n            w: "full",\n            minW: 0,\n            shrink: true,',
+        'key: "session-stats-card",\n            w: "full",',
+    )
+    assert.notEqual(cardMutation, source, "the mutation must remove card containment")
+    assert.throws(
+        () => assertCardsContainChildren(cardMutation),
+        /a card child cannot force overflow/,
+    )
+    const panelMutation = source.replace(
+        'key: "dcp-panel",\n            w: "full",\n            h: "full",\n            minW: 0,\n            shrink: true,',
+        'key: "dcp-panel",\n            w: "full",\n            h: "full",',
+    )
+    assert.notEqual(panelMutation, source, "the mutation must remove panel containment")
+    assert.throws(
+        () => assertPanelClipsHorizontally(panelMutation),
+        /the panel must allow children to shrink/,
+    )
 })
 
 test("switch and collapsible handler payloads match the contract UiEvent fields", () => {
