@@ -73,26 +73,44 @@ The `permissions` entry allows the `compress` tool; adjust it to fit your policy
 
 ### Install into the global plugin directory
 
-After building, copy the package files into a global plugin directory and register that
-directory in your OpenCode V2 `plugins` configuration (see
-[Point OpenCode at the checkout](#point-opencode-at-the-checkout)):
+Build the package and run the local installer. It copies a complete package (`package.json`,
+`dist/`, `gui/`, `README.md`, `LICENSE`), installs the runtime dependencies, writes the
+scoped self-link, and verifies that the `./gui-experimental` export resolves from the
+installed directory:
 
 ```bash
-mkdir -p ~/.config/opencode/plugins/opencode-dcp
-cp package.json README.md LICENSE ~/.config/opencode/plugins/opencode-dcp/
-cp -R dist gui ~/.config/opencode/plugins/opencode-dcp/
-cd ~/.config/opencode/plugins/opencode-dcp
-npm install --omit=dev --legacy-peer-deps
+npm run build
+node scripts/install-local.mjs
 ```
+
+The installer defaults to `~/.config/opencode/plugins/opencode-dcp`
+(`$XDG_CONFIG_HOME/opencode/plugins/opencode-dcp` when `XDG_CONFIG_HOME` is set;
+`OPENCODE_PLUGIN_DIR` or `--target <dir>` overrides it). Register that directory in your
+OpenCode V2 `plugins` configuration (see
+[Point OpenCode at the checkout](#point-opencode-at-the-checkout)).
+
+Keep the installed `package.json` exactly as shipped. OpenCode resolves the experimental
+Desktop GUI as `<package name>/gui-experimental` from the plugin directory, so the installed
+manifest must keep the package name `@mmabdpr/opencode-dcp` and the
+`node_modules/@mmabdpr/opencode-dcp -> ../..` self-link that the installer writes. Renaming the
+installed package to an unscoped name is not a supported fix; a refresh from source overwrites
+`package.json` and the mismatch returns.
 
 The directory should contain `package.json`, `dist/`, `gui/`, `README.md`, `LICENSE`, and
 the installed production dependencies in `node_modules/`. The build externalizes the package's
 runtime dependencies (`zod`, `@opentui/core`, `@opentui/solid`, `solid-js`,
 `@anthropic-ai/tokenizer`, and `@opencode-ai/sdk`), while `jsonc-parser` is bundled into
-the output, so `npm install --omit=dev --legacy-peer-deps` must be run in the directory that
-contains `package.json`. `--omit=dev` installs production dependencies, and `--legacy-peer-deps`
-prevents npm from resolving the host-supplied `@opencode/plugin` peer; do not install
-`@opencode/plugin` manually.
+the output, so the dependency install must run in the directory that contains `package.json`.
+`--omit=dev` installs production dependencies, and `--legacy-peer-deps` prevents npm from
+resolving the host-supplied `@opencode/plugin` peer; do not install `@opencode/plugin`
+manually.
+
+A partial copy, such as `dist/` present but `gui/` not copied yet, cannot load the GUI.
+OpenCode logs `ignoring invalid ./gui-experimental export` with a reason of
+`Cannot find package '@mmabdpr/opencode-dcp'` for that state and keeps the failed resolution
+for the lifetime of the running server. Install the complete package before OpenCode starts,
+and use `node scripts/install-local.mjs --verify-only` to check an existing install without
+changing it.
 
 ### Install from a GitHub release
 
@@ -113,10 +131,19 @@ The tarball stores `package.json`, `dist/`, `gui/`, `README.md`, and `LICENSE` u
 top-level `package/` directory, so `--strip-components=1` places them directly inside the
 plugin directory. For either installation method, add the installed directory's absolute path as a
 `package` entry in your OpenCode V2 `plugins` list (for example
-`/home/you/.config/opencode/plugins/opencode-dcp`).
+`/home/you/.config/opencode/plugins/opencode-dcp`). After extracting a tarball, verify the
+installed package from a checkout of this repository:
 
-Configuration changes apply live; use `/reload` to force a reload, including after
-installing or updating the plugin. Try `/dcp` to open the panel.
+```bash
+node scripts/install-local.mjs --verify-only --target ~/.config/opencode/plugins/opencode-dcp
+```
+
+Adding or updating the plugin directory requires a full OpenCode Desktop restart. Quit
+OpenCode Desktop completely and reopen it: `/reload` restarts the session but not the plugin
+process, and a failed GUI resolution stays cached for the lifetime of that process. After the
+restart, open Settings > Extensions > Plugins for the `DCP` card, or run `/dcp-panel` in a
+session. Configuration option changes inside `dcp.jsonc` still apply live; use `/reload` for
+those. Try `/dcp` to open the TUI panel.
 
 ## Configuration
 
@@ -309,6 +336,15 @@ the `server-rpc` capability and calls the existing DCP `status`, `snapshot`, `ma
 `compress` RPC methods. It makes no server-side changes. It can preview and start a bounded
 out-of-band compression run through `dcp.compress`, but it cannot cancel a run and does not
 subscribe to advisory progress events: the direct RPC response is authoritative.
+
+Desktop resolves the GUI export by package name from the installed plugin directory. The
+installed `package.json` must keep the name `@mmabdpr/opencode-dcp` and export
+`./gui-experimental` as `./gui/plugin.toml`, and `gui/plugin.toml` plus `gui/init.ts` must be
+present; `scripts/install-local.mjs` prepares exactly that shape and verifies it. If the export
+target is missing, Desktop logs `ignoring invalid ./gui-experimental export` with
+`Cannot find package '@mmabdpr/opencode-dcp'` and omits the DCP card, `/dcp-panel`, and the
+side-panel item. The loader caches that failed resolution, so reinstall the complete package,
+quit OpenCode Desktop completely, and reopen it; `/reload` is not enough.
 
 ### Desktop host contract
 
