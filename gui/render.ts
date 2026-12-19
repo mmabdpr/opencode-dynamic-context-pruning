@@ -8,7 +8,7 @@ import type {
     PanelViewModel,
     StatsViewModel,
 } from "./model"
-import { MAX_OOB_TIMEOUT_SECONDS } from "./oob"
+import { MAX_OOB_TIMEOUT_SECONDS, MIN_OOB_TIMEOUT_SECONDS } from "./oob"
 
 export type GuiProps = Record<string, unknown>
 export type GuiNode = unknown
@@ -324,7 +324,7 @@ function renderOobCard(
         ui.field({
             key: "oob-timeout",
             editor: editors.timeout,
-            label: `Timeout in seconds (1–${MAX_OOB_TIMEOUT_SECONDS})`,
+            label: `Timeout in seconds (${MIN_OOB_TIMEOUT_SECONDS}–${MAX_OOB_TIMEOUT_SECONDS})`,
             disabled: oob.inputsDisabled,
             invalid: oob.inputError !== null,
         }),

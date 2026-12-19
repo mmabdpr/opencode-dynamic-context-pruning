@@ -5,6 +5,10 @@ import type { CompressPermission, CompressStopReason } from "./rpc"
 export const DEFAULT_OOB_TIMEOUT_SECONDS = COMPRESS_MAX_TIMEOUT_SECONDS
 /** The host `RpcAsync` request bound is 300 seconds; leave room for the response. */
 export const MAX_OOB_TIMEOUT_SECONDS = COMPRESS_MAX_TIMEOUT_SECONDS
+/** Whole seconds only; one second is the smallest run this panel can request. */
+export const MIN_OOB_TIMEOUT_SECONDS = 1
+/** Shared copy so validation text and the timeout field label cannot drift. */
+export const OOB_TIMEOUT_RANGE_MESSAGE = `Enter a whole number of seconds from ${MIN_OOB_TIMEOUT_SECONDS} to ${MAX_OOB_TIMEOUT_SECONDS}.`
 
 export type OobFailureKind =
     | "permission-denied"
@@ -88,11 +92,11 @@ export function resolveOobTimeout(raw: string): OobTimeoutResolution {
         }
     }
     if (!/^\d+$/.test(trimmed)) {
-        return { ok: false, message: "Enter a whole number of seconds from 1 to 240." }
+        return { ok: false, message: OOB_TIMEOUT_RANGE_MESSAGE }
     }
     const seconds = Number(trimmed)
-    if (seconds < 1 || seconds > MAX_OOB_TIMEOUT_SECONDS) {
-        return { ok: false, message: "Enter a whole number of seconds from 1 to 240." }
+    if (seconds < MIN_OOB_TIMEOUT_SECONDS || seconds > MAX_OOB_TIMEOUT_SECONDS) {
+        return { ok: false, message: OOB_TIMEOUT_RANGE_MESSAGE }
     }
     return { ok: true, seconds, minutes: seconds / 60 }
 }

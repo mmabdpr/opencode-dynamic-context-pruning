@@ -1,9 +1,10 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { createController } from "../gui/controller.ts"
+import { createController, runFailure } from "../gui/controller.ts"
 import type { Activation } from "../gui/controller.ts"
 import { buildManualModel, buildPanelViewModel, VERIFY_FAILED_TEXT } from "../gui/model.ts"
 import type {
+    CompressFailure,
     CompressPlanPayload,
     CompressResultPayload,
     DcpSnapshot,
@@ -13,6 +14,11 @@ import type {
     ServerResponseLike,
 } from "../gui/rpc.ts"
 import { COMPRESS_PLAN_TIMEOUT_MESSAGE, RPC_MESSAGES } from "../gui/rpc.ts"
+import {
+    MAX_OOB_TIMEOUT_SECONDS,
+    MIN_OOB_TIMEOUT_SECONDS,
+    OOB_TIMEOUT_RANGE_MESSAGE,
+} from "../gui/oob.ts"
 
 type Deferred<T> = {
     promise: Promise<T>
@@ -1101,7 +1107,11 @@ test("OOB preview rejects an out-of-range timeout without an RPC", async () => {
     await harness.controller.previewOob()
 
     const state = harness.controller.getState()
-    assert.equal(state.oob.inputError, "Enter a whole number of seconds from 1 to 240.")
+    assert.equal(state.oob.inputError, OOB_TIMEOUT_RANGE_MESSAGE)
+    assert.equal(
+        state.oob.inputError,
+        `Enter a whole number of seconds from ${MIN_OOB_TIMEOUT_SECONDS} to ${MAX_OOB_TIMEOUT_SECONDS}.`,
+    )
     assert.equal(state.oob.preview, null)
     assert.equal(harness.fake.calls.length, callsBefore)
 })
@@ -1312,6 +1322,62 @@ test("OOB run failures before sending report not started; lost responses are unk
         invalid.controller.getState().oob.failure?.message ?? "",
         /will not retry or resubmit/,
     )
+})
+
+test("an unsent invalid run failure maps to not-started instead of unknown outcome", () => {
+    const failure: CompressFailure = {
+        ok: false,
+        kind: "invalid",
+        message: COMPRESS_PLAN_TIMEOUT_MESSAGE,
+        sent: false,
+    }
+
+    const mapped = runFailure(failure)
+
+    assert.deepEqual(mapped, {
+        kind: "not-started",
+        message: `${COMPRESS_PLAN_TIMEOUT_MESSAGE} Compression did not start.`,
+    })
+})
+
+test("a preview receiving a live result clears pending state without reading a plan", async () => {
+    const harness = await readyHarness()
+    const { controller, fake } = harness
+    fake.queue("compress", liveResponse())
+
+    await controller.previewOob()
+
+    const state = controller.getState()
+    assert.equal(state.oob.previewPending, false)
+    assert.equal(state.oob.preview, null)
+    assert.deepEqual(state.oob.previewFailure, {
+        kind: "preview-failed",
+        message: RPC_MESSAGES.invalid,
+    })
+    const body = buildPanelViewModel(state).body
+    assert.ok(body.kind === "data")
+    assert.equal(body.oob.canRequestRun, false)
+    assert.equal(body.oob.canRun, false)
+})
+
+test("a live run receiving a dry result shows an invalid response and never fabricates numbers", async () => {
+    const harness = await previewedHarness()
+    const { controller, fake } = harness
+    controller.requestOobRun()
+    fake.queue("compress", dryRunResponse())
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot())
+
+    await controller.runOob()
+
+    const state = controller.getState()
+    assert.equal(state.oob.runPending, false)
+    assert.equal(state.oob.result, null)
+    assert.deepEqual(state.oob.failure, {
+        kind: "unknown-outcome",
+        message:
+            "Outcome unknown: the response was lost before it arrived. The run may still be active; check the session before trying again. The panel will not retry or resubmit.",
+    })
 })
 
 test("OOB run responses from a replaced session are discarded", async () => {
