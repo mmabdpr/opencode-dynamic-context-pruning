@@ -376,6 +376,12 @@ test("agentless ready panel keeps stats, warns, and disables only agent-gated mu
     assert.equal(byKey(root, "oob-instruction").props.disabled, true)
     assert.equal(byKey(root, "oob-timeout").props.disabled, true)
     assert.equal(byKey(root, "oob-preview").props.disabled, true)
+    assert.equal(byKey(root, "oob-instruction").props.w, "full")
+    assert.equal(byKey(root, "oob-instruction").props.minW, 0)
+    assert.equal(byKey(root, "oob-instruction").props.shrink, true)
+    assert.equal(byKey(root, "oob-timeout").props.w, "full")
+    assert.equal(byKey(root, "oob-timeout").props.minW, 0)
+    assert.equal(byKey(root, "oob-timeout").props.shrink, true)
 })
 
 test("cards, rows, wrapped copy and header text declare containment props", () => {

@@ -421,6 +421,9 @@ function renderOobCard(
     children.push(
         ui.field({
             key: "oob-instruction",
+            w: "full",
+            minW: 0,
+            shrink: true,
             editor: editors.instruction,
             label: "Instruction (optional)",
             placeholder: "Instruction for the compression agent",
@@ -428,6 +431,9 @@ function renderOobCard(
         }),
         ui.field({
             key: "oob-timeout",
+            w: "full",
+            minW: 0,
+            shrink: true,
             editor: editors.timeout,
             label: `Timeout in seconds (${MIN_OOB_TIMEOUT_SECONDS}–${MAX_OOB_TIMEOUT_SECONDS})`,
             disabled: oob.inputsDisabled,
