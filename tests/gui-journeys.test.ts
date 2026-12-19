@@ -170,6 +170,7 @@ test("journey layer A keeps agentless chat switches visible and recovers on refo
 
         harness.server.queueStatus()
         harness.server.queueSnapshot({ context: { ...snapshotFixtureContext(), liveTotal: 2222 } })
+        harness.sessions.getResult = sessionB
         harness.sessions.route(sessionB)
         const action = capture(harness, "chat-switch-no-agent", width, "action", "ses_b", "/work/b")
         assert.equal(action.view.body.kind, "loading")
@@ -234,6 +235,7 @@ test("journey layer A keeps agentless chat switches visible and recovers on refo
             "ses_a",
             "/work/a",
         )
+        await flush()
         assertReadyData(switchedBack, 5555)
         assert.equal(switchedBack.view.agentWarning, null)
         assert.equal(

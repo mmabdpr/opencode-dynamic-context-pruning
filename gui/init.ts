@@ -72,16 +72,52 @@ export function setupWindow(ctx: WindowContext): WindowRuntime {
         syncOobInputs()
         return activated
     }
-    const focus = (props: PanelProps): void => {
-        const session = sessions.Get(props.sessionId) ?? sessions.Routed()
-        void activateSession(session)
+    const sessionFor = (props: PanelProps): Session => {
+        const session = sessions.Get(props.sessionId)
+        if (session !== null) return session
+        // A panel for a known session id must never borrow another session's
+        // state. The id and directory are enough to fetch status and snapshot;
+        // an unknown agent stays a warning until the host session arrives.
+        return {
+            id: props.sessionId,
+            serverId: "local",
+            directory: props.directory,
+            title: "",
+            busy: false,
+            version: 0,
+            messagesVersion: 0,
+            cost: 0,
+        }
     }
+    const focus = (props: PanelProps): void => {
+        void activateSession(sessionFor(props))
+    }
+    let renderedTarget: string | null = null
 
     ctx.AddPanel({
         id: "main",
         title: "DCP",
         description: "Dynamic context pruning stats and controls",
         render(view, props) {
+            const target = `${props.sessionId}\u0000${props.directory}`
+            if (renderedTarget !== null && renderedTarget !== target) {
+                // Switching sessions can leave the side panel mounted without
+                // a focus event; the new props are the only reliable signal.
+                // Only the host's session for this id may be used: borrowing
+                // the routed session would leak another session's agent state.
+                // RoutedChanged usually activates the same target first; do not
+                // fetch it twice when the controller is already on it.
+                const current = controller.getState().target
+                const alreadyActive =
+                    current !== null &&
+                    current.sessionId === props.sessionId &&
+                    current.directory === props.directory
+                if (!alreadyActive) {
+                    const session = sessions.Get(props.sessionId)
+                    if (session !== null) void activateSession(session)
+                }
+            }
+            renderedTarget = target
             const state = controller.getState()
             const version = `dcp:${props.sessionId}:${props.directory}:${props.width}:${state.generation}:${updates.Version()}`
             return view.Memo("dcp-panel", version, () => {
