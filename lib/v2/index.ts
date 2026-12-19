@@ -392,6 +392,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     const logger = new Logger(config.debug, options.logger)
     const logging = resolvePluginLogging(config.debug, options.logging)
     const structuredLog = logging.logger
+    // The state leaf receives the same structured logger through its storage
+    // seam, so load/save/refusal/migration outcomes reach the shared sink.
+    const stateStorage: StorageOptions = { ...options.storage, log: structuredLog }
     const prompts = new PromptStore(
         logger,
         ctx.location.directory,
@@ -465,7 +468,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
     const oobRuntime = createOutOfBandRuntime()
     // Worker writes must save through the plugin's injected adapter and a
     // failed save must surface instead of being swallowed.
-    const oobWriteStorage: StorageOptions = { ...options.storage, throwOnError: true }
+    const oobWriteStorage: StorageOptions = { ...stateStorage, throwOnError: true }
     // The pinned @opencode/plugin 2.0.4 adapter exposes create/get/prompt/
     // wait/context/synthetic/interrupt but no session removal method. Build an
     // explicit adapter for the OOB runner instead of casting ctx.session, and
@@ -722,7 +725,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         deferSave?: (task: () => Promise<void>) => void,
         fence?: CompressionLoadFence,
     ) {
-        const storage = storageOverride ?? options.storage
+        const storage = storageOverride ?? stateStorage
         if (fence) {
             return stageResolved(sessionID, session, entries, agent, storage, fence, deferSave)
         }
@@ -933,7 +936,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
         // A missing file is a genuinely empty state. A failed read or parse
         // must never be published as empty over committed state: report the
         // existing typed no-write outcome and let cleanup skip its save.
-        const persisted = await loadSessionStateResult(sessionID, logger, options.storage)
+        const persisted = await loadSessionStateResult(sessionID, logger, stateStorage)
         if (persisted.kind === "failed") {
             throw new OobPublicationBlockedError("validation-failed")
         }
@@ -1073,7 +1076,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     priorities,
                     kind === "context",
                     saves.defer,
-                    options.storage,
+                    stateStorage,
                 )
                 injectMessageIds(state, config, view.messages, priorities)
                 applyPendingManualTrigger(state, view.messages, logger)
@@ -1119,7 +1122,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             logger,
             config,
             prompts,
-            storage: options.storage,
+            storage: stateStorage,
             activeMessageIds: activeContextIds.get(state.sessionId),
         })
     const oobHost: OutOfBandToolHost = {
@@ -1147,7 +1150,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     sessionID,
                     undefined,
                     false,
-                    options.storage,
+                    stateStorage,
                     createStagedPublicationFence({
                         signal: loadOptions?.signal,
                         assertOwnership: loadOptions?.assertOwnership,
@@ -1344,7 +1347,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                             Date.now() - started,
                         )
                         await saves.settled()
-                        await saveSessionState(state, logger, undefined, options.storage)
+                        await saveSessionState(state, logger, undefined, stateStorage)
                         return result
                     })
                     try {
@@ -1764,7 +1767,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                         },
                                         runOutOfBand,
                                     },
-                                    options.storage,
+                                    stateStorage,
                                 )(
                                     {
                                         command: name,
@@ -1917,7 +1920,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                     sessionID,
                     undefined,
                     true,
-                    options.storage,
+                    stateStorage,
                     createStagedPublicationFence({
                         signal: loadOptions.signal,
                         assertOwnership: loadOptions.assertOwnership,
@@ -1987,7 +1990,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         state.compressPermission !== "deny" &&
                         (!state.isSubAgent || config.experimental.allowSubAgents),
                     context: analyzeContextTokens(state, messages),
-                    stats: await buildStatsReport(state, logger, options.storage),
+                    stats: await buildStatsReport(state, logger, stateStorage),
                 }
             })
             return observeRpcCall(
@@ -2004,7 +2007,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                 const { state } = await load(sessionID, undefined, false, undefined, saves.defer)
                 await saves.settled()
                 state.manualMode = enabled ? "active" : false
-                await saveSessionState(state, logger, undefined, options.storage)
+                await saveSessionState(state, logger, undefined, stateStorage)
                 return {}
             })
             return observeRpcCall(

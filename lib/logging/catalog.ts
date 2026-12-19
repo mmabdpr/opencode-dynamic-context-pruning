@@ -16,6 +16,8 @@ export const DCP_EVENTS = {
     rpcComplete: "dcp.rpc.complete",
     stateLoad: "dcp.state.load",
     stateSave: "dcp.state.save",
+    stateRefused: "dcp.state.refused",
+    stateMigrated: "dcp.state.migrated",
     loggingDropped: "dcp.logging.dropped",
 } as const
 
