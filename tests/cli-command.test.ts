@@ -1278,15 +1278,19 @@ test("CLI logging never changes help, version, JSON, or RPC output and exit code
         ["--json", "ses_1", "--instruction", "top secret"],
         ["--verbose", "ses_1"],
     ]
-    // `elapsedMs` is the only wall-clock field in the CLI output. Both runs
-    // share one injected clock so the result JSON can still be compared
-    // byte-for-byte; without the shared clock a real-clock tick can land
-    // between the two runs and differ by a millisecond.
+    // Both runs read their timing clock from `deps.logging.clock`; sharing this
+    // frozen clock pins every `elapsedMs` value at 0, so the byte-for-byte
+    // comparison below covers deterministic output fields only. Without the
+    // shared clock a real tick could land between the two runs and differ by a
+    // millisecond. Wall-clock formatting is exercised separately by the
+    // formatter test above, not by this parity check.
     const clock = fixedClock()
     const loggingOffConfig = () => config({ logging: { ...config().logging, level: "off" } })
     for (const argv of cases) {
-        // The plain run keeps a logging config in `deps` only to share the
-        // injected clock; its policy is off, so the runtime must never start.
+        // The plain run keeps a logging config in `deps` only for that shared
+        // clock; its policy is off, so the runtime must never start. The
+        // `policies.length` assertion below proves the parity baseline really
+        // ran with no logging runtime rather than trusting the config alone.
         const plainLogging = fakeCliLogging({ clock })
         const plain = makeDeps({
             logging: plainLogging.logging,

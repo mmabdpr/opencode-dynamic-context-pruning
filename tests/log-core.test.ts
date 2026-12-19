@@ -224,6 +224,7 @@ test("count keys come only from the fixed vocabulary", () => {
         parts: 2,
         tools: 3,
         tokens: 4,
+        afterTokens: 7,
         characters: 5,
         dropped: 6,
         secret: 7,
@@ -237,6 +238,7 @@ test("count keys come only from the fixed vocabulary", () => {
         parts: 2,
         tools: 3,
         tokens: 4,
+        afterTokens: 7,
         characters: 5,
         dropped: 6,
     })

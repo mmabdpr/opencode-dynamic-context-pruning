@@ -1083,7 +1083,7 @@ test("two concurrent out-of-band runs for one session yield exactly one active r
     assert.equal(fileSystem.files.size, 0)
 })
 
-test("a stalled prompt is bounded by the wall clock and releases the lock", async () => {
+test("a stalled prompt is bounded by the round deadline timer and releases the lock", async () => {
     const sessionID = "ses_oob_stalled_prompt"
     const state = createSessionState("compact")
     state.sessionId = sessionID
@@ -1144,10 +1144,11 @@ test("a stalled prompt is bounded by the wall clock and releases the lock", asyn
         directory: "/tmp/project",
         instruction: "compress",
         // Freeze the monotonic clock over the pre-round budget checks and put
-        // the absolute deadline inside the first round. The surviving prompt
-        // is bounded only by the round's own deadline timer, so a loaded CI
-        // runner can no longer expire the budget before round 1 starts
-        // (which reported zero rounds and zero prompts).
+        // the absolute deadline inside the first round. Deadline arithmetic
+        // therefore never advances; the surviving prompt is bounded only by
+        // the round's real 20ms deadline timer (timeoutMs). That keeps a loaded
+        // CI runner from expiring the budget before round 1 starts (which
+        // reported zero rounds and zero prompts).
         deadlineAt: 20,
         now: () => 0,
         timeoutMs: 20,
