@@ -1,7 +1,12 @@
+/**
+ * The `dcp.status` payload. Only `enabled` is required: the panel normalizes
+ * absent, empty or wrong-typed version/commit metadata to a stable header
+ * instead of rejecting the whole status.
+ */
 export interface DcpStatus {
     enabled: boolean
-    version: string
-    commit: string
+    version?: unknown
+    commit?: unknown
 }
 
 export interface DcpContext {
@@ -267,14 +272,14 @@ function hasFiniteNumbers(value: Record<string, unknown>, keys: readonly string[
     return keys.every((key) => isFiniteNumber(value[key]))
 }
 
-/** Validate the `dcp.status` payload before the panel reads its header fields. */
+/**
+ * Validate the `dcp.status` payload before the panel reads its header fields.
+ * `version` and `commit` are optional metadata that `statusSecondary` turns
+ * into the stable `DCP`/`vX` render, so their absence or wrong type must not
+ * fail the status fetch itself.
+ */
 export function isDcpStatus(value: unknown): value is DcpStatus {
-    return (
-        isRecord(value) &&
-        typeof value.enabled === "boolean" &&
-        typeof value.version === "string" &&
-        typeof value.commit === "string"
-    )
+    return isRecord(value) && typeof value.enabled === "boolean"
 }
 
 function isDcpAllTimeStats(value: unknown): value is DcpAllTimeStats {

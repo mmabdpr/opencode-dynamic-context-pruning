@@ -1,6 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { rpc } from "../lib/v2/rpc.ts"
+import { statusSecondary } from "../gui/model.ts"
 import {
     compressRequest,
     COMPRESS_ERROR_MESSAGES,
@@ -269,13 +270,6 @@ test("status and snapshot payloads must type every field the model reads", async
     })
     assert.deepEqual(await fetchStatus(wrongEnabled, target), invalid)
 
-    const wrongCommit = fakeServer({
-        ok: true,
-        status: 200,
-        json: { output: { ...statusFixture(), commit: 4187 } },
-    })
-    assert.deepEqual(await fetchStatus(wrongCommit, target), invalid)
-
     const statusWithExtras = { ...statusFixture(), extra: { nested: true } }
     const extraStatus = fakeServer({ ok: true, status: 200, json: { output: statusWithExtras } })
     assert.deepEqual(await fetchStatus(extraStatus, target), {
@@ -314,14 +308,53 @@ test("status and snapshot payloads must type every field the model reads", async
     })
 })
 
-test("isDcpStatus and isDcpSnapshot reject wrong-typed fields and keep valid payloads", () => {
+test("missing or wrong-typed status metadata keeps the stable header fallback", async () => {
+    const versionOnlyPayload = { enabled: true, version: "4.0.0" }
+    const versionOnly = await fetchStatus(
+        fakeServer({ ok: true, status: 200, json: { output: versionOnlyPayload } }),
+        target,
+    )
+    assert.deepEqual(versionOnly, { ok: true, data: versionOnlyPayload })
+    assert.equal(statusSecondary(versionOnly.ok ? versionOnly.data : null), "v4.0.0")
+
+    const barePayload = { enabled: true }
+    const bare = await fetchStatus(
+        fakeServer({ ok: true, status: 200, json: { output: barePayload } }),
+        target,
+    )
+    assert.deepEqual(bare, { ok: true, data: barePayload })
+    assert.equal(statusSecondary(bare.ok ? bare.data : null), "DCP")
+
+    for (const commit of [null, "", 4187]) {
+        const payload = { enabled: true, version: "4.0.0", commit }
+        const result = await fetchStatus(
+            fakeServer({ ok: true, status: 200, json: { output: payload } }),
+            target,
+        )
+        assert.deepEqual(result, { ok: true, data: payload })
+        assert.equal(statusSecondary(result.ok ? result.data : null), "v4.0.0")
+    }
+
+    for (const version of [null, "", 4]) {
+        const payload = { enabled: true, version, commit: "4f87ac8" }
+        const result = await fetchStatus(
+            fakeServer({ ok: true, status: 200, json: { output: payload } }),
+            target,
+        )
+        assert.deepEqual(result, { ok: true, data: payload })
+        assert.equal(statusSecondary(result.ok ? result.data : null), "DCP")
+    }
+})
+
+test("isDcpStatus requires enabled while isDcpSnapshot rejects wrong-typed fields", () => {
     assert.equal(isDcpStatus(statusFixture()), true)
     assert.equal(isDcpStatus({ ...statusFixture(), extra: true }), true)
     assert.equal(isDcpStatus(null), false)
     assert.equal(isDcpStatus({ version: "4.0.0", commit: "4f87ac8" }), false)
     assert.equal(isDcpStatus({ ...statusFixture(), enabled: "yes" }), false)
-    assert.equal(isDcpStatus({ ...statusFixture(), version: 4 }), false)
-    assert.equal(isDcpStatus({ ...statusFixture(), commit: null }), false)
+    assert.equal(isDcpStatus({ enabled: true }), true)
+    assert.equal(isDcpStatus({ ...statusFixture(), version: 4 }), true)
+    assert.equal(isDcpStatus({ ...statusFixture(), commit: null }), true)
 
     const snapshot = snapshotFixture()
     assert.equal(isDcpSnapshot(snapshot), true)
