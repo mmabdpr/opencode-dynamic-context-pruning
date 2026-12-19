@@ -450,6 +450,14 @@ test("loadCliConfig parses JSONC from the global config", async () => {
         debug: true,
         compress: { permission: "deny" },
         manualMode: { enabled: true },
+        logging: {
+            level: null,
+            dir: null,
+            retentionDays: 7,
+            maxFileMB: 8,
+            maxTotalMB: 128,
+            queueMB: 4,
+        },
     })
 })
 

@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "fs
 import { join, dirname } from "path"
 import { homedir } from "os"
 import { parse } from "jsonc-parser"
+import { isLogLevel, type LogLevel } from "./logging/levels"
 
 export interface ConfigToastInput {
     body: { title: string; message: string; variant: "warning"; duration: number }
@@ -109,6 +110,40 @@ export interface ExperimentalConfig {
     customPrompts: boolean
 }
 
+/**
+ * Structured logging policy. `level: null` means "not configured", which lets
+ * the legacy `debug` flag and then the built-in `warn` default apply. The
+ * resolver in `resolveLoggingConfig` is the only place that turns this into an
+ * effective level, so no consumer has to re-implement the precedence.
+ */
+export interface LoggingConfig {
+    level: LogLevel | null
+    dir: string | null
+    retentionDays: number
+    maxFileMB: number
+    maxTotalMB: number
+    queueMB: number
+}
+
+/** Effective logging policy after config, legacy debug, and environment. */
+export interface ResolvedLoggingConfig {
+    level: LogLevel
+    dir: string | null
+    retentionDays: number
+    maxFileMB: number
+    maxTotalMB: number
+    queueMB: number
+}
+
+export const DEFAULT_LOGGING_CONFIG: LoggingConfig = {
+    level: null,
+    dir: null,
+    retentionDays: 7,
+    maxFileMB: 8,
+    maxTotalMB: 128,
+    queueMB: 4,
+}
+
 export interface PluginConfig {
     enabled: boolean
     autoUpdate: boolean
@@ -121,6 +156,8 @@ export interface PluginConfig {
     experimental: ExperimentalConfig
     protectedFilePatterns: string[]
     compress: CompressConfig
+    /** Optional for older config literals; `getConfig` always supplies it. */
+    logging?: LoggingConfig
     strategies: {
         deduplication: Deduplication
         purgeErrors: PurgeErrors
@@ -159,6 +196,13 @@ export const VALID_CONFIG_KEYS = new Set([
     "experimental.allowSubAgents",
     "experimental.customPrompts",
     "protectedFilePatterns",
+    "logging",
+    "logging.level",
+    "logging.dir",
+    "logging.retentionDays",
+    "logging.maxFileMB",
+    "logging.maxTotalMB",
+    "logging.queueMB",
     "commands",
     "commands.enabled",
     "commands.protectedTools",
@@ -224,6 +268,10 @@ interface ValidationError {
     actual: string
 }
 
+function isPositiveConfigNumber(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value) && value > 0
+}
+
 export function validateConfigTypes(config: Record<string, any>): ValidationError[] {
     const errors: ValidationError[] = []
 
@@ -237,6 +285,45 @@ export function validateConfigTypes(config: Record<string, any>): ValidationErro
 
     if (config.debug !== undefined && typeof config.debug !== "boolean") {
         errors.push({ key: "debug", expected: "boolean", actual: typeof config.debug })
+    }
+
+    const logging = config.logging
+    if (logging !== undefined) {
+        if (typeof logging !== "object" || logging === null || Array.isArray(logging)) {
+            errors.push({
+                key: "logging",
+                expected: "object",
+                actual: typeof logging,
+            })
+        } else {
+            if (logging.level !== undefined && !isLogLevel(logging.level)) {
+                errors.push({
+                    key: "logging.level",
+                    expected: '"error" | "warn" | "info" | "debug" | "off"',
+                    actual: JSON.stringify(logging.level),
+                })
+            }
+            if (
+                logging.dir !== undefined &&
+                logging.dir !== null &&
+                typeof logging.dir !== "string"
+            ) {
+                errors.push({
+                    key: "logging.dir",
+                    expected: "string | null",
+                    actual: typeof logging.dir,
+                })
+            }
+            for (const key of ["retentionDays", "maxFileMB", "maxTotalMB", "queueMB"] as const) {
+                if (logging[key] !== undefined && !isPositiveConfigNumber(logging[key])) {
+                    errors.push({
+                        key: `logging.${key}`,
+                        expected: "positive number",
+                        actual: JSON.stringify(logging[key]),
+                    })
+                }
+            }
+        }
     }
 
     if (config.pruneNotification !== undefined) {
@@ -758,7 +845,10 @@ function showConfigWarnings(
     }, 7000)
 }
 
-const defaultConfig: PluginConfig = {
+/** Config produced by the loader: the optional logging section is always set. */
+type ConcretePluginConfig = PluginConfig & { logging: LoggingConfig }
+
+const defaultConfig: ConcretePluginConfig = {
     enabled: true,
     autoUpdate: true,
     debug: false,
@@ -781,6 +871,7 @@ const defaultConfig: PluginConfig = {
         customPrompts: false,
     },
     protectedFilePatterns: [],
+    logging: { ...DEFAULT_LOGGING_CONFIG },
     compress: {
         mode: "range",
         permission: "allow",
@@ -1017,7 +1108,47 @@ function mergeExperimental(
     }
 }
 
-function deepCloneConfig(config: PluginConfig): PluginConfig {
+function mergeLogging(base: LoggingConfig, override?: Partial<LoggingConfig>): LoggingConfig {
+    if (!override) return base
+
+    return {
+        level: override.level !== undefined ? override.level : base.level,
+        dir: override.dir !== undefined ? override.dir : base.dir,
+        retentionDays: override.retentionDays ?? base.retentionDays,
+        maxFileMB: override.maxFileMB ?? base.maxFileMB,
+        maxTotalMB: override.maxTotalMB ?? base.maxTotalMB,
+        queueMB: override.queueMB ?? base.queueMB,
+    }
+}
+
+/**
+ * Resolve the effective logging policy:
+ * DCP_LOG_LEVEL > configured `logging.level` (any merged layer) >
+ * legacy `debug: true` > `warn`. `DCP_LOG_DIR` overrides the configured
+ * directory. Invalid environment values fall through instead of failing.
+ */
+export function resolveLoggingConfig(
+    config: Pick<PluginConfig, "debug" | "logging">,
+    env: Record<string, string | undefined> = {},
+): ResolvedLoggingConfig {
+    const envLevel = env.DCP_LOG_LEVEL?.trim()
+    const level: LogLevel = isLogLevel(envLevel)
+        ? envLevel
+        : (config.logging?.level ?? (config.debug ? "debug" : "warn"))
+    const envDir = env.DCP_LOG_DIR?.trim()
+    const configDir = config.logging?.dir?.trim()
+    const logging = config.logging ?? DEFAULT_LOGGING_CONFIG
+    return {
+        level,
+        dir: envDir || configDir || null,
+        retentionDays: logging.retentionDays,
+        maxFileMB: logging.maxFileMB,
+        maxTotalMB: logging.maxTotalMB,
+        queueMB: logging.queueMB,
+    }
+}
+
+function deepCloneConfig(config: ConcretePluginConfig): ConcretePluginConfig {
     return {
         ...config,
         commands: {
@@ -1031,6 +1162,7 @@ function deepCloneConfig(config: PluginConfig): PluginConfig {
         turnProtection: { ...config.turnProtection },
         experimental: { ...config.experimental },
         protectedFilePatterns: [...config.protectedFilePatterns],
+        logging: { ...config.logging },
         compress: {
             ...config.compress,
             modelMaxLimits: { ...config.compress.modelMaxLimits },
@@ -1050,7 +1182,7 @@ function deepCloneConfig(config: PluginConfig): PluginConfig {
     }
 }
 
-function mergeLayer(config: PluginConfig, data: Record<string, any>): PluginConfig {
+function mergeLayer(config: ConcretePluginConfig, data: Record<string, any>): ConcretePluginConfig {
     return {
         enabled: data.enabled ?? config.enabled,
         autoUpdate: data.autoUpdate ?? config.autoUpdate,
@@ -1067,6 +1199,7 @@ function mergeLayer(config: PluginConfig, data: Record<string, any>): PluginConf
         protectedFilePatterns: [
             ...new Set([...config.protectedFilePatterns, ...(data.protectedFilePatterns ?? [])]),
         ],
+        logging: mergeLogging(config.logging, data.logging as Partial<LoggingConfig>),
         compress: mergeCompress(config.compress, data.compress as CompressOverride),
         strategies: mergeStrategies(config.strategies, data.strategies as any),
     }

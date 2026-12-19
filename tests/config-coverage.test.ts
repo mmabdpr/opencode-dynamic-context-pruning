@@ -5,11 +5,13 @@ import { join } from "node:path"
 import test from "node:test"
 import { parse as parseJsonc } from "jsonc-parser"
 import {
+    DEFAULT_LOGGING_CONFIG,
     type ConfigContext,
     type ConfigOptions,
     getConfig,
     getInvalidConfigKeys,
     resolveConfigOptions,
+    resolveLoggingConfig,
     validateConfigTypes,
 } from "../lib/config"
 
@@ -790,4 +792,167 @@ test("resolveConfigOptions falls back to the production dependencies", () => {
     assert.equal(deps.mkdir, mkdirSync)
     assert.equal(deps.schedule, setTimeout)
     assert.equal(typeof deps.parseJson, "function")
+})
+
+test("logging config accepts every documented field and nested key", () => {
+    assert.deepEqual(
+        getInvalidConfigKeys({
+            logging: {
+                level: "debug",
+                dir: "/var/log/dcp",
+                retentionDays: 7,
+                maxFileMB: 8,
+                maxTotalMB: 128,
+                queueMB: 4,
+            },
+        }),
+        [],
+    )
+    assert.deepEqual(
+        validateConfigTypes({
+            logging: {
+                level: "off",
+                dir: null,
+                retentionDays: 1,
+                maxFileMB: 0.5,
+                maxTotalMB: 2,
+                queueMB: 1,
+            },
+        }),
+        [],
+    )
+    assert.deepEqual(validateConfigTypes({ logging: {} }), [])
+})
+
+test("invalid logging values report a type error per field", () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+        [{ logging: 1 }, "logging"],
+        [{ logging: null }, "logging"],
+        [{ logging: [] }, "logging"],
+        [{ logging: { level: "verbose" } }, "logging.level"],
+        [{ logging: { level: null } }, "logging.level"],
+        [{ logging: { dir: 42 } }, "logging.dir"],
+        [{ logging: { retentionDays: 0 } }, "logging.retentionDays"],
+        [{ logging: { retentionDays: "7" } }, "logging.retentionDays"],
+        [{ logging: { maxFileMB: -1 } }, "logging.maxFileMB"],
+        [{ logging: { maxTotalMB: Number.NaN } }, "logging.maxTotalMB"],
+        [{ logging: { queueMB: Number.POSITIVE_INFINITY } }, "logging.queueMB"],
+    ]
+    for (const [config, key] of cases) {
+        expectTypeError(config, key)
+    }
+})
+
+test("getConfig merges logging fields across layers without touching debug semantics", () => {
+    const state = createState({
+        env: { XDG_CONFIG_HOME: "/xdg", OPENCODE_CONFIG_DIR: "/cfg" },
+        files: {
+            "/xdg/opencode/dcp.jsonc": JSON.stringify({
+                debug: true,
+                logging: { level: "info", dir: "/global-logs", retentionDays: 3, maxFileMB: 2 },
+            }),
+            "/cfg/dcp.json": JSON.stringify({
+                logging: { maxFileMB: 16, maxTotalMB: 64 },
+            }),
+            "/repo/.opencode/dcp.jsonc": JSON.stringify({
+                logging: { level: "error", queueMB: 2 },
+            }),
+        },
+        dirs: ["/repo/.opencode"],
+    })
+
+    const config = getConfig(buildContext(state, "/repo"), buildOptions(state))
+
+    assert.equal(config.debug, true)
+    assert.deepEqual(config.logging, {
+        level: "error",
+        dir: "/global-logs",
+        retentionDays: 3,
+        maxFileMB: 16,
+        maxTotalMB: 64,
+        queueMB: 2,
+    })
+})
+
+test("getConfig always supplies the default logging section", () => {
+    const state = createState()
+    const config = getConfig(buildContext(state), buildOptions(state))
+    assert.deepEqual(config.logging, DEFAULT_LOGGING_CONFIG)
+})
+
+test("resolveLoggingConfig applies env > logging.level > legacy debug > warn", () => {
+    const configured = { ...DEFAULT_LOGGING_CONFIG, level: "info" as const }
+
+    assert.equal(
+        resolveLoggingConfig({ debug: false, logging: { ...DEFAULT_LOGGING_CONFIG } }).level,
+        "warn",
+    )
+    assert.equal(
+        resolveLoggingConfig({ debug: true, logging: { ...DEFAULT_LOGGING_CONFIG } }).level,
+        "debug",
+    )
+    assert.equal(resolveLoggingConfig({ debug: true, logging: configured }).level, "info")
+    assert.equal(
+        resolveLoggingConfig({ debug: false, logging: configured }, { DCP_LOG_LEVEL: "off" }).level,
+        "off",
+    )
+    assert.equal(
+        resolveLoggingConfig({ debug: false, logging: configured }, { DCP_LOG_LEVEL: " verbose " })
+            .level,
+        "info",
+    )
+    assert.equal(
+        resolveLoggingConfig(
+            { debug: true, logging: { ...DEFAULT_LOGGING_CONFIG } },
+            { DCP_LOG_LEVEL: "   " },
+        ).level,
+        "debug",
+    )
+    // The logging section is optional for older config literals.
+    assert.equal(resolveLoggingConfig({ debug: false }).level, "warn")
+    assert.equal(resolveLoggingConfig({ debug: true }).level, "debug")
+})
+
+test("resolveLoggingConfig picks the environment directory over config", () => {
+    const configured = { ...DEFAULT_LOGGING_CONFIG, dir: "/cfg-logs" }
+
+    assert.equal(
+        resolveLoggingConfig({ debug: false, logging: configured }, { DCP_LOG_DIR: " /env-logs " })
+            .dir,
+        "/env-logs",
+    )
+    assert.equal(
+        resolveLoggingConfig({ debug: false, logging: configured }, { DCP_LOG_DIR: "   " }).dir,
+        "/cfg-logs",
+    )
+    assert.equal(
+        resolveLoggingConfig({
+            debug: false,
+            logging: { ...DEFAULT_LOGGING_CONFIG, dir: "   " },
+        }).dir,
+        null,
+    )
+    assert.equal(resolveLoggingConfig({ debug: false }).dir, null)
+})
+
+test("resolveLoggingConfig passes retention and size limits through", () => {
+    const resolved = resolveLoggingConfig({
+        debug: false,
+        logging: {
+            level: "debug",
+            dir: null,
+            retentionDays: 1,
+            maxFileMB: 2,
+            maxTotalMB: 3,
+            queueMB: 4,
+        },
+    })
+    assert.deepEqual(resolved, {
+        level: "debug",
+        dir: null,
+        retentionDays: 1,
+        maxFileMB: 2,
+        maxTotalMB: 3,
+        queueMB: 4,
+    })
 })
