@@ -13,9 +13,10 @@
  *
  * This script copies the complete package into the plugin directory, installs
  * the runtime dependencies, writes the scoped self-link
- * `node_modules/@scope/name -> ../..` for resolvers that do not self-reference,
- * and verifies that `<name>/gui-experimental` resolves to the installed
- * `gui/plugin.toml`. It never renames the package.
+ * `node_modules/@scope/name -> ../..`, checks that the link points at the
+ * package root, and verifies that `<name>/gui-experimental` resolves to the
+ * installed `gui/plugin.toml`. It never renames the package and refuses to
+ * install over the source checkout.
  *
  * Usage:
  *   node scripts/install-local.mjs [--source <repo>] [--target <dir>] [--no-deps]
@@ -53,6 +54,20 @@ const REPLACED_DIRECTORIES = ["dist", "gui"]
 
 const modulePath = fileURLToPath(import.meta.url)
 const repoRoot = path.dirname(path.dirname(modulePath))
+
+/** Default filesystem adapter. Tests may inject a recording or in-memory one. */
+const nodeFs = Object.freeze({
+    cpSync,
+    existsSync,
+    lstatSync,
+    mkdirSync,
+    readFileSync,
+    readlinkSync,
+    realpathSync,
+    rmSync,
+    symlinkSync,
+    unlinkSync,
+})
 
 /**
  * Relative target for a package self-link inside `<install>/node_modules`.
@@ -97,7 +112,7 @@ export function readPackageManifest(directory, readFile = readFileSync) {
  * complete install. The GUI target is checked explicitly: a build that omits
  * `gui/plugin.toml` is the exact shape that breaks Desktop resolution.
  */
-export function assertInstallSource(sourceDir, exists = existsSync) {
+export function assertInstallSource(sourceDir, exists = existsSync, readFile = readFileSync) {
     for (const relativePath of [...LOCAL_INSTALL_FILES, GUI_MANIFEST_PATH, GUI_ENTRY_PATH]) {
         if (!exists(path.join(sourceDir, relativePath))) {
             throw new Error(
@@ -105,7 +120,7 @@ export function assertInstallSource(sourceDir, exists = existsSync) {
             )
         }
     }
-    const { manifest } = readPackageManifest(sourceDir)
+    const { manifest } = readPackageManifest(sourceDir, readFile)
     return manifest
 }
 
@@ -144,6 +159,39 @@ export function ensureSelfLink({
 }
 
 /**
+ * Require the installed `node_modules/<name> -> selfLinkTarget(name)` link to
+ * exist and point at the package root. Resolution through `createRequire` can
+ * fall back to package self-reference and succeed even when that link is
+ * missing or wrong, so the link itself has to be verified.
+ */
+export function assertSelfLink({
+    directory,
+    packageName,
+    lstat = lstatSync,
+    readlink = readlinkSync,
+}) {
+    const linkPath = path.join(directory, "node_modules", ...packageName.split("/"))
+    const target = selfLinkTarget(packageName)
+    const stats = lstat(linkPath, { throwIfNoEntry: false })
+    if (!stats) {
+        throw new Error(
+            `installed package is missing the self-link ${linkPath} -> ${target}; run node scripts/install-local.mjs instead of copying files`,
+        )
+    }
+    if (!stats.isSymbolicLink()) {
+        throw new Error(
+            `${linkPath} exists but is not a symlink; remove it and run node scripts/install-local.mjs`,
+        )
+    }
+    const actual = readlink(linkPath)
+    if (actual !== target) {
+        throw new Error(
+            `${linkPath} points at ${actual}, expected ${target}; the package self-reference can resolve without the link, so a wrong link is not a valid install`,
+        )
+    }
+}
+
+/**
  * Resolve the GUI export from the installed directory exactly as the host
  * does, then confirm the manifest stays inside the installed package.
  *
@@ -153,6 +201,8 @@ export function ensureSelfLink({
  *   resolve?: (specifier: string) => string,
  *   readFile?: (filePath: string, encoding: "utf8") => string,
  *   realpath?: (value: string) => string,
+ *   lstat?: (value: string, options: { throwIfNoEntry: boolean }) => import("node:fs").Stats | undefined,
+ *   readlink?: (value: string) => string,
  * }} options
  */
 export function verifyLocalInstall({
@@ -161,6 +211,8 @@ export function verifyLocalInstall({
     resolve = undefined,
     readFile = readFileSync,
     realpath = realpathSync,
+    lstat = lstatSync,
+    readlink = readlinkSync,
 }) {
     const { manifest } = readPackageManifest(directory, readFile)
     if (expectedName !== undefined && manifest.name !== expectedName) {
@@ -168,6 +220,7 @@ export function verifyLocalInstall({
             `installed package name is ${manifest.name}, expected ${expectedName}; reinstall from the source package instead of renaming package.json`,
         )
     }
+    assertSelfLink({ directory, packageName: manifest.name, lstat, readlink })
     const resolver = resolve ?? createRequire(path.join(directory, "package.json")).resolve
     let resolved
     try {
@@ -192,6 +245,58 @@ export function verifyLocalInstall({
 }
 
 /**
+ * Resolve a path for comparison even when the leaf does not exist yet: resolve
+ * the nearest existing ancestor through `realpath` and append the rest. This
+ * keeps `/var` vs `/private/var` and symlinked parents comparable on macOS.
+ */
+function resolveComparablePath(value, realpath) {
+    let current = path.resolve(value)
+    const remainder = []
+    while (true) {
+        try {
+            return path.join(realpath(current), ...remainder.reverse())
+        } catch {
+            const parent = path.dirname(current)
+            if (parent === current) {
+                return path.resolve(value)
+            }
+            remainder.push(path.basename(current))
+            current = parent
+        }
+    }
+}
+
+function isPathWithin(parent, candidate) {
+    const relative = path.relative(parent, candidate)
+    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
+}
+
+/**
+ * Reject a target that is the source itself, inside the source, or a parent of
+ * the source. The installer replaces `dist` and `gui` in the target before it
+ * verifies the copy, so touching the checkout's own build would destroy it.
+ */
+export function assertDistinctInstallTargets({ sourceDir, targetDir, realpath = realpathSync }) {
+    const source = resolveComparablePath(sourceDir, realpath)
+    const target = resolveComparablePath(targetDir, realpath)
+    if (source === target) {
+        throw new Error(
+            `install source and target are the same directory (${source}); point --target at a separate plugin directory`,
+        )
+    }
+    if (isPathWithin(source, target)) {
+        throw new Error(
+            `install target ${target} is inside the source package ${source}; point --target at a separate plugin directory`,
+        )
+    }
+    if (isPathWithin(target, source)) {
+        throw new Error(
+            `install target ${target} contains the source package ${source}; point --target at a separate plugin directory`,
+        )
+    }
+}
+
+/**
  * Copy the complete package, install runtime dependencies, and verify the GUI
  * export. The target never has to be edited by hand.
  */
@@ -201,14 +306,16 @@ export function installLocal({
     installDependencies = true,
     exec = execFileSync,
     log = console.log,
+    fs = nodeFs,
 }) {
-    const sourceManifest = assertInstallSource(sourceDir)
-    mkdirSync(targetDir, { recursive: true })
+    assertDistinctInstallTargets({ sourceDir, targetDir, realpath: fs.realpathSync })
+    const sourceManifest = assertInstallSource(sourceDir, fs.existsSync, fs.readFileSync)
+    fs.mkdirSync(targetDir, { recursive: true })
     for (const relativePath of REPLACED_DIRECTORIES) {
-        rmSync(path.join(targetDir, relativePath), { recursive: true, force: true })
+        fs.rmSync(path.join(targetDir, relativePath), { recursive: true, force: true })
     }
     for (const relativePath of LOCAL_INSTALL_FILES) {
-        cpSync(path.join(sourceDir, relativePath), path.join(targetDir, relativePath), {
+        fs.cpSync(path.join(sourceDir, relativePath), path.join(targetDir, relativePath), {
             recursive: true,
         })
     }
@@ -218,8 +325,23 @@ export function installLocal({
             stdio: "inherit",
         })
     }
-    ensureSelfLink({ directory: targetDir, packageName: sourceManifest.name })
-    const verified = verifyLocalInstall({ directory: targetDir, expectedName: sourceManifest.name })
+    ensureSelfLink({
+        directory: targetDir,
+        packageName: sourceManifest.name,
+        mkdir: fs.mkdirSync,
+        symlink: fs.symlinkSync,
+        lstat: fs.lstatSync,
+        unlink: fs.unlinkSync,
+        readlink: fs.readlinkSync,
+    })
+    const verified = verifyLocalInstall({
+        directory: targetDir,
+        expectedName: sourceManifest.name,
+        readFile: fs.readFileSync,
+        realpath: fs.realpathSync,
+        lstat: fs.lstatSync,
+        readlink: fs.readlinkSync,
+    })
     log(`installed ${verified.packageName} into ${targetDir}`)
     log(`verified ${verified.packageName}/gui-experimental -> ${verified.manifestPath}`)
     log("Quit OpenCode Desktop completely and reopen it; /reload is not enough after an install.")
@@ -272,23 +394,32 @@ export function isEntryPoint(argv1, moduleUrl = import.meta.url) {
     return path.resolve(argv1) === path.resolve(fileURLToPath(moduleUrl))
 }
 
-function runCli() {
-    const options = parseArgs(process.argv.slice(2))
+/**
+ * CLI entry point. Dependencies are injectable so the verify-only path can be
+ * tested without a real install.
+ */
+export function runCli(argv, deps = {}) {
+    const parse = deps.parseArgs ?? parseArgs
+    const readManifest = deps.readPackageManifest ?? readPackageManifest
+    const verify = deps.verifyLocalInstall ?? verifyLocalInstall
+    const install = deps.installLocal ?? installLocal
+    const log = deps.log ?? console.log
+    const options = parse(argv)
     if (options.verifyOnly) {
-        const { manifest } = readPackageManifest(options.sourceDir)
-        const verified = verifyLocalInstall({
+        const { manifest } = readManifest(options.sourceDir)
+        const verified = verify({
             directory: options.targetDir,
             expectedName: manifest.name,
         })
-        console.log(`verified ${verified.packageName}/gui-experimental -> ${verified.manifestPath}`)
-        return
+        log(`verified ${verified.packageName}/gui-experimental -> ${verified.manifestPath}`)
+        return verified
     }
-    installLocal(options)
+    return install(options)
 }
 
 if (isEntryPoint(process.argv[1])) {
     try {
-        runCli()
+        runCli(process.argv.slice(2))
     } catch (error) {
         console.error(`local install failed: ${error instanceof Error ? error.message : error}`)
         process.exitCode = 1
