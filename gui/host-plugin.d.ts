@@ -178,6 +178,14 @@ declare global {
         Version(): number
     }
 
+    /** A text editor owned by the host and bound to a `ui.field` (from `ctx.CreateEditor`). */
+    interface Editor {
+        /** The field's text. */
+        Text(): string
+        /** Fires with the new text after each edit. */
+        readonly Changed: Signal<[string]>
+    }
+
     /** A contribution a plugin added. The host withdraws it when the half goes away. */
     interface Contribution {
         Withdraw(): void
@@ -274,6 +282,18 @@ declare global {
         disabled?: boolean
         /** Runs with the new state in `event.checked`. */
         onChange?: UiHandler
+    }
+
+    /** `ui.field` props: the app's own text field bound to a host editor. */
+    interface UiFieldProps extends UiLayoutProps {
+        /** The field's content, from `ctx.CreateEditor`. */
+        editor: Editor
+        /** Shows while the field is empty. */
+        placeholder?: string
+        /** Takes no typing. */
+        disabled?: boolean
+        /** Drawn as invalid. */
+        invalid?: boolean
     }
 
     /** `ui.badge` props: Desktop's compact badge. */
@@ -468,6 +488,8 @@ declare global {
     /** What a `plugin.defineWindow` setup receives. */
     interface WindowContext {
         CreateSignal<T extends unknown[] = []>(): ScriptSignal<T>
+        /** A text editor to bind to a `ui.field`. */
+        CreateEditor(initial?: string): Editor
         GetService(name: "Sessions"): SessionsService
         GetService(name: "Server"): ServerService
         GetService(name: "Layout"): LayoutService

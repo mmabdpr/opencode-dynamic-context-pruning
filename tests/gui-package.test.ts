@@ -145,7 +145,7 @@ test("tests never import host GUI modules at runtime", () => {
     assert.ok(read("tests/gui-init.test.ts").includes("registerHooks"))
 })
 
-test("GUI runtime avoids polling timers, server writes, DCP aliases and OOB scope", () => {
+test("GUI runtime avoids polling timers, server writes, host compaction and DCP aliases", () => {
     for (const file of runtimeGuiFiles()) {
         const source = read(file)
         assert.equal(
@@ -156,7 +156,7 @@ test("GUI runtime avoids polling timers, server writes, DCP aliases and OOB scop
         assert.equal(/\bTogglePanel\b/.test(source), false, file)
         assert.equal(/server-write/.test(source), false, file)
         assert.equal(/["']\/dcp["']/.test(source), false, file)
-        assert.equal(/["']compress["']/.test(source), false, file)
+        assert.equal(/["']compact["']/.test(source), false, file)
     }
     const init = read("gui/init.ts")
     assert.ok(init.includes('slash: { name: "dcp-panel" }'))
@@ -201,6 +201,12 @@ test("README documents Desktop GUI loading, capabilities and panel behavior", ()
         "Last updated",
         "Pauses automatic compression nudges for this session. Other automatic pruning may still run.",
         "marked stale",
+        "Compress out of band",
+        "Outcome unknown",
+        "1 to 240",
+        "300 seconds",
+        "explicit Confirm run",
+        "host's own session compact",
     ]) {
         assert.ok(flattened.includes(expected), `README missing ${expected}`)
     }

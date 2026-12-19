@@ -1,5 +1,23 @@
 import { RPC_MESSAGES } from "./rpc"
-import type { DcpContext, DcpSnapshot, DcpStatus, GuiTarget, RpcFailureKind } from "./rpc"
+import type {
+    CompressPermission,
+    DcpContext,
+    DcpSnapshot,
+    DcpStatus,
+    GuiTarget,
+    RpcFailureKind,
+} from "./rpc"
+import {
+    canPreviewOob,
+    canRequestOobRun,
+    canRunOob,
+    createOobState,
+    OOB_STOP_TEXT,
+    oobBlockedReason,
+    oobFailureTone,
+    oobStopTone,
+} from "./oob"
+import type { OobFailure, OobFailureKind, OobGate, OobState } from "./oob"
 
 export type PanelPhase =
     | "idle"
@@ -32,6 +50,7 @@ export interface PanelState {
     pendingTrailing: boolean
     manualPending: boolean
     manualFailure: ManualFailure | null
+    oob: OobState
     allTimeOpen: boolean
     agentMissing: boolean
     generation: number
@@ -71,6 +90,7 @@ export function createInitialState(generation = 0): PanelState {
         pendingTrailing: false,
         manualPending: false,
         manualFailure: null,
+        oob: createOobState(),
         allTimeOpen: false,
         agentMissing: false,
         generation,
@@ -365,6 +385,134 @@ export function buildManualModel(state: PanelState, snapshot: DcpSnapshot): Manu
     }
 }
 
+export interface OobFailureViewModel {
+    kind: OobFailureKind
+    message: string
+    tone: "warning" | "danger"
+}
+
+export interface OobPreviewViewModel {
+    instruction: string
+    timeout: string
+    permission: CompressPermission
+    permissionText: string
+    before: string
+}
+
+export interface OobResultViewModel {
+    stopText: string
+    tone: "success" | "warning" | "danger"
+    before: string
+    after: string
+    delta: string
+    rounds: string | null
+    chunks: string | null
+}
+
+export interface OobViewModel {
+    blockedText: string | null
+    inputsDisabled: boolean
+    inputError: string | null
+    canPreview: boolean
+    previewPending: boolean
+    preview: OobPreviewViewModel | null
+    previewFailure: OobFailureViewModel | null
+    canRequestRun: boolean
+    confirmPending: boolean
+    canRun: boolean
+    runPending: boolean
+    failure: OobFailureViewModel | null
+    result: OobResultViewModel | null
+}
+
+export function oobGateFor(state: PanelState): OobGate {
+    return {
+        ready: state.phase === "ready",
+        hasTarget: state.target !== null,
+        hasSnapshot: state.snapshot !== null,
+        agentMissing: state.agentMissing,
+        refreshing: state.refreshing,
+        stale: state.stale,
+        canCompress: state.snapshot?.canCompress === true,
+        blockedReason: state.snapshot?.blockedReason ?? null,
+    }
+}
+
+function oobPermissionText(permission: CompressPermission): string {
+    if (permission === "allow") {
+        return "Permission: allow — this panel can start a run after confirmation."
+    }
+    if (permission === "ask") {
+        return 'Permission: ask — out-of-band runs need "allow"; this panel will not prompt or override it.'
+    }
+    return "Permission: deny — out-of-band runs cannot start for this session."
+}
+
+function oobFailureViewModel(failure: OobFailure | null): OobFailureViewModel | null {
+    if (failure === null) {
+        return null
+    }
+    return {
+        kind: failure.kind,
+        message: failure.message,
+        tone: oobFailureTone(failure.kind),
+    }
+}
+
+function oobDeltaText(before: number, after: number): string {
+    const delta = before - after
+    return delta >= 0 ? `−${formatNumber(delta)} tokens` : `+${formatNumber(-delta)} tokens`
+}
+
+function oobPreviewViewModel(state: OobState): OobPreviewViewModel | null {
+    const preview = state.preview
+    if (preview === null) {
+        return null
+    }
+    return {
+        instruction: preview.instruction,
+        timeout: formatDuration(Math.round(preview.timeoutMinutes * 60_000)),
+        permission: preview.permission,
+        permissionText: oobPermissionText(preview.permission),
+        before: formatTokenEstimate(preview.before),
+    }
+}
+
+function oobResultViewModel(result: OobState["result"]): OobResultViewModel | null {
+    if (result === null) {
+        return null
+    }
+    return {
+        stopText: OOB_STOP_TEXT[result.stopped],
+        tone: oobStopTone(result.stopped),
+        before: formatTokenEstimate(result.before),
+        after: formatTokenEstimate(result.after),
+        delta: oobDeltaText(result.before, result.after),
+        rounds: result.rounds === null ? null : formatNumber(result.rounds),
+        chunks: result.chunks === null ? null : formatNumber(result.chunks),
+    }
+}
+
+export function buildOobViewModel(state: PanelState): OobViewModel {
+    const gate = oobGateFor(state)
+    const blockedText = oobBlockedReason(gate)
+    return {
+        blockedText,
+        inputsDisabled: state.oob.previewPending || state.oob.runPending || blockedText !== null,
+        inputError: state.oob.inputError,
+        canPreview: canPreviewOob(state.oob, gate),
+        previewPending: state.oob.previewPending,
+        preview: oobPreviewViewModel(state.oob),
+        previewFailure: oobFailureViewModel(state.oob.previewFailure),
+        canRequestRun: canRequestOobRun(state.oob, gate),
+        confirmPending: state.oob.confirmPending,
+        canRun: canRunOob(state.oob, gate),
+        runPending: state.oob.runPending,
+        failure: oobFailureViewModel(state.oob.failure),
+        result: oobResultViewModel(state.oob.result),
+    }
+}
+
 export interface PanelBadge {
     text: string
     tone: "success" | "warning" | "danger"
@@ -402,6 +550,7 @@ export type PanelBodyViewModel =
           context: ContextViewModel
           stats: StatsViewModel
           manual: ManualViewModel
+          oob: OobViewModel
           compressionNote: string | null
           emptyMessage: string | null
       }
@@ -431,6 +580,7 @@ function buildDataBody(state: PanelState, snapshot: DcpSnapshot): PanelBodyViewM
         context: buildContextModel(snapshot.context),
         stats: buildStatsModel(snapshot),
         manual: buildManualModel(state, snapshot),
+        oob: buildOobViewModel(state),
         compressionNote: compressionNote(snapshot),
         emptyMessage: isEmptySnapshot(snapshot) ? EMPTY_DATA_TEXT : null,
     }

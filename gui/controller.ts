@@ -1,7 +1,36 @@
-import { fetchSnapshot, fetchStatus, RPC_MESSAGES, setManualMode as sendManualMode } from "./rpc"
-import type { DcpSnapshot, DcpStatus, GuiTarget, RpcFailure, RpcServerLike } from "./rpc"
-import { canMutateManual, createInitialState, sameTarget, VERIFY_FAILED_TEXT } from "./model"
+import {
+    fetchSnapshot,
+    fetchStatus,
+    RPC_MESSAGES,
+    requestCompressDryRun,
+    requestCompressRun,
+    setManualMode as sendManualMode,
+} from "./rpc"
+import type {
+    CompressFailure,
+    DcpSnapshot,
+    DcpStatus,
+    GuiTarget,
+    RpcFailure,
+    RpcServerLike,
+} from "./rpc"
+import {
+    canMutateManual,
+    createInitialState,
+    oobGateFor,
+    sameTarget,
+    VERIFY_FAILED_TEXT,
+} from "./model"
 import type { PanelError, PanelState } from "./model"
+import {
+    canPreviewOob,
+    canRequestOobRun,
+    canRunOob,
+    normalizeOobInstruction,
+    oobFailure,
+    resolveOobTimeout,
+} from "./oob"
+import type { OobFailure } from "./oob"
 
 export interface Activation {
     target: GuiTarget
@@ -19,6 +48,11 @@ export interface PanelController {
     activate(activation: Activation | null): Promise<void>
     refresh(): Promise<void>
     setManualMode(enabled: boolean): Promise<void>
+    setOobInputs(instruction: string, timeout: string): void
+    previewOob(): Promise<void>
+    requestOobRun(): void
+    cancelOobConfirm(): void
+    runOob(): Promise<void>
     setAllTimeOpen(open: boolean): void
     connectionChanged(connected: boolean): Promise<void>
 }
@@ -240,6 +274,215 @@ export function createController(deps: ControllerDependencies): PanelController 
         return runManual(generation, target, enabled, active.server)
     }
 
+    function previewFailure(failure: CompressFailure): OobFailure {
+        if (
+            failure.kind === "permission-denied" ||
+            failure.kind === "already-running" ||
+            failure.kind === "run-failed"
+        ) {
+            return oobFailure(failure.kind)
+        }
+        return oobFailure("preview-failed", failure.message)
+    }
+
+    function runFailure(failure: CompressFailure): OobFailure {
+        switch (failure.kind) {
+            case "permission-denied":
+                return oobFailure("permission-denied")
+            case "already-running":
+                return oobFailure("already-running")
+            case "run-failed":
+                return oobFailure("run-failed")
+            case "unavailable":
+                return oobFailure("not-started", `Compression did not start: ${failure.message}`)
+            case "offline":
+                return failure.sent
+                    ? oobFailure("unknown-outcome")
+                    : oobFailure("not-started", `${failure.message} Compression did not start.`)
+            default:
+                return oobFailure("unknown-outcome")
+        }
+    }
+
+    async function runPreview(
+        generation: number,
+        target: GuiTarget,
+        server: RpcServerLike,
+        instruction: string,
+        timeoutMinutes: number,
+    ): Promise<void> {
+        const result = await requestCompressDryRun(server, target, instruction, timeoutMinutes)
+        if (state.generation !== generation) {
+            return
+        }
+        if (!result.ok) {
+            state = {
+                ...state,
+                oob: {
+                    ...state.oob,
+                    previewPending: false,
+                    previewFailure: previewFailure(result),
+                },
+            }
+            notify()
+            return
+        }
+        const plan = result.data.plan!
+        state = {
+            ...state,
+            oob: {
+                ...state.oob,
+                previewPending: false,
+                preview: {
+                    instruction: plan.instruction,
+                    timeoutMinutes: plan.timeoutMinutes,
+                    permission: plan.permission,
+                    before: plan.before,
+                },
+            },
+        }
+        notify()
+    }
+
+    function previewOob(): Promise<void> {
+        if (!canPreviewOob(state.oob, oobGateFor(state))) {
+            return Promise.resolve()
+        }
+        const timeout = resolveOobTimeout(state.oob.timeout)
+        if (!timeout.ok) {
+            state = {
+                ...state,
+                oob: {
+                    ...state.oob,
+                    inputError: timeout.message,
+                    preview: null,
+                    confirmPending: false,
+                },
+            }
+            notify()
+            return Promise.resolve()
+        }
+        const target = state.target!
+        const active = current!
+        const generation = state.generation
+        const instruction = normalizeOobInstruction(state.oob.instruction)
+        state = {
+            ...state,
+            oob: {
+                ...state.oob,
+                inputError: null,
+                preview: null,
+                previewFailure: null,
+                previewPending: true,
+                confirmPending: false,
+                failure: null,
+            },
+        }
+        notify()
+        return runPreview(generation, target, active.server, instruction, timeout.minutes)
+    }
+
+    function setOobInputs(instruction: string, timeout: string): void {
+        if (state.oob.instruction === instruction && state.oob.timeout === timeout) {
+            return
+        }
+        state = {
+            ...state,
+            oob: {
+                ...state.oob,
+                instruction,
+                timeout,
+                inputError: null,
+                preview: null,
+                previewFailure: null,
+                confirmPending: false,
+            },
+        }
+        notify()
+    }
+
+    function requestOobRun(): void {
+        if (!canRequestOobRun(state.oob, oobGateFor(state))) {
+            return
+        }
+        state = { ...state, oob: { ...state.oob, confirmPending: true } }
+        notify()
+    }
+
+    function cancelOobConfirm(): void {
+        if (!state.oob.confirmPending) {
+            return
+        }
+        state = { ...state, oob: { ...state.oob, confirmPending: false } }
+        notify()
+    }
+
+    async function runOob(): Promise<void> {
+        const preview = state.oob.preview
+        if (preview === null || !canRunOob(state.oob, oobGateFor(state))) {
+            return
+        }
+        const target = state.target!
+        const active = current!
+        const generation = state.generation
+        state = {
+            ...state,
+            oob: {
+                ...state.oob,
+                previewPending: false,
+                confirmPending: false,
+                runPending: true,
+                failure: null,
+                result: null,
+            },
+        }
+        notify()
+        const result = await requestCompressRun(
+            active.server,
+            target,
+            preview.instruction,
+            preview.timeoutMinutes,
+        )
+        if (state.generation !== generation) {
+            return
+        }
+        if (!result.ok) {
+            state = {
+                ...state,
+                oob: {
+                    ...state.oob,
+                    runPending: false,
+                    preview: null,
+                    previewFailure: null,
+                    failure: runFailure(result),
+                },
+            }
+            notify()
+            await refresh()
+            return
+        }
+        const data = result.data
+        state = {
+            ...state,
+            oob: {
+                ...state.oob,
+                runPending: false,
+                preview: null,
+                previewFailure: null,
+                failure: null,
+                result: {
+                    stopped: data.stopped!,
+                    before: data.before!,
+                    after: data.after!,
+                    chunks: data.chunks ?? null,
+                    rounds: data.rounds ?? null,
+                },
+            },
+        }
+        notify()
+        await refresh()
+    }
+
     function setAllTimeOpen(open: boolean): void {
         state = { ...state, allTimeOpen: open }
         notify()
@@ -268,6 +511,14 @@ export function createController(deps: ControllerDependencies): PanelController 
             pendingTrailing: false,
             manualPending: false,
             manualFailure: null,
+            oob: {
+                ...state.oob,
+                preview: null,
+                previewPending: false,
+                previewFailure: null,
+                confirmPending: false,
+                runPending: false,
+            },
         }
         notify()
         return Promise.resolve()
@@ -278,6 +529,11 @@ export function createController(deps: ControllerDependencies): PanelController 
         activate,
         refresh,
         setManualMode,
+        setOobInputs,
+        previewOob,
+        requestOobRun,
+        cancelOobConfirm,
+        runOob,
         setAllTimeOpen,
         connectionChanged,
     }

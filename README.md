@@ -305,9 +305,10 @@ package export `./gui-experimental` points at `gui/plugin.toml` (plugin id `dcp`
 installed plugin package or checkout. It is not a legacy Electron entry and has no `.cjs`
 build; Desktop loads the `gui/` TypeScript folder directly, so keep `gui/` when installing
 from a checkout, global plugin directory, or GitHub release tarball. The GUI declares only
-the `server-rpc` capability and calls the existing DCP `status`, `snapshot`, and `manual`
-RPC methods. It makes no server-side changes and cannot start, cancel, or subscribe to
-out-of-band compression runs.
+the `server-rpc` capability and calls the existing DCP `status`, `snapshot`, `manual`, and
+`compress` RPC methods. It makes no server-side changes. It can preview and start a bounded
+out-of-band compression run through `dcp.compress`, but it cannot cancel a run and does not
+subscribe to advisory progress events: the direct RPC response is authoritative.
 
 ### Desktop host contract
 
@@ -357,6 +358,11 @@ report` line when available (marked stale when not fresh). Older analyzed histor
   compression nudges for this session. Other automatic pruning may still run." The switch
   is not limited by compression eligibility and does not claim out-of-band compression is
   disabled.
+- Compress out of band: a bounded workflow separate from manual mode and from the host's
+  own compaction action. It offers an optional instruction and a timeout of 1 to 240
+  seconds (blank uses 240), previews the plan with a dry run, requires an explicit
+  confirmation, and reports the direct result or a distinct failure. The section below
+  documents the safety boundaries.
 - States: loading placeholders, offline, plugin-not-loaded, request failure, disabled
   controls (without claiming pruning is off), no session, and missing agent guidance are
   shown distinctly. A session with a valid all-zero snapshot shows an empty-data message
@@ -369,6 +375,44 @@ reconnects, on Refresh, and after a manual-mode write. Requests are scoped to th
 server, directory, and session; stale responses from old sessions or generations are
 discarded, and repeated refresh requests collapse into one trailing refresh. There is no
 polling loop and no timer in the panel.
+
+### Out-of-band compression from the panel
+
+The panel starts out-of-band compression only through the existing `dcp.compress` RPC.
+It never starts its own worker, lock, queue, or timer, and it does not change the DCP
+server.
+
+- Eligibility: the workflow is available only for a ready snapshot with `canCompress` true
+  and no known block. `canCompress` is not the out-of-band permission check.
+- Inputs: an optional instruction and a timeout in seconds. A blank timeout uses 240
+  seconds; any other value must be a whole number from 1 to 240. The panel always sends an
+  explicit `timeoutMinutes`, because the plugin's server default is 30 minutes while the
+  Desktop `RpcAsync` request bound is 300 seconds. A panel-started run is therefore capped
+  at four minutes; longer runs remain available through the CLI and tool entry points.
+- Preview: Preview calls `dcp.compress` with `dryRun: true` and shows the resolved
+  instruction, timeout, permission, and projected context before the run. Editing the
+  instruction or timeout, or switching sessions, invalidates the preview and any pending
+  confirmation.
+- Run and confirm: Run is enabled only when the snapshot still allows compression and the
+  preview permission is `allow`. Pressing Run shows an explicit Confirm run step; `ask` and
+  `deny` cannot be overridden from the panel. Nothing is queued, auto-retried, reclaimed,
+  or unlocked with a Force unlock action.
+- Progress: while the request is in flight the panel shows an indeterminate progress bar.
+  It does not invent phases or rounds. Contract `1.22` exposes `Server.OnEvent` for
+  `rpc.dcp.*`, but the panel deliberately relies only on the authoritative direct response
+  instead of advisory progress events.
+- Failures: `permissionDenied`, `alreadyRunning`, and `runFailed` map to distinct messages.
+  A lost, thrown, or timed-out response is reported as `Outcome unknown`, never as failed
+  or cancelled, and is never resubmitted automatically; the run may still be active.
+- Results: a direct result shows context before and after, the token delta, and rounds and
+  chunks only when they were actually returned. The stop reason is explicit, including
+  partial results for `timeout` and `budget`.
+- Refresh and cancellation: after a run the panel refreshes the snapshot separately with a
+  normal status/snapshot read. It does not poll. The host/RPC cannot cancel an
+  out-of-band run, so the panel does not offer or advertise a cancel action.
+- Host compaction: the host's own session compact action is a separate server-write
+  operation. The panel does not invoke it and does not treat DCP's out-of-band run as the
+  host's compaction.
 
 ## Standalone CLI (`dcp-compress`)
 

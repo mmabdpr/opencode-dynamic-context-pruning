@@ -163,6 +163,7 @@ const FACTORY_PROPS: Record<string, string> = {
     badge: "UiBadgeProps",
     button: "UiButtonProps",
     switch: "UiSwitchProps",
+    field: "UiFieldProps",
     progressBar: "UiProgressBarProps",
     collapsible: "UiCollapsibleProps",
 }
@@ -309,6 +310,11 @@ test("session, service and contribution shapes match the published host contract
     assert.equal(typeText(member(hostSource, "CommandSpec", "run")), "(input?: string) => any")
     assert.equal(typeText(member(hostSource, "CommandSlash", "arguments")), "boolean")
     assert.equal(typeText(member(hostSource, "PluginLibrary", "contract")), "string")
+    const createEditor = member(hostSource, "WindowContext", "CreateEditor")
+    assert.ok(ts.isMethodSignature(createEditor))
+    assert.equal(typeText(createEditor), "Editor")
+    assert.equal(typeText(member(hostSource, "UiFieldProps", "editor")), "Editor")
+    assert.equal(typeText(member(hostSource, "Editor", "Changed")), "Signal<[string]>")
     assert.ok(ts.isMethodSignature(member(hostSource, "PluginLibrary", "defineWindow")))
     assert.equal(typeText(member(hostSource, "View", "dark")), "boolean")
     assert.equal(typeText(member(hostSource, "View", "reducedMotion")), "boolean")

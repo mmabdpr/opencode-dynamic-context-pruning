@@ -3,8 +3,9 @@ import ui from "@opencode/ui"
 import { createController } from "./controller"
 import type { Activation } from "./controller"
 import { buildPanelViewModel } from "./model"
+import { DEFAULT_OOB_TIMEOUT_SECONDS } from "./oob"
 import { renderPanel } from "./render"
-import type { GuiUi, PanelActions } from "./render"
+import type { GuiUi, PanelActions, PanelEditors } from "./render"
 
 export default plugin.defineWindow((ctx) => {
     const sessions = ctx.GetService("Sessions")
@@ -18,9 +19,25 @@ export default plugin.defineWindow((ctx) => {
             updates.Fire()
         },
     })
+    const instructionEditor = ctx.CreateEditor("")
+    const timeoutEditor = ctx.CreateEditor(String(DEFAULT_OOB_TIMEOUT_SECONDS))
+    const editors: PanelEditors = { instruction: instructionEditor, timeout: timeoutEditor }
+    const syncOobInputs = (): void => {
+        controller.setOobInputs(instructionEditor.Text(), timeoutEditor.Text())
+    }
+    instructionEditor.Changed.Connect(syncOobInputs)
+    timeoutEditor.Changed.Connect(syncOobInputs)
     const actions: PanelActions = {
         refresh: () => controller.refresh(),
         setManualMode: (enabled) => controller.setManualMode(enabled),
+        previewOob: () => controller.previewOob(),
+        requestOobRun: () => {
+            controller.requestOobRun()
+        },
+        cancelOobConfirm: () => {
+            controller.cancelOobConfirm()
+        },
+        runOob: () => controller.runOob(),
         setAllTimeOpen: (open) => {
             controller.setAllTimeOpen(open)
         },
@@ -60,6 +77,7 @@ export default plugin.defineWindow((ctx) => {
                     ui as unknown as GuiUi,
                     buildPanelViewModel(current),
                     actions,
+                    editors,
                     props.width,
                 ) as UiNode
             })

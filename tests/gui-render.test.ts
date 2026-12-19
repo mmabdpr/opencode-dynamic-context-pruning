@@ -6,11 +6,12 @@ import {
     MANUAL_HELP_TEXT,
     VERIFY_FAILED_TEXT,
 } from "../gui/model.ts"
-import type { PanelState } from "../gui/model.ts"
+import type { PanelState, PanelViewModel } from "../gui/model.ts"
 import type { DcpContext, DcpSnapshot, DcpStatus, GuiTarget } from "../gui/rpc.ts"
 import { RPC_MESSAGES } from "../gui/rpc.ts"
+import { createOobState } from "../gui/oob.ts"
 import { renderPanel } from "../gui/render.ts"
-import type { GuiUi, PanelActions } from "../gui/render.ts"
+import type { GuiUi, GuiNode, PanelActions, PanelEditors } from "../gui/render.ts"
 
 interface TestNode {
     kind: string
@@ -39,6 +40,7 @@ function createFakeUi(): { ui: GuiUi; nodes: TestNode[] } {
         badge: (props) => make("badge", props, props.text),
         button: (props) => make("button", props, props.text),
         switch: (props) => make("switch", props),
+        field: (props) => make("field", props),
         progressBar: (props) => make("progressBar", props),
         collapsible: (props, children = []) =>
             make("collapsible", props, undefined, children as TestNode[]),
@@ -157,6 +159,7 @@ function readyState(overrides: Partial<PanelState> = {}): PanelState {
         pendingTrailing: false,
         manualPending: false,
         manualFailure: null,
+        oob: createOobState(),
         allTimeOpen: false,
         agentMissing: false,
         generation: 1,
@@ -177,6 +180,7 @@ function stateFixture(overrides: Partial<PanelState> = {}): PanelState {
         pendingTrailing: false,
         manualPending: false,
         manualFailure: null,
+        oob: createOobState(),
         allTimeOpen: false,
         agentMissing: false,
         generation: 0,
@@ -186,15 +190,43 @@ function stateFixture(overrides: Partial<PanelState> = {}): PanelState {
 
 function createActions(): {
     actions: PanelActions
-    calls: { refresh: number; manual: boolean[]; allTime: boolean[] }
+    calls: {
+        refresh: number
+        manual: boolean[]
+        preview: number
+        requestRun: number
+        cancelConfirm: number
+        run: number
+        allTime: boolean[]
+    }
 } {
-    const calls = { refresh: 0, manual: [] as boolean[], allTime: [] as boolean[] }
+    const calls = {
+        refresh: 0,
+        manual: [] as boolean[],
+        preview: 0,
+        requestRun: 0,
+        cancelConfirm: 0,
+        run: 0,
+        allTime: [] as boolean[],
+    }
     const actions: PanelActions = {
         refresh: () => {
             calls.refresh++
         },
         setManualMode: (enabled) => {
             calls.manual.push(enabled)
+        },
+        previewOob: () => {
+            calls.preview++
+        },
+        requestOobRun: () => {
+            calls.requestRun++
+        },
+        cancelOobConfirm: () => {
+            calls.cancelConfirm++
+        },
+        runOob: () => {
+            calls.run++
         },
         setAllTimeOpen: (open) => {
             calls.allTime.push(open)
@@ -203,11 +235,22 @@ function createActions(): {
     return { actions, calls }
 }
 
+function createEditors(): PanelEditors {
+    return {
+        instruction: { Text: () => "" },
+        timeout: { Text: () => "240" },
+    }
+}
+
+function render(ui: GuiUi, view: PanelViewModel, actions: PanelActions, width: number): GuiNode {
+    return renderPanel(ui, view, actions, createEditors(), width)
+}
+
 test("wide ready panel renders stats, context breakdown, manual controls and collapsed all-time stats", () => {
     const { ui } = createFakeUi()
     const { actions, calls } = createActions()
     const view = buildPanelViewModel(readyState())
-    const root = renderPanel(ui, view, actions, 320) as TestNode
+    const root = render(ui, view, actions, 320) as TestNode
 
     assert.equal(root.kind, "col")
     assert.equal(root.props.key, "dcp-panel")
@@ -332,7 +375,7 @@ test("narrow panel hides secondary details, keeps bars without percentages and a
         stale: true,
     })
     const view = buildPanelViewModel(state)
-    const root = renderPanel(ui, view, actions, 279) as TestNode
+    const root = render(ui, view, actions, 279) as TestNode
     const text = texts(root)
 
     assert.equal(root.props.pad, 10)
@@ -396,7 +439,7 @@ test("wide zero snapshot shows empty-data message, pending manual state and disa
         allTimeOpen: false,
     })
     const view = buildPanelViewModel(state)
-    const root = renderPanel(ui, view, actions, 280) as TestNode
+    const root = render(ui, view, actions, 280) as TestNode
     const text = texts(root)
 
     assert.equal(root.props.pad, 16)
@@ -437,7 +480,7 @@ test("message and loading states render distinct semantic colors and placeholder
     const { ui } = createFakeUi()
     const { actions } = createActions()
 
-    const idleRoot = renderPanel(
+    const idleRoot = render(
         ui,
         buildPanelViewModel(stateFixture({ phase: "idle" })),
         actions,
@@ -451,7 +494,7 @@ test("message and loading states render distinct semantic colors and placeholder
     assert.equal(idleMessage.props.border, "border-base")
     assert.equal(idleMessage.children[0]?.props.color, "text-base")
 
-    const noSessionRoot = renderPanel(
+    const noSessionRoot = render(
         ui,
         buildPanelViewModel(stateFixture({ phase: "no-session" })),
         actions,
@@ -460,7 +503,7 @@ test("message and loading states render distinct semantic colors and placeholder
     assert.ok(texts(noSessionRoot).includes("Open a session to see DCP stats."))
     assert.equal(byKey(noSessionRoot, "panel-message").props.pad, 8)
 
-    const disabledRoot = renderPanel(
+    const disabledRoot = render(
         ui,
         buildPanelViewModel(
             stateFixture({
@@ -484,7 +527,7 @@ test("message and loading states render distinct semantic colors and placeholder
     assert.equal(disabledMessage.props.border, "status-warning")
     assert.equal(disabledMessage.children[0]?.props.color, "status-warning-strong")
 
-    const offlineRoot = renderPanel(
+    const offlineRoot = render(
         ui,
         buildPanelViewModel(
             readyState({
@@ -516,7 +559,7 @@ test("message and loading states render distinct semantic colors and placeholder
     assert.ok(texts(offlineRoot).includes("~1,500 tokens · current estimate"))
     assert.equal(byKind(offlineRoot, "switch")[0]?.props.disabled, true)
 
-    const offlineNoData = renderPanel(
+    const offlineNoData = render(
         ui,
         buildPanelViewModel(
             stateFixture({
@@ -530,7 +573,7 @@ test("message and loading states render distinct semantic colors and placeholder
     ) as TestNode
     assert.equal(byKey(offlineNoData, "panel-message").props.fill, "status-danger-bg")
 
-    const errorRoot = renderPanel(
+    const errorRoot = render(
         ui,
         buildPanelViewModel(
             stateFixture({
@@ -552,7 +595,7 @@ test("message and loading states render distinct semantic colors and placeholder
         false,
     )
 
-    const agentRoot = renderPanel(
+    const agentRoot = render(
         ui,
         buildPanelViewModel(
             stateFixture({
@@ -567,7 +610,7 @@ test("message and loading states render distinct semantic colors and placeholder
     assert.ok(texts(agentRoot).includes("Select an agent to see DCP stats"))
     assert.equal(byKind(agentRoot, "button")[0]?.props.disabled, true)
 
-    const loadingRoot = renderPanel(
+    const loadingRoot = render(
         ui,
         buildPanelViewModel(stateFixture({ phase: "loading", target })),
         actions,
@@ -582,7 +625,7 @@ test("message and loading states render distinct semantic colors and placeholder
         false,
     )
 
-    const narrowLoading = renderPanel(
+    const narrowLoading = render(
         ui,
         buildPanelViewModel(stateFixture({ phase: "loading", target: target })),
         actions,
@@ -608,7 +651,7 @@ test("compression warning note and empty data use warning/neutral boxes in narro
         },
     })
     const view = buildPanelViewModel(readyState({ snapshot }))
-    const root = renderPanel(ui, view, actions, 200) as TestNode
+    const root = render(ui, view, actions, 200) as TestNode
     const compression = byKey(root, "compression-note")
     assert.equal(compression.props.fill, "status-warning-bg")
     assert.equal(compression.props.border, "status-warning")
@@ -617,4 +660,381 @@ test("compression warning note and empty data use warning/neutral boxes in narro
     const empty = byKey(root, "empty-data")
     assert.equal(empty.props.fill, "bg-weak")
     assert.equal(empty.children[0]?.content, EMPTY_DATA_TEXT)
+})
+
+test("out-of-band card gates preview and run on eligibility and permission", () => {
+    const { ui } = createFakeUi()
+    const { actions, calls } = createActions()
+
+    const blocked = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                snapshot: snapshotFixture({
+                    canCompress: false,
+                    blockedReason: "waiting for input",
+                }),
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    assert.ok(
+        texts(blocked).includes(
+            "Out-of-band compression is unavailable for this session: waiting for input",
+        ),
+    )
+    assert.equal(byKey(blocked, "oob-instruction").props.disabled, true)
+    assert.equal(byKey(blocked, "oob-timeout").props.disabled, true)
+    assert.equal(byKey(blocked, "oob-preview").props.disabled, true)
+    assert.equal(byKey(blocked, "oob-run").props.disabled, true)
+
+    const ask = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    preview: {
+                        instruction: "Keep the API notes",
+                        timeoutMinutes: 4,
+                        permission: "ask",
+                        before: 12000,
+                    },
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    assert.ok(texts(ask).includes("Preview only — nothing has run yet."))
+    assert.ok(texts(ask).includes("Resolved instruction: Keep the API notes"))
+    assert.ok(texts(ask).includes("Timeout: 4m 0s"))
+    assert.ok(texts(ask).includes("Projected context before: ~12,000"))
+    assert.ok(
+        texts(ask).includes(
+            'Permission: ask — out-of-band runs need "allow"; this panel will not prompt or override it.',
+        ),
+    )
+    assert.equal(byKey(ask, "oob-run").props.disabled, true)
+
+    const allow = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    preview: {
+                        instruction: "Keep the API notes",
+                        timeoutMinutes: 4,
+                        permission: "allow",
+                        before: 12000,
+                    },
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    assert.equal(byKey(allow, "oob-run").props.disabled, false)
+    ;(byKey(allow, "oob-preview").props.onPress as () => void)()
+    ;(byKey(allow, "oob-run").props.onPress as () => void)()
+    assert.equal(calls.preview, 1)
+    assert.equal(calls.requestRun, 1)
+})
+
+test("out-of-band card requires an explicit confirm and offers back, not run cancellation", () => {
+    const { ui } = createFakeUi()
+    const { actions, calls } = createActions()
+    const root = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    preview: {
+                        instruction: "Keep the API notes",
+                        timeoutMinutes: 4,
+                        permission: "allow",
+                        before: 12000,
+                    },
+                    confirmPending: true,
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+
+    assert.equal(
+        byKind(root, "button").some((node) => node.props.key === "oob-run"),
+        false,
+    )
+    const confirm = byKey(root, "oob-confirm")
+    assert.equal(confirm.props.disabled, false)
+    assert.equal(confirm.props.variant, "danger")
+    ;(confirm.props.onPress as () => void)()
+    ;(byKey(root, "oob-confirm-back").props.onPress as () => void)()
+    assert.equal(calls.run, 1)
+    assert.equal(calls.cancelConfirm, 1)
+})
+
+test("out-of-band card shows indeterminate progress without phase or round guesses", () => {
+    const { ui } = createFakeUi()
+    const { actions } = createActions()
+    const root = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: { ...createOobState(), runPending: true },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+
+    const progress = byKey(root, "oob-progress")
+    assert.equal(progress.props.indeterminate, true)
+    assert.equal(progress.props.value, undefined)
+    assert.equal(progress.props.max, undefined)
+    assert.ok(
+        texts(root).includes(
+            "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run.",
+        ),
+    )
+    assert.equal(byKey(root, "oob-preview").props.disabled, true)
+    assert.equal(byKey(root, "oob-run").props.disabled, true)
+    assert.equal(
+        texts(root).some((line) => line === "Cancel"),
+        false,
+    )
+})
+
+test("out-of-band card reports input errors, failures and returned result numbers", () => {
+    const { ui } = createFakeUi()
+    const { actions } = createActions()
+
+    const invalid = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    inputError: "Enter a whole number of seconds from 1 to 240.",
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    assert.equal(byKey(invalid, "oob-timeout").props.invalid, true)
+    assert.ok(texts(invalid).includes("Enter a whole number of seconds from 1 to 240."))
+
+    const failure = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    failure: {
+                        kind: "unknown-outcome",
+                        message:
+                            "Outcome unknown: the response was lost before it arrived. The run may still be active; check the session before trying again. The panel will not retry or resubmit.",
+                    },
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    assert.ok(texts(failure).some((line) => line.startsWith("Outcome unknown")))
+    assert.equal(
+        byKind(failure, "text").find((node) => String(node.content).startsWith("Outcome unknown"))
+            ?.props.color,
+        "status-warning",
+    )
+
+    const result = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    result: {
+                        stopped: "completed",
+                        before: 12000,
+                        after: 8000,
+                        chunks: 2,
+                        rounds: 1,
+                    },
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    const text = texts(result)
+    assert.ok(text.includes("Last out-of-band result"))
+    assert.ok(text.includes("Completed"))
+    assert.ok(text.includes("Context before"))
+    assert.ok(text.includes("~12,000"))
+    assert.ok(text.includes("Context after"))
+    assert.ok(text.includes("~8,000"))
+    assert.ok(text.includes("Token delta"))
+    assert.ok(text.includes("−4,000 tokens"))
+    assert.ok(text.includes("Rounds"))
+    assert.ok(text.includes("Chunks"))
+    assert.ok(text.includes("The context snapshot is refreshed separately after a run."))
+    assert.equal(text.includes("Stopped at the time limit (partial result)"), false)
+
+    const partial = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    result: {
+                        stopped: "budget",
+                        before: 8000,
+                        after: 8000,
+                        chunks: null,
+                        rounds: null,
+                    },
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    assert.ok(texts(partial).includes("Stopped at the token budget (partial result)"))
+    assert.equal(texts(partial).includes("Rounds"), false)
+    assert.equal(texts(partial).includes("Chunks"), false)
+
+    const failedRun = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    result: {
+                        stopped: "failed",
+                        before: 8000,
+                        after: 8000,
+                        chunks: 0,
+                        rounds: 0,
+                    },
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    const stopText = byKind(failedRun, "text").find((node) => node.content === "Run failed")
+    assert.equal(stopText?.props.color, "status-danger")
+})
+
+test("out-of-band card renders preview failures and narrow padding", () => {
+    const { ui } = createFakeUi()
+    const { actions } = createActions()
+    const root = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    previewFailure: {
+                        kind: "preview-failed",
+                        message: "DCP request failed (HTTP 500).",
+                    },
+                },
+            }),
+        ),
+        actions,
+        200,
+    ) as TestNode
+
+    assert.ok(texts(root).includes("DCP request failed (HTTP 500)."))
+    assert.equal(byKey(root, "oob-card").props.pad, 8)
+})
+
+test("out-of-band card shows plan resolution and warning-toned failures", () => {
+    const { ui } = createFakeUi()
+    const { actions } = createActions()
+
+    const pending = render(
+        ui,
+        buildPanelViewModel(readyState({ oob: { ...createOobState(), previewPending: true } })),
+        actions,
+        320,
+    ) as TestNode
+    assert.ok(texts(pending).includes("Resolving the compression plan…"))
+    assert.equal(byKey(pending, "oob-preview").props.disabled, true)
+
+    const warningFailure = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    failure: {
+                        kind: "already-running",
+                        message: "Another out-of-band compression is already running.",
+                    },
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    assert.equal(
+        byKind(warningFailure, "text").find((node) =>
+            String(node.content).startsWith("Another out-of-band"),
+        )?.props.color,
+        "status-warning",
+    )
+
+    const warningPreviewFailure = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    previewFailure: {
+                        kind: "unknown-outcome",
+                        message: "Outcome unknown.",
+                    },
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    assert.equal(
+        byKind(warningPreviewFailure, "text").find((node) => node.content === "Outcome unknown.")
+            ?.props.color,
+        "status-warning",
+    )
+
+    const dangerFailure = render(
+        ui,
+        buildPanelViewModel(
+            readyState({
+                oob: {
+                    ...createOobState(),
+                    failure: {
+                        kind: "run-failed",
+                        message: "The out-of-band compression run failed.",
+                    },
+                },
+            }),
+        ),
+        actions,
+        320,
+    ) as TestNode
+    assert.equal(
+        byKind(dangerFailure, "text").find(
+            (node) => node.content === "The out-of-band compression run failed.",
+        )?.props.color,
+        "status-danger",
+    )
 })

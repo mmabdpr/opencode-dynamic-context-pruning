@@ -2,13 +2,22 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { rpc } from "../lib/v2/rpc.ts"
 import {
+    compressRequest,
+    COMPRESS_ERROR_MESSAGES,
     fetchSnapshot,
     fetchStatus,
     httpFailureMessage,
+    isCompressPlan,
+    isCompressResult,
+    requestCompressDryRun,
+    requestCompressRun,
+    RPC_MAX_TIMEOUT_SECONDS,
     RPC_MESSAGES,
     setManualMode,
 } from "../gui/rpc.ts"
 import type {
+    CompressPlanPayload,
+    CompressResultPayload,
     DcpSnapshot,
     DcpStatus,
     GuiTarget,
@@ -236,4 +245,326 @@ test("an ok response without json maps to the invalid failure", async () => {
         kind: "invalid",
         message: RPC_MESSAGES.invalid,
     })
+})
+
+function planFixture(overrides: Partial<CompressPlanPayload> = {}): CompressPlanPayload {
+    return {
+        sessionID: target.sessionId,
+        instruction: "Keep the API notes",
+        timeoutMinutes: 4,
+        permission: "allow",
+        before: 12000,
+        ...overrides,
+    }
+}
+
+function liveResultFixture(overrides: Partial<CompressResultPayload> = {}): CompressResultPayload {
+    return {
+        sessionID: target.sessionId,
+        dryRun: false,
+        stopped: "completed",
+        chunks: 2,
+        rounds: 1,
+        before: 12000,
+        after: 8000,
+        blocks: 3,
+        blocksBefore: 2,
+        runId: "run-1",
+        childSessionID: "ses_child",
+        ...overrides,
+    }
+}
+
+test("compress requests match the dcp.compress input schema and always carry a timeout", () => {
+    assert.equal(RPC_MAX_TIMEOUT_SECONDS, 300)
+    const withInstruction = compressRequest("ses_abc", "  keep notes  ", 4, true)
+    const withoutInstruction = compressRequest("ses_abc", "   ", 2, false)
+    for (const input of [withInstruction, withoutInstruction]) {
+        checkSchemaObject(rpc.methods.compress.input, input as unknown as Record<string, unknown>)
+    }
+    assert.deepEqual(withInstruction, {
+        sessionID: "ses_abc",
+        instruction: "  keep notes  ",
+        timeoutMinutes: 4,
+        dryRun: true,
+    })
+    assert.deepEqual(withoutInstruction, {
+        sessionID: "ses_abc",
+        timeoutMinutes: 2,
+        dryRun: false,
+    })
+})
+
+test("dry-run and live responses validate against the published compress schemas", () => {
+    const dry = { sessionID: target.sessionId, dryRun: true, plan: planFixture() }
+    checkSchemaObject(rpc.methods.compress.output, dry as unknown as Record<string, unknown>)
+    checkSchemaObject(
+        rpc.methods.compress.output.properties!.plan as never,
+        planFixture() as unknown as Record<string, unknown>,
+    )
+    checkSchemaObject(
+        rpc.methods.compress.output,
+        liveResultFixture() as unknown as Record<string, unknown>,
+    )
+    assert.equal(isCompressPlan(planFixture()), true)
+    assert.equal(isCompressResult(dry), true)
+    assert.equal(isCompressResult(liveResultFixture()), true)
+})
+
+test("requestCompressDryRun sends the dry-run payload with the host request bound", async () => {
+    const data = { sessionID: target.sessionId, dryRun: true, plan: planFixture() }
+    const server = fakeServer({ ok: true, status: 200, json: data })
+
+    const result = await requestCompressDryRun(server, target, " keep notes ", 4)
+
+    assert.deepEqual(result, { ok: true, data })
+    assert.deepEqual(server.calls, [
+        [
+            "dcp",
+            "compress",
+            {
+                sessionID: "ses_abc",
+                instruction: " keep notes ",
+                timeoutMinutes: 4,
+                dryRun: true,
+            },
+            { server: "srv-a", directory: "/work/project", timeout: 300 },
+        ],
+    ])
+})
+
+test("requestCompressRun sends the resolved instruction and dryRun false", async () => {
+    const data = liveResultFixture()
+    const server = fakeServer({ ok: true, status: 200, json: data })
+
+    const result = await requestCompressRun(server, target, "Keep the API notes", 4)
+
+    assert.deepEqual(result, { ok: true, data })
+    assert.deepEqual(server.calls, [
+        [
+            "dcp",
+            "compress",
+            {
+                sessionID: "ses_abc",
+                instruction: "Keep the API notes",
+                timeoutMinutes: 4,
+                dryRun: false,
+            },
+            { server: "srv-a", directory: "/work/project", timeout: 300 },
+        ],
+    ])
+})
+
+test("typed compress failures map from JSON bodies without trusting status alone", async () => {
+    const expected = [
+        ["permissionDenied", "permission-denied"],
+        ["alreadyRunning", "already-running"],
+        ["runFailed", "run-failed"],
+    ] as const
+    for (const [type, kind] of expected) {
+        const server = fakeServer({
+            ok: false,
+            status: 409,
+            json: { type, message: "raw server text", data: { sessionID: "ses_abc" } },
+            text: "raw secret body",
+        })
+        const result = await requestCompressRun(server, target, "instruction", 4)
+        assert.deepEqual(result, {
+            ok: false,
+            kind,
+            message: COMPRESS_ERROR_MESSAGES[kind],
+            sent: true,
+        })
+    }
+})
+
+test("typed compress failures also map from a JSON text body", async () => {
+    const server = fakeServer({
+        ok: false,
+        status: 400,
+        text: '{"type":"alreadyRunning","message":"raw"}',
+    })
+    const result = await requestCompressDryRun(server, target, "", 4)
+
+    assert.deepEqual(result, {
+        ok: false,
+        kind: "already-running",
+        message: COMPRESS_ERROR_MESSAGES["already-running"],
+        sent: true,
+    })
+})
+
+test("non-typed compress failures use the status message and never leak bodies", async () => {
+    const unknownType = fakeServer({
+        ok: false,
+        status: 500,
+        json: { type: "rpc.internal", message: "secret" },
+        text: "secret stack trace",
+    })
+    assert.deepEqual(await requestCompressDryRun(unknownType, target, "", 4), {
+        ok: false,
+        kind: "response",
+        message: "DCP request failed (HTTP 500).",
+        sent: true,
+    })
+
+    const nonStringType = fakeServer({
+        ok: false,
+        status: 500,
+        json: { type: 7 },
+        text: "",
+    })
+    assert.deepEqual(await requestCompressDryRun(nonStringType, target, "", 4), {
+        ok: false,
+        kind: "response",
+        message: "DCP request failed (HTTP 500).",
+        sent: true,
+    })
+
+    const invalidJson = fakeServer({
+        ok: false,
+        status: 502,
+        json: "not a failure object",
+        text: "not json",
+    })
+    assert.deepEqual(await requestCompressRun(invalidJson, target, "", 4), {
+        ok: false,
+        kind: "response",
+        message: "DCP request failed (HTTP 502).",
+        sent: true,
+    })
+})
+
+test("compress transport failures record whether the request reached the host", async () => {
+    const offline = fakeServer({ ok: true, status: 200, json: {} }, { live: false })
+    assert.deepEqual(await requestCompressRun(offline, target, "", 4), {
+        ok: false,
+        kind: "offline",
+        message: RPC_MESSAGES.offline,
+        sent: false,
+    })
+    assert.deepEqual(offline.calls, [])
+
+    const statusZero = fakeServer({ ok: true, status: 0, json: {} })
+    assert.deepEqual(await requestCompressRun(statusZero, target, "", 4), {
+        ok: false,
+        kind: "offline",
+        message: RPC_MESSAGES.offline,
+        sent: true,
+    })
+
+    const notLoaded = fakeServer({
+        ok: false,
+        status: 404,
+        json: { type: "permissionDenied" },
+        text: "not found",
+    })
+    assert.deepEqual(await requestCompressRun(notLoaded, target, "", 4), {
+        ok: false,
+        kind: "unavailable",
+        message: RPC_MESSAGES.unavailable,
+        sent: true,
+    })
+
+    const thrown = fakeServer(async () => {
+        throw new Error("network secret")
+    })
+    assert.deepEqual(await requestCompressRun(thrown, target, "", 4), {
+        ok: false,
+        kind: "fetch",
+        message: RPC_MESSAGES.fetch,
+        sent: true,
+    })
+})
+
+test("invalid compress payloads fail closed instead of reporting invented numbers", async () => {
+    const invalidPayloads: unknown[] = [
+        null,
+        { sessionID: "ses_abc", dryRun: true },
+        { sessionID: "ses_abc", dryRun: false },
+        liveResultFixture({ stopped: undefined }),
+        liveResultFixture({ before: undefined }),
+        liveResultFixture({ after: undefined }),
+    ]
+    for (const json of invalidPayloads) {
+        const server = fakeServer({ ok: true, status: 200, json })
+        assert.deepEqual(await requestCompressRun(server, target, "", 4), {
+            ok: false,
+            kind: "invalid",
+            message: RPC_MESSAGES.invalid,
+            sent: true,
+        })
+    }
+
+    const invalidChunks = fakeServer({
+        ok: true,
+        status: 200,
+        json: { ...liveResultFixture(), chunks: "two" },
+    })
+    assert.deepEqual(await requestCompressRun(invalidChunks, target, "", 4), {
+        ok: false,
+        kind: "invalid",
+        message: RPC_MESSAGES.invalid,
+        sent: true,
+    })
+
+    const invalidRounds = fakeServer({
+        ok: true,
+        status: 200,
+        json: { ...liveResultFixture(), rounds: null },
+    })
+    assert.deepEqual(await requestCompressRun(invalidRounds, target, "", 4), {
+        ok: false,
+        kind: "invalid",
+        message: RPC_MESSAGES.invalid,
+        sent: true,
+    })
+})
+
+test("isCompressPlan and isCompressResult reject every malformed field", () => {
+    const validPlan = planFixture()
+    const badPlans: unknown[] = [
+        null,
+        { ...validPlan, sessionID: 1 },
+        { ...validPlan, instruction: 1 },
+        { ...validPlan, timeoutMinutes: Number.NaN },
+        { ...validPlan, timeoutMinutes: 0 },
+        { ...validPlan, permission: "maybe" },
+        { ...validPlan, before: "12000" },
+    ]
+    for (const value of badPlans) {
+        assert.equal(isCompressPlan(value), false)
+    }
+
+    const validResult = liveResultFixture()
+    const badResults: unknown[] = [
+        null,
+        { ...validResult, sessionID: 1 },
+        { ...validResult, dryRun: "false" },
+        { sessionID: "ses_abc", dryRun: true, plan: badPlans[1] },
+        { ...validResult, stopped: "cancelled" },
+        { ...validResult, before: undefined },
+        { ...validResult, after: null },
+    ]
+    for (const value of badResults) {
+        assert.equal(isCompressResult(value), false)
+    }
+    assert.equal(
+        isCompressResult({
+            sessionID: "ses_abc",
+            dryRun: false,
+            stopped: "completed",
+            before: 10,
+            after: 5,
+        }),
+        true,
+    )
+})
+
+test("the typed failure names track the compress error map", () => {
+    assert.deepEqual(Object.keys(rpc.methods.compress.errors).sort(), [
+        "alreadyRunning",
+        "permissionDenied",
+        "runFailed",
+    ])
 })

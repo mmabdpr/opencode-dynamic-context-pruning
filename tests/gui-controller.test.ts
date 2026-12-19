@@ -4,6 +4,8 @@ import { createController } from "../gui/controller.ts"
 import type { Activation } from "../gui/controller.ts"
 import { buildManualModel, buildPanelViewModel, VERIFY_FAILED_TEXT } from "../gui/model.ts"
 import type {
+    CompressPlanPayload,
+    CompressResultPayload,
     DcpSnapshot,
     DcpStatus,
     GuiTarget,
@@ -896,4 +898,366 @@ test("onChange fires for loading, data, failure, manual and collapse changes", a
     fake.queue("snapshot", failure(404))
     await controller.refresh()
     assert.ok(notifications() > afterLoad + 1)
+})
+
+function planJson(overrides: Partial<CompressPlanPayload> = {}): CompressPlanPayload {
+    return {
+        sessionID: target.sessionId,
+        instruction: "Keep the API notes",
+        timeoutMinutes: 2,
+        permission: "allow",
+        before: 12000,
+        ...overrides,
+    }
+}
+
+function dryRunResponse(overrides: Partial<CompressPlanPayload> = {}): Response {
+    return {
+        ok: true,
+        status: 200,
+        json: { sessionID: target.sessionId, dryRun: true, plan: planJson(overrides) },
+    }
+}
+
+function liveResponse(overrides: Partial<CompressResultPayload> = {}): Response {
+    return {
+        ok: true,
+        status: 200,
+        json: {
+            sessionID: target.sessionId,
+            dryRun: false,
+            stopped: "completed",
+            chunks: 2,
+            rounds: 1,
+            before: 12000,
+            after: 8000,
+            ...overrides,
+        },
+    }
+}
+
+function typedError(type: string): Response {
+    return {
+        ok: false,
+        status: 409,
+        json: { type, message: "raw server text", data: { sessionID: target.sessionId } },
+        text: "raw secret body",
+    }
+}
+
+async function readyHarness(
+    snapshotOverrides: Partial<DcpSnapshot> = {},
+): Promise<ReturnType<typeof makeHarness>> {
+    const harness = makeHarness()
+    harness.fake.queue("status", okStatus())
+    harness.fake.queue("snapshot", okSnapshot(snapshotOverrides))
+    await harness.controller.activate(harness.activation())
+    return harness
+}
+
+async function previewedHarness(
+    instruction = "  keep notes  ",
+    timeout = "120",
+    planOverrides: Partial<CompressPlanPayload> = {},
+): Promise<ReturnType<typeof makeHarness>> {
+    const harness = await readyHarness()
+    harness.controller.setOobInputs(instruction, timeout)
+    harness.fake.queue("compress", dryRunResponse(planOverrides))
+    await harness.controller.previewOob()
+    return harness
+}
+
+test("OOB preview sends the dry-run payload and resolves the plan for display", async () => {
+    const harness = await readyHarness()
+    const { controller, fake } = harness
+    controller.setOobInputs("  keep notes  ", "120")
+    fake.queue("compress", dryRunResponse())
+
+    const pending = controller.previewOob()
+    assert.equal(controller.getState().oob.previewPending, true)
+    await pending
+
+    const state = controller.getState()
+    assert.equal(state.oob.previewPending, false)
+    assert.equal(state.oob.inputError, null)
+    assert.deepEqual(state.oob.preview, {
+        instruction: "Keep the API notes",
+        timeoutMinutes: 2,
+        permission: "allow",
+        before: 12000,
+    })
+    assert.deepEqual(fake.calls.at(-1), {
+        rpcId: "dcp",
+        method: "compress",
+        input: {
+            sessionID: "ses_abc",
+            instruction: "keep notes",
+            timeoutMinutes: 2,
+            dryRun: true,
+        },
+        options: { server: "srv-a", directory: "/work/project", timeout: 300 },
+    })
+
+    const beforeConfirm = harness.notifications()
+    controller.requestOobRun()
+    assert.equal(controller.getState().oob.confirmPending, true)
+    assert.ok(harness.notifications() > beforeConfirm)
+
+    controller.cancelOobConfirm()
+    assert.equal(controller.getState().oob.confirmPending, false)
+
+    const sameInputNotifications = harness.notifications()
+    controller.setOobInputs("changed", "120")
+    const changedNotifications = harness.notifications()
+    assert.ok(changedNotifications > sameInputNotifications)
+    controller.setOobInputs("changed", "120")
+    assert.equal(harness.notifications(), changedNotifications)
+
+    controller.requestOobRun()
+    controller.setOobInputs("changed again", "120")
+    assert.equal(controller.getState().oob.preview, null)
+    assert.equal(controller.getState().oob.confirmPending, false)
+})
+
+test("OOB preview rejects an out-of-range timeout without an RPC", async () => {
+    const harness = await readyHarness()
+    const callsBefore = harness.fake.calls.length
+    harness.controller.setOobInputs("", "0")
+
+    await harness.controller.previewOob()
+
+    const state = harness.controller.getState()
+    assert.equal(state.oob.inputError, "Enter a whole number of seconds from 1 to 240.")
+    assert.equal(state.oob.preview, null)
+    assert.equal(harness.fake.calls.length, callsBefore)
+})
+
+test("OOB preview is a no-op before a ready session or while compression is blocked", async () => {
+    const idle = makeHarness()
+    await idle.controller.previewOob()
+    assert.deepEqual(idle.fake.calls, [])
+
+    const blocked = await readyHarness({ canCompress: false, blockedReason: "waiting" })
+    const callsBefore = blocked.fake.calls.length
+    await blocked.controller.previewOob()
+    assert.equal(blocked.fake.calls.length, callsBefore)
+    assert.equal(blocked.controller.getState().oob.preview, null)
+})
+
+test("OOB preview maps typed and transport failures to distinct preview state", async () => {
+    const expected = [
+        ["permissionDenied", "permission-denied"],
+        ["alreadyRunning", "already-running"],
+        ["runFailed", "run-failed"],
+    ] as const
+    for (const [type, kind] of expected) {
+        const harness = await readyHarness()
+        harness.fake.queue("compress", typedError(type))
+        await harness.controller.previewOob()
+        assert.equal(harness.controller.getState().oob.previewFailure?.kind, kind)
+    }
+
+    const generic = await readyHarness()
+    generic.fake.queue("compress", failure(500))
+    await generic.controller.previewOob()
+    assert.deepEqual(generic.controller.getState().oob.previewFailure, {
+        kind: "preview-failed",
+        message: "DCP request failed (HTTP 500).",
+    })
+
+    const offline = await readyHarness()
+    offline.fake.setLive(false)
+    await offline.controller.previewOob()
+    assert.deepEqual(offline.controller.getState().oob.previewFailure, {
+        kind: "preview-failed",
+        message: RPC_MESSAGES.offline,
+    })
+})
+
+test("OOB preview responses from a replaced session are discarded", async () => {
+    const harness = await readyHarness()
+    const pending = harness.fake.defer("compress")
+    const preview = harness.controller.previewOob()
+
+    await harness.controller.activate(null)
+    pending.resolve(dryRunResponse())
+    await preview
+
+    const state = harness.controller.getState()
+    assert.equal(state.phase, "no-session")
+    assert.equal(state.oob.preview, null)
+    assert.equal(state.oob.previewPending, false)
+})
+
+test("OOB run requires a preview, permission allow and explicit confirmation", async () => {
+    const harness = await readyHarness()
+    const { controller, fake } = harness
+    const compressCalls = () => fake.calls.filter((call) => call.method === "compress")
+
+    await controller.runOob()
+    assert.equal(compressCalls().length, 0)
+
+    controller.setOobInputs("", "120")
+    fake.queue("compress", dryRunResponse({ permission: "ask" }))
+    await controller.previewOob()
+    controller.requestOobRun()
+    assert.equal(controller.getState().oob.confirmPending, false)
+    await controller.runOob()
+    assert.equal(compressCalls().length, 1)
+
+    const allow = await previewedHarness()
+    const beforeCancel = allow.notifications()
+    allow.controller.cancelOobConfirm()
+    assert.equal(allow.notifications(), beforeCancel)
+    await allow.controller.runOob()
+    assert.equal(allow.fake.calls.filter((call) => call.method === "compress").length, 1)
+})
+
+test("OOB run reports before/after/delta and refreshes the snapshot separately", async () => {
+    const harness = await previewedHarness()
+    const { controller, fake } = harness
+    controller.requestOobRun()
+    fake.queue("compress", liveResponse())
+    fake.queue("status", okStatus())
+    fake.queue("snapshot", okSnapshot({ context: { ...snapshotJson().context, liveTotal: 7000 } }))
+
+    await controller.runOob()
+
+    const state = controller.getState()
+    assert.deepEqual(state.oob.result, {
+        stopped: "completed",
+        before: 12000,
+        after: 8000,
+        chunks: 2,
+        rounds: 1,
+    })
+    assert.equal(state.oob.runPending, false)
+    assert.equal(state.oob.preview, null)
+    assert.equal(state.oob.failure, null)
+    assert.equal(state.snapshot?.context.liveTotal, 7000)
+    const methods = fake.calls.map((call) => call.method)
+    assert.deepEqual(methods.slice(-3), ["compress", "status", "snapshot"])
+    assert.deepEqual(fake.calls.at(-3)?.input, {
+        sessionID: "ses_abc",
+        instruction: "Keep the API notes",
+        timeoutMinutes: 2,
+        dryRun: false,
+    })
+
+    const optional = await previewedHarness()
+    optional.controller.requestOobRun()
+    optional.fake.queue(
+        "compress",
+        liveResponse({ chunks: undefined, rounds: undefined, stopped: "timeout" }),
+    )
+    optional.fake.queue("status", okStatus())
+    optional.fake.queue("snapshot", okSnapshot())
+    await optional.controller.runOob()
+    assert.deepEqual(optional.controller.getState().oob.result, {
+        stopped: "timeout",
+        before: 12000,
+        after: 8000,
+        chunks: null,
+        rounds: null,
+    })
+})
+
+test("OOB typed run failures are distinct and never retried or queued", async () => {
+    const expected = [
+        ["permissionDenied", "permission-denied"],
+        ["alreadyRunning", "already-running"],
+        ["runFailed", "run-failed"],
+    ] as const
+    for (const [type, kind] of expected) {
+        const harness = await previewedHarness()
+        harness.controller.requestOobRun()
+        harness.fake.queue("compress", typedError(type))
+        harness.fake.queue("status", okStatus())
+        harness.fake.queue("snapshot", okSnapshot())
+
+        await harness.controller.runOob()
+
+        const state = harness.controller.getState()
+        assert.equal(state.oob.failure?.kind, kind)
+        assert.equal(state.oob.runPending, false)
+        assert.equal(state.oob.preview, null)
+        assert.equal(harness.fake.calls.filter((call) => call.method === "compress").length, 2)
+    }
+})
+
+test("OOB run failures before sending report not started; lost responses are unknown", async () => {
+    const offline = await previewedHarness()
+    offline.fake.setLive(false)
+    offline.controller.requestOobRun()
+    await offline.controller.runOob()
+    assert.deepEqual(offline.controller.getState().oob.failure, {
+        kind: "not-started",
+        message: "OpenCode server is offline. Compression did not start.",
+    })
+
+    const unavailable = await previewedHarness()
+    unavailable.controller.requestOobRun()
+    unavailable.fake.queue("compress", { ok: false, status: 404, text: "not found" })
+    unavailable.fake.queue("status", okStatus())
+    unavailable.fake.queue("snapshot", okSnapshot())
+    await unavailable.controller.runOob()
+    assert.deepEqual(unavailable.controller.getState().oob.failure, {
+        kind: "not-started",
+        message: "Compression did not start: DCP server plugin not loaded",
+    })
+
+    const lostStatus = await previewedHarness()
+    lostStatus.controller.requestOobRun()
+    lostStatus.fake.queue("compress", { ok: true, status: 0, json: {} })
+    lostStatus.fake.queue("status", okStatus())
+    lostStatus.fake.queue("snapshot", okSnapshot())
+    await lostStatus.controller.runOob()
+    assert.equal(lostStatus.controller.getState().oob.failure?.kind, "unknown-outcome")
+
+    const thrown = await previewedHarness()
+    thrown.controller.requestOobRun()
+    await thrown.controller.runOob()
+    assert.equal(thrown.controller.getState().oob.failure?.kind, "unknown-outcome")
+
+    const untyped = await previewedHarness()
+    untyped.controller.requestOobRun()
+    untyped.fake.queue("compress", { ok: false, status: 500, text: "secret" })
+    untyped.fake.queue("status", okStatus())
+    untyped.fake.queue("snapshot", okSnapshot())
+    await untyped.controller.runOob()
+    assert.equal(untyped.controller.getState().oob.failure?.kind, "unknown-outcome")
+
+    const invalid = await previewedHarness()
+    invalid.controller.requestOobRun()
+    invalid.fake.queue("compress", { ok: true, status: 200, json: { dryRun: false } })
+    invalid.fake.queue("status", okStatus())
+    invalid.fake.queue("snapshot", okSnapshot())
+    await invalid.controller.runOob()
+    assert.equal(invalid.controller.getState().oob.failure?.kind, "unknown-outcome")
+    assert.match(
+        invalid.controller.getState().oob.failure?.message ?? "",
+        /will not retry or resubmit/,
+    )
+})
+
+test("OOB run responses from a replaced session are discarded and offline clears pending runs", async () => {
+    const harness = await previewedHarness()
+    const { controller, fake } = harness
+    controller.requestOobRun()
+    const pending = fake.defer("compress")
+    const run = controller.runOob()
+    assert.equal(controller.getState().oob.runPending, true)
+
+    await controller.connectionChanged(false)
+    const offline = controller.getState()
+    assert.equal(offline.phase, "offline")
+    assert.equal(offline.oob.runPending, false)
+
+    pending.resolve(liveResponse())
+    await run
+
+    const state = controller.getState()
+    assert.equal(state.oob.result, null)
+    assert.equal(state.oob.runPending, false)
+    assert.equal(state.phase, "offline")
 })
