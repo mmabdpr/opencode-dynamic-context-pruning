@@ -173,6 +173,7 @@ test("changed runtime and test files contain no coverage ignore pragmas", () => 
         ...listFiles("tests").filter((file) => /^tests\/gui.*\.test\.ts$/.test(file)),
         "scripts/verify-package.mjs",
         "scripts/cold-install.mjs",
+        "scripts/install-local.mjs",
     ]
     for (const file of files) {
         const source = read(file)
@@ -207,12 +208,18 @@ test("README documents Desktop GUI loading, capabilities and panel behavior", ()
         "300 seconds",
         "explicit Confirm run",
         "host's own session compact",
+        "scripts/install-local.mjs",
+        "Quit OpenCode Desktop completely",
+        "Cannot find package",
     ]) {
         assert.ok(flattened.includes(expected), `README missing ${expected}`)
     }
     const coldInstall = read("scripts/cold-install.mjs")
     assert.ok(coldInstall.includes("gui/plugin.toml"))
     assert.ok(coldInstall.includes("./gui-experimental"))
+    const installLocal = read("scripts/install-local.mjs")
+    assert.ok(installLocal.includes("gui/plugin.toml"))
+    assert.ok(installLocal.includes("./gui-experimental"))
     const verify = read("scripts/verify-package.mjs")
     assert.ok(verify.includes("isAllowedGuiSource"))
 })

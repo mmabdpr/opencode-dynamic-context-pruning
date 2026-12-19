@@ -31,6 +31,8 @@
         "build": "npm run clean && tsup && chmod +x dist/cli/main.js",
         "verify:package": "node scripts/verify-package.mjs",
         "verify:cold-install": "node scripts/cold-install.mjs",
+        "install:local": "node scripts/install-local.mjs",
+        "verify:local-install": "node scripts/install-local.mjs --verify-only",
         "check:package": "npm run build && npm run verify:package",
         "prepublishOnly": "npm run check:package",
         "dev": "opencode plugin dev",
