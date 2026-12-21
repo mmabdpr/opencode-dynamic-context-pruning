@@ -86,6 +86,11 @@ PNGs from an earlier matrix and the narrow-width limitation probes. It is
 superseded by the 16-step `555b076` set and by the current head; do not cite
 either historical PNG count as the current matrix.
 
+The user granted an explicit historical-evidence exception for the affected
+earlier runs; see `tests/visual/vm-runs/HISTORICAL-EVIDENCE-EXCEPTION.md`.
+The exception applies only to those historical records and does not alter
+R-0016 or R-0014 for future runs.
+
 Real-host screenshots are supported at 768 and 1128 only. The 320 and 480
 matrix points are covered by the Layer A journey driver
 (`tests/gui-journeys.test.ts`). OpenCode Desktop 2.6.4 on Linux clamps a
