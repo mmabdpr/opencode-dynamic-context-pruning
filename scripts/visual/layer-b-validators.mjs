@@ -10,6 +10,332 @@ export const HOST_LIMITATION_EVIDENCE =
 
 const EPSILON = 0.5
 
+const OFFLINE_TEXT = "OpenCode server is offline."
+const IDLE_TEXT = "Select a session to see DCP stats."
+const LOADING_TEXT = "Loading DCP stats…"
+const SAVING_TEXT = "Saving…"
+const UNAVAILABLE_BADGE = "DCP unavailable"
+const AVAILABLE_BADGE = "DCP available"
+const DISABLED_BADGE = "Controls disabled"
+const DISABLED_TEXT = "DCP controls are disabled."
+const EMPTY_TEXT = "No DCP data for this session yet."
+const UNKNOWN_OUTCOME_TEXT =
+    "Outcome unknown: the response was lost before it arrived. The run may still be active; check the session before trying again. The panel will not retry or resubmit."
+const RUN_FAILED_TEXT =
+    "The out-of-band compression run failed. Check the refreshed snapshot before trying again; the panel will not retry."
+const HELP_TEXT =
+    "Pauses automatic compression nudges for this session. Other automatic pruning may still run."
+const RUNNING_TEXT =
+    "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run."
+
+function requirement(requiredTexts, requiredKeys, forbiddenTexts = [], forbiddenKeys = []) {
+    return Object.freeze({
+        requiredTexts: Object.freeze([...requiredTexts]),
+        requiredKeys: Object.freeze([...requiredKeys]),
+        forbiddenTexts: Object.freeze([...forbiddenTexts]),
+        forbiddenKeys: Object.freeze([...forbiddenKeys]),
+    })
+}
+
+// Canonical per-step token requirements live with the validator so a manifest
+// cannot weaken or clear its own checks.
+export const LAYER_B_STEP_REQUIREMENTS = Object.freeze({
+    "ready-connected/loading": requirement([LOADING_TEXT], ["panel-loading"], [], ["context-card"]),
+    "ready-connected/ready": requirement(
+        [
+            "DCP",
+            AVAILABLE_BADGE,
+            "v4.0.0 · 8c2fff1",
+            "Context",
+            "~31,500 tokens · current estimate",
+            "This session",
+        ],
+        ["context-card", "session-stats-card"],
+        [LOADING_TEXT, EMPTY_TEXT],
+        ["panel-loading", "empty-data"],
+    ),
+    "no-session/idle": requirement(
+        ["DCP", IDLE_TEXT, "Refresh"],
+        ["panel-message"],
+        [LOADING_TEXT, EMPTY_TEXT],
+        ["context-card", "panel-loading"],
+    ),
+    "no-session/no-session": requirement(
+        ["New session"],
+        ["home-page"],
+        [IDLE_TEXT, OFFLINE_TEXT, EMPTY_TEXT],
+        [],
+    ),
+    "no-agent/loading": requirement(
+        ["No agent selected for this session.", LOADING_TEXT],
+        ["panel-loading", "agent-warning"],
+        [],
+        ["context-card"],
+    ),
+    "no-agent/ready": requirement(
+        [
+            "No agent selected for this session.",
+            AVAILABLE_BADGE,
+            "Manual mode",
+            "Compress out of band",
+            "Preview",
+            "Run compression",
+        ],
+        ["context-card", "agent-warning", "manual-card", "oob-card", "oob-preview", "oob-run"],
+        [LOADING_TEXT, EMPTY_TEXT],
+        ["panel-loading", "empty-data"],
+    ),
+    "chat-switch/before": requirement(
+        [AVAILABLE_BADGE, "Context"],
+        ["context-card"],
+        ["No agent selected for this session."],
+        [],
+    ),
+    "chat-switch/action": requirement(
+        ["No agent selected for this session.", LOADING_TEXT],
+        ["panel-loading", "agent-warning"],
+        [],
+        ["context-card"],
+    ),
+    "chat-switch/after": requirement(
+        ["No agent selected for this session.", AVAILABLE_BADGE],
+        ["context-card", "agent-warning"],
+    ),
+    "chat-switch/agent-appears": requirement(
+        [AVAILABLE_BADGE, "Context"],
+        ["context-card"],
+        ["No agent selected for this session.", LOADING_TEXT],
+        ["agent-warning", "panel-loading"],
+    ),
+    "disabled/loading": requirement([LOADING_TEXT], ["panel-loading"]),
+    "disabled/disabled": requirement(
+        [DISABLED_BADGE, "v4.0.0 · 8c2fff1", DISABLED_TEXT, "Refresh"],
+        ["panel-message"],
+        [LOADING_TEXT, EMPTY_TEXT],
+        ["context-card", "panel-loading"],
+    ),
+    "connection-lost/connected": requirement(
+        [AVAILABLE_BADGE, "Context"],
+        ["context-card"],
+        [OFFLINE_TEXT],
+        ["panel-notice"],
+    ),
+    "connection-lost/offline": requirement(
+        [UNAVAILABLE_BADGE, "v4.0.0 · 8c2fff1", OFFLINE_TEXT, "Context"],
+        ["panel-notice", "context-card"],
+        [],
+        ["panel-loading"],
+    ),
+    "connection-lost/reconnecting": requirement([LOADING_TEXT], ["panel-loading"]),
+    "connection-lost/reconnected": requirement(
+        [AVAILABLE_BADGE, "Context", "~31,500 tokens · current estimate"],
+        ["context-card"],
+        [OFFLINE_TEXT, LOADING_TEXT],
+        ["panel-notice", "panel-loading"],
+    ),
+    "status-error/loading": requirement([LOADING_TEXT], ["panel-loading"]),
+    "status-error/error": requirement(
+        [UNAVAILABLE_BADGE, "DCP request failed (HTTP 500).", "Refresh"],
+        ["panel-message"],
+        [LOADING_TEXT, EMPTY_TEXT],
+        ["context-card", "panel-loading"],
+    ),
+    "status-error/recovered": requirement(
+        [AVAILABLE_BADGE, "v4.0.0 · 8c2fff1", "Context"],
+        ["context-card"],
+        ["DCP request failed", LOADING_TEXT],
+        ["panel-message", "panel-loading"],
+    ),
+    "refresh/before": requirement(
+        [AVAILABLE_BADGE, "Context", "~31,500 tokens · current estimate"],
+        ["context-card"],
+    ),
+    "refresh/loading": requirement(
+        ["Refreshing DCP stats…", "Compress out of band", "Preview"],
+        ["oob-card", "oob-preview"],
+        [],
+        ["panel-loading"],
+    ),
+    "refresh/after": requirement(
+        [AVAILABLE_BADGE, "Context", "~42,000 tokens · current estimate"],
+        ["context-card"],
+        ["Refreshing DCP stats…", LOADING_TEXT, "~31,500 tokens · current estimate"],
+        ["panel-loading"],
+    ),
+    "stats-empty/loading": requirement([LOADING_TEXT], ["panel-loading"]),
+    "stats-empty/empty": requirement(
+        [AVAILABLE_BADGE, EMPTY_TEXT, "~0 tokens · current estimate"],
+        ["empty-data", "context-card"],
+        [LOADING_TEXT],
+        ["panel-loading"],
+    ),
+    "manual-mode/off": requirement(["Manual mode", "Off", HELP_TEXT], ["manual-card"]),
+    "manual-mode/saving": requirement(["Manual mode", "Off", SAVING_TEXT], ["manual-card"]),
+    "manual-mode/verifying": requirement(["Manual mode", "Off", SAVING_TEXT], ["manual-card"]),
+    "manual-mode/on": requirement(
+        ["Manual mode", "On", HELP_TEXT, "~36,000 tokens · current estimate"],
+        ["manual-card"],
+        [SAVING_TEXT, "~31,500 tokens · current estimate"],
+    ),
+    "oob-preview-cancel/off": requirement(
+        ["Compress out of band", "Preview", "Run compression"],
+        ["oob-card", "oob-preview", "oob-run"],
+        [],
+        ["oob-progress", "oob-result"],
+    ),
+    "oob-preview-cancel/preview-pending": requirement(
+        ["Resolving the compression plan…", "Compress out of band"],
+        ["oob-card"],
+        [],
+        ["oob-preview-details"],
+    ),
+    "oob-preview-cancel/preview": requirement(
+        [
+            "Preview only — nothing has run yet.",
+            "Resolved instruction:",
+            "Timeout:",
+            "Projected context before:",
+        ],
+        ["oob-preview-details", "oob-run"],
+        [],
+        ["oob-progress", "oob-result"],
+    ),
+    "oob-preview-cancel/confirm": requirement(
+        ["Confirm run", "Back", "Preview only — nothing has run yet."],
+        ["oob-confirm", "oob-confirm-back"],
+        [],
+        ["oob-progress", "oob-result"],
+    ),
+    "oob-preview-cancel/cancel": requirement(
+        ["Preview only — nothing has run yet.", "Run compression"],
+        ["oob-run", "oob-preview-details"],
+        [],
+        ["oob-confirm", "oob-confirm-back", "oob-progress", "oob-result"],
+    ),
+    "oob-run-success/confirm": requirement(
+        ["Confirm run", "Back", "Preview only — nothing has run yet."],
+        ["oob-confirm", "oob-confirm-back"],
+        [],
+        ["oob-progress", "oob-result"],
+    ),
+    "oob-run-success/running": requirement(
+        [RUNNING_TEXT],
+        ["oob-progress", "oob-card"],
+        [],
+        ["oob-result"],
+    ),
+    "oob-run-success/success": requirement(
+        [
+            "Last out-of-band result",
+            "Completed",
+            "Context before",
+            "Context after",
+            "Token delta",
+            "Rounds",
+            "Chunks",
+        ],
+        ["oob-result", "oob-card"],
+        [],
+        ["oob-progress"],
+    ),
+    "oob-run-error/running": requirement(
+        [RUNNING_TEXT],
+        ["oob-progress", "oob-card"],
+        [],
+        ["oob-result"],
+    ),
+    "oob-run-error/error": requirement(
+        [RUN_FAILED_TEXT, "Compress out of band"],
+        ["oob-card"],
+        ["Last out-of-band result"],
+        ["oob-progress", "oob-result"],
+    ),
+    "oob-outcome-unknown/running": requirement(
+        [RUNNING_TEXT],
+        ["oob-progress", "oob-card"],
+        [],
+        ["oob-result"],
+    ),
+    "oob-outcome-unknown/outcome-unknown": requirement(
+        [UNKNOWN_OUTCOME_TEXT, "Compress out of band"],
+        ["oob-card"],
+        ["Last out-of-band result"],
+        ["oob-progress", "oob-result"],
+    ),
+    "all-time/closed": requirement(
+        ["All-time DCP stats"],
+        ["all-time", "all-time-trigger"],
+        [],
+        ["panel-loading", "panel-message", "empty-data"],
+    ),
+    "all-time/open": requirement(
+        [
+            "All-time DCP stats",
+            "Estimated tokens pruned",
+            "Tools pruned",
+            "Messages pruned",
+            "Sessions with recorded pruning",
+        ],
+        ["all-time", "all-time-trigger"],
+    ),
+})
+
+export function stepRequirements(journeyID, stepID) {
+    const key = canonicalKey(journeyID, stepID)
+    if (!Object.prototype.hasOwnProperty.call(LAYER_B_STEP_REQUIREMENTS, key)) {
+        throw new Error(`no canonical token requirements for ${key}`)
+    }
+    const required = LAYER_B_STEP_REQUIREMENTS[key]
+    return {
+        requiredTexts: [...required.requiredTexts],
+        requiredKeys: [...required.requiredKeys],
+        forbiddenTexts: [...required.forbiddenTexts],
+        forbiddenKeys: [...required.forbiddenKeys],
+    }
+}
+
+function validateStepRequirements(matrix) {
+    const errors = []
+    const canonicalKeys = new Set()
+    const journeys = Array.isArray(matrix?.journeys) ? matrix.journeys : []
+    for (const journey of journeys) {
+        const steps = Array.isArray(journey?.steps) ? journey.steps : []
+        for (const step of steps) {
+            if (strings(journey?.id) && strings(step?.id)) {
+                canonicalKeys.add(canonicalKey(journey.id, step.id))
+            }
+        }
+    }
+    for (const key of canonicalKeys) {
+        if (!Object.prototype.hasOwnProperty.call(LAYER_B_STEP_REQUIREMENTS, key)) {
+            errors.push(`canonical step ${key} has no token requirements`)
+        }
+    }
+    for (const [key, tokens] of Object.entries(LAYER_B_STEP_REQUIREMENTS)) {
+        if (!canonicalKeys.has(key)) {
+            errors.push(`token requirements include unknown step ${key}`)
+        }
+        for (const field of ["requiredTexts", "requiredKeys", "forbiddenTexts", "forbiddenKeys"]) {
+            const values = tokens?.[field]
+            if (
+                !Array.isArray(values) ||
+                values.some((value) => !strings(value)) ||
+                new Set(values).size !== values.length
+            ) {
+                errors.push(`${key} has invalid canonical tokens.${field}`)
+            }
+        }
+        if (
+            Array.isArray(tokens?.requiredTexts) &&
+            Array.isArray(tokens?.requiredKeys) &&
+            tokens.requiredTexts.length + tokens.requiredKeys.length === 0
+        ) {
+            errors.push(`${key} must require at least one visible token`)
+        }
+    }
+    return errors
+}
+
 function canonicalValue(value) {
     if (Array.isArray(value)) return value.map(canonicalValue)
     if (value && typeof value === "object") {
@@ -130,17 +456,111 @@ function expectedSteps(matrix, widths) {
     return expected
 }
 
-function checkScopeTokens(step, tree, scope, errors) {
-    const tokens = step.tokens
-    if (!tokens || typeof tokens !== "object") {
-        errors.push(`${step.journey}/${step.width}/${step.step} has no token checks`)
-        return
-    }
-    for (const field of ["requiredTexts", "forbiddenTexts", "requiredKeys", "forbiddenKeys"]) {
-        if (!Array.isArray(tokens[field]) || tokens[field].some((value) => !strings(value))) {
-            errors.push(`${step.journey}/${step.width}/${step.step} has invalid tokens.${field}`)
-            return
+function horizontalOverflow(inner, outer) {
+    const left = outer[0] - (inner[0] + inner[2])
+    const right = inner[0] + inner[2] - (outer[0] + outer[2])
+    return Math.max(0, left, right) > EPSILON
+}
+
+function verticalOverflow(inner, outer) {
+    const top = outer[1] - (inner[1] + inner[3])
+    const bottom = inner[1] + inner[3] - (outer[1] + outer[3])
+    return Math.max(0, top, bottom) > EPSILON
+}
+
+function finiteRect(rect) {
+    return Array.isArray(rect) && rect.length === 4 && rect.every((value) => Number.isFinite(value))
+}
+
+function parentPath(elementPath) {
+    const index = elementPath.lastIndexOf("/")
+    return index > 0 ? elementPath.slice(0, index) : ""
+}
+
+function recomputePanelGeometry(tree, width) {
+    const elements = Array.isArray(tree?.elements) ? tree.elements : []
+    const mounted = elements.filter((element) => isPanelElement(element))
+    if (mounted.length === 0) {
+        return {
+            ok: false,
+            reason: "missing dcp-panel",
+            panel: null,
+            panelSummary: null,
+            failures: ["missing dcp-panel"],
         }
+    }
+    const bounds = [0, 0, width, tree?.viewport?.[1]]
+    const panel = mounted.find((element) => visibleRect(element.rect, bounds)) ?? null
+    if (!panel) {
+        return {
+            ok: false,
+            reason: "dcp-panel is not visible in the viewport",
+            panel: null,
+            panelSummary: null,
+            failures: ["dcp-panel is not visible in the viewport"],
+        }
+    }
+    const failures = []
+    if (!(panel.rect[2] <= width + EPSILON)) {
+        failures.push(
+            `panel width ${panel.rect[2]} exceeds viewport width ${width} ` +
+                `(rect ${JSON.stringify(panel.rect)})`,
+        )
+    }
+    const byPath = new Map(elements.map((element) => [element.path, element]))
+    const descendants = elements.filter(
+        (element) => typeof element?.path === "string" && element.path.startsWith(`${panel.path}/`),
+    )
+    for (const element of descendants) {
+        if (!finiteRect(element.rect)) {
+            failures.push(`${element.path} has an invalid rect`)
+            continue
+        }
+        if (element.rect[2] < 0 || element.rect[3] < 0) {
+            failures.push(`${element.path} has a negative size`)
+        }
+        if (horizontalOverflow(element.rect, panel.rect)) {
+            failures.push(
+                `${element.key ?? element.path} overflows the panel horizontally ` +
+                    `(${JSON.stringify(element.rect)} vs ${JSON.stringify(panel.rect)})`,
+            )
+        }
+    }
+    for (const element of descendants) {
+        if (!finiteRect(element.rect)) continue
+        const parent = byPath.get(parentPath(element.path))
+        if (!parent || parent.clips !== true || !finiteRect(parent.rect)) continue
+        if (horizontalOverflow(element.rect, parent.rect)) {
+            failures.push(
+                `${element.key ?? element.path} is horizontally clipped by ${parent.key ?? parent.path} ` +
+                    `(${JSON.stringify(element.rect)} vs ${JSON.stringify(parent.rect)})`,
+            )
+        }
+        const scrollOwner =
+            parent.key === "dcp-panel" ||
+            isPanelElement(parent) ||
+            String(parent.key ?? "").includes("scroll") ||
+            String(parent.path).includes("scroll")
+        if (!scrollOwner && verticalOverflow(element.rect, parent.rect)) {
+            failures.push(
+                `${element.key ?? element.path} is vertically clipped by ${parent.key ?? parent.path} ` +
+                    `(${JSON.stringify(element.rect)} vs ${JSON.stringify(parent.rect)})`,
+            )
+        }
+    }
+    return {
+        ok: failures.length === 0,
+        reason: failures[0] ?? null,
+        panel,
+        panelSummary: { key: panel.key ?? null, path: panel.path, rect: panel.rect },
+        failures,
+    }
+}
+
+function checkScopeTokens(label, tokens, tree, scope, errors) {
+    if (!tokens || typeof tokens !== "object") {
+        errors.push(`${label} has no canonical token checks`)
+        return
     }
     const elements = Array.isArray(tree?.elements) ? tree.elements : []
     const scoped =
@@ -152,15 +572,13 @@ function checkScopeTokens(step, tree, scope, errors) {
                       (element.path === scope.path || element.path.startsWith(`${scope.path}/`)),
               )
     if (scope.bounds === null) {
-        errors.push(`${step.journey}/${step.width}/${step.step} has no bounds for token checks`)
+        errors.push(`${label} has no bounds for token checks`)
         return
     }
     const visible = (element) => visibleRect(element?.rect, scope.bounds)
     for (const key of tokens.requiredKeys) {
         const match = scoped.find((element) => element.key === key && visible(element))
-        if (!match) {
-            errors.push(`${step.journey}/${step.width}/${step.step} is missing visible key ${key}`)
-        }
+        if (!match) errors.push(`${label} is missing visible key ${key}`)
     }
     for (const required of tokens.requiredTexts) {
         const match = scoped.find((element) => {
@@ -168,14 +586,12 @@ function checkScopeTokens(step, tree, scope, errors) {
             return text.includes(required) && visible(element)
         })
         if (!match) {
-            errors.push(
-                `${step.journey}/${step.width}/${step.step} is missing visible text ${JSON.stringify(required)}`,
-            )
+            errors.push(`${label} is missing visible text ${JSON.stringify(required)}`)
         }
     }
     for (const key of tokens.forbiddenKeys) {
         if (scoped.some((element) => element.key === key)) {
-            errors.push(`${step.journey}/${step.width}/${step.step} contains forbidden key ${key}`)
+            errors.push(`${label} contains forbidden key ${key}`)
         }
     }
     for (const forbidden of tokens.forbiddenTexts) {
@@ -183,9 +599,7 @@ function checkScopeTokens(step, tree, scope, errors) {
             (element) => typeof element?.text === "string" && element.text.includes(forbidden),
         )
         if (match) {
-            errors.push(
-                `${step.journey}/${step.width}/${step.step} contains forbidden text ${JSON.stringify(forbidden)}`,
-            )
+            errors.push(`${label} contains forbidden text ${JSON.stringify(forbidden)}`)
         }
     }
 }
@@ -201,6 +615,7 @@ export function validateRunManifest(manifest, matrix, io) {
         return ["validator io must provide readTree and readPng"]
     }
     errors.push(...validateCanonicalMatrix(matrix))
+    errors.push(...validateStepRequirements(matrix))
     if (manifest.schemaVersion !== 1) errors.push("manifest.schemaVersion must be 1")
     if (manifest.layer !== "B") errors.push("manifest.layer must be B")
     if (manifest.evidenceScope !== "real-host")
@@ -314,6 +729,12 @@ export function validateRunManifest(manifest, matrix, io) {
         if (tree.viewport[0] !== step.width) {
             errors.push(`${label} captured tree viewport width is not the actual width`)
         }
+        const requiredTokens = LAYER_B_STEP_REQUIREMENTS[canonical]
+        if (!requiredTokens) {
+            errors.push(`${label} has no canonical token requirements`)
+        } else if (canonicalJson(step.tokens) !== canonicalJson(requiredTokens)) {
+            errors.push(`${label} tokens do not match the canonical step requirements`)
+        }
         if (!step.geometry || typeof step.geometry !== "object") {
             errors.push(`${label} has no geometry report`)
             return
@@ -342,6 +763,9 @@ export function validateRunManifest(manifest, matrix, io) {
         if (step.capture === "viewport-absent") {
             if (step.panel !== null) errors.push(`${label} absent capture must have panel null`)
             if (step.geometry.absent !== true) errors.push(`${label} geometry.absent must be true`)
+            if (step.geometry.panel !== null) {
+                errors.push(`${label} absent geometry.panel must be null`)
+            }
             const anyPanel = (tree.elements ?? []).some(isPanelElement)
             if (anyPanel) errors.push(`${label} absent capture still contains a DCP panel`)
             if (step.snap.width !== bounds[2] || step.snap.height !== bounds[3]) {
@@ -350,8 +774,17 @@ export function validateRunManifest(manifest, matrix, io) {
             if (png.width !== bounds[2] || png.height !== bounds[3]) {
                 errors.push(`${label} absent PNG dimensions must equal the viewport`)
             }
-            checkScopeTokens(step, tree, { path: null, bounds }, errors)
+            if (requiredTokens) {
+                checkScopeTokens(label, requiredTokens, tree, { path: null, bounds }, errors)
+            }
         } else {
+            const computed = recomputePanelGeometry(tree, step.width)
+            if (!computed.ok) {
+                errors.push(
+                    `${label} captured tree geometry failed: ${computed.failures.join("; ")}`,
+                )
+            }
+            const recomputed = computed.panelSummary
             const panel = step.panel
             if (
                 !panel ||
@@ -360,28 +793,46 @@ export function validateRunManifest(manifest, matrix, io) {
                 !strings(panel.path)
             ) {
                 errors.push(`${label} panel metadata is invalid`)
-                return
+            } else if (!recomputed) {
+                errors.push(`${label} captured tree has no visible panel to match metadata`)
+            } else if (canonicalJson(panel) !== canonicalJson(recomputed)) {
+                errors.push(`${label} panel metadata differs from the captured tree`)
             }
-            if (!visibleRect(panel.rect, bounds))
+            if (recomputed) {
+                if (
+                    !step.geometry.panel ||
+                    canonicalJson(step.geometry.panel) !== canonicalJson(recomputed)
+                ) {
+                    errors.push(
+                        `${label} geometry.panel differs from the recomputed captured panel`,
+                    )
+                }
+            } else {
+                errors.push(`${label} geometry.panel has no captured panel to validate`)
+            }
+            const effectivePanel = recomputed ?? (panel?.path && panel?.rect ? panel : null)
+            if (!effectivePanel) return
+            if (!visibleRect(effectivePanel.rect, bounds))
                 errors.push(`${label} panel rect is outside the viewport`)
-            if (panel.rect[2] > bounds[2] + EPSILON)
+            if (effectivePanel.rect[2] > bounds[2] + EPSILON)
                 errors.push(`${label} panel exceeds the viewport width`)
-            const treePanel = (tree.elements ?? []).find(
-                (element) => element.path === panel.path && isPanelElement(element),
-            )
-            if (!treePanel) errors.push(`${label} panel is missing from the captured tree`)
-            else if (canonicalJson(treePanel.rect) !== canonicalJson(panel.rect)) {
-                errors.push(`${label} panel rect differs from the captured tree`)
-            }
-            const expectedSnapWidth = Math.ceil(panel.rect[2] * step.snap.scale)
-            const expectedSnapHeight = Math.ceil(panel.rect[3] * step.snap.scale)
+            const expectedSnapWidth = Math.ceil(effectivePanel.rect[2] * step.snap.scale)
+            const expectedSnapHeight = Math.ceil(effectivePanel.rect[3] * step.snap.scale)
             if (step.snap.width !== expectedSnapWidth || step.snap.height !== expectedSnapHeight) {
                 errors.push(`${label} snap dimensions do not match the panel rect`)
             }
             if (step.geometry.absent === true) {
                 errors.push(`${label} panel capture cannot be marked absent`)
             }
-            checkScopeTokens(step, tree, { path: panel.path, bounds: panel.rect }, errors)
+            if (requiredTokens) {
+                checkScopeTokens(
+                    label,
+                    requiredTokens,
+                    tree,
+                    { path: effectivePanel.path, bounds: effectivePanel.rect },
+                    errors,
+                )
+            }
         }
     })
     for (const state of matrix.requiredStates) {

@@ -4,8 +4,10 @@ import { LAYER_A_MATRIX } from "./matrix.ts"
 import {
     EXPECTED_ABSENT_STEPS,
     LAYER_A_ONLY_WIDTHS,
+    LAYER_B_STEP_REQUIREMENTS,
     REAL_HOST_WIDTHS,
     matrixDigest,
+    stepRequirements,
     validateCanonicalMatrix,
     validateRunManifest,
 } from "../../scripts/visual/layer-b-validators.mjs"
@@ -20,6 +22,7 @@ interface TestElement {
     text: string | null
     disabled: boolean
     rect: Rect
+    clips?: boolean
 }
 
 interface TestTree {
@@ -95,57 +98,77 @@ interface TestManifest {
     steps: ManifestStep[]
 }
 
-function panelTree(width: number): TestTree {
-    const panelRect: Rect = [0, 0, width, 500]
-    return {
-        viewport: [width, 600],
-        elements: [
-            {
-                path: "zoom/panel",
-                key: "dcp-panel",
-                role: "panel",
-                label: "DCP",
-                text: null,
-                disabled: false,
-                rect: panelRect,
-            },
-            {
-                path: "zoom/panel/title",
-                key: "label",
-                role: "text",
-                label: null,
-                text: "DCP",
-                disabled: false,
-                rect: [10, 10, 80, 20],
-            },
-        ],
-    }
-}
-
-function absentTree(width: number): TestTree {
-    return {
-        viewport: [width, 600],
-        elements: [
-            {
-                path: "zoom/#0/home-page",
-                key: "home-page",
+function canonicalTree(step: ManifestStep): TestTree {
+    const width = step.width
+    const tokens = stepRequirements(step.journey, step.step)
+    const viewport: [number, number] = [width, 600]
+    if (step.capture === "viewport-absent") {
+        const elements: TestElement[] = []
+        let y = 20
+        for (const key of tokens.requiredKeys) {
+            elements.push({
+                path: `zoom/#0/${key}`,
+                key,
                 role: "group",
-                label: "Home",
+                label: key,
                 text: null,
                 disabled: false,
-                rect: [0, 40, width, 560],
-            },
-            {
-                path: "zoom/#0/home-page/title",
+                rect: [10, y, Math.min(200, width - 20), 20],
+            })
+            y += 25
+        }
+        tokens.requiredTexts.forEach((text, index) => {
+            elements.push({
+                path: `zoom/#0/req-text-${index}`,
                 key: "label",
                 role: "text",
                 label: null,
-                text: "Home",
+                text,
                 disabled: false,
-                rect: [20, 60, 80, 20],
-            },
-        ],
+                rect: [10, y, Math.min(200, width - 20), 20],
+            })
+            y += 25
+        })
+        return { viewport, elements }
     }
+    const elements: TestElement[] = [
+        {
+            path: "zoom/panel",
+            key: "dcp-panel",
+            role: "panel",
+            label: "DCP",
+            text: null,
+            disabled: false,
+            rect: [0, 0, width, 500],
+        },
+    ]
+    let y = 10
+    for (const key of tokens.requiredKeys) {
+        if (key === "dcp-panel") continue
+        elements.push({
+            path: `zoom/panel/${key}`,
+            key,
+            role: "group",
+            label: key,
+            text: null,
+            disabled: false,
+            rect: [10, y, Math.min(200, width - 20), 20],
+        })
+        y += 25
+    }
+    tokens.requiredTexts.forEach((text, index) => {
+        elements.push({
+            path: `zoom/panel/req-text-${index}`,
+            key: "label",
+            role: "text",
+            label: null,
+            text,
+            disabled: false,
+            rect: [10, y, Math.min(200, width - 20), 20],
+        })
+        y += 25
+    })
+    return { viewport, elements }
 }
 
 function memoryIo(manifest: TestManifest): {
@@ -162,9 +185,7 @@ function memoryIo(manifest: TestManifest): {
         readTree: (relative) => {
             const step = manifest.steps.find((candidate) => candidate.tree === relative)
             if (!step) return null
-            return step.capture === "viewport-absent"
-                ? absentTree(step.width)
-                : panelTree(step.width)
+            return canonicalTree(step)
         },
         readPng: (relative) => pngs.get(relative) ?? null,
     }
@@ -181,6 +202,7 @@ function makeManifest(): TestManifest {
                 const snap = absent
                     ? { frame: 1, window: "window", width, height: 600, scale: 1, bytes: 2048 }
                     : { frame: 1, window: "window", width, height: 500, scale: 1, bytes: 2048 }
+                const canonicalTokens = stepRequirements(journey.id, step.id)
                 steps.push({
                     journey: journey.id,
                     width,
@@ -204,19 +226,12 @@ function makeManifest(): TestManifest {
                               absent: true,
                           }
                         : { ok: true, reason: null, panel, failures: [] },
-                    tokens: absent
-                        ? {
-                              requiredTexts: ["Home"],
-                              requiredKeys: ["home-page"],
-                              forbiddenTexts: [],
-                              forbiddenKeys: [],
-                          }
-                        : {
-                              requiredTexts: ["DCP"],
-                              requiredKeys: ["dcp-panel"],
-                              forbiddenTexts: [],
-                              forbiddenKeys: [],
-                          },
+                    tokens: {
+                        requiredTexts: [...canonicalTokens.requiredTexts],
+                        requiredKeys: [...canonicalTokens.requiredKeys],
+                        forbiddenTexts: [...canonicalTokens.forbiddenTexts],
+                        forbiddenKeys: [...canonicalTokens.forbiddenKeys],
+                    },
                     assertions: {},
                 })
             }
@@ -392,31 +407,210 @@ test("manifest validator rejects absent PNG or tree and PNG dimension mismatches
     assertInvalid(wrongSnap, memoryIo(wrongSnap), "snap dimensions")
 })
 
-test("manifest validator rejects missing required tokens and visible forbidden tokens", () => {
-    const missingToken = makeManifest()
-    const panelIndex = missingToken.steps.findIndex((step) => step.capture === "panel")
-    missingToken.steps[panelIndex] = {
-        ...missingToken.steps[panelIndex],
+test("canonical token requirements cover the matrix and cannot be cleared or weakened by a manifest", () => {
+    const canonicalKeys = new Set<string>()
+    for (const journey of LAYER_A_MATRIX.journeys) {
+        for (const step of journey.steps) {
+            canonicalKeys.add(`${journey.id}/${step.id}`)
+            const required = stepRequirements(journey.id, step.id)
+            assert.ok(
+                required.requiredTexts.length + required.requiredKeys.length > 0,
+                `${journey.id}/${step.id} must require a visible token`,
+            )
+            assert.throws(() => stepRequirements(journey.id, "not-a-step"))
+        }
+    }
+    assert.equal(canonicalKeys.size, 42)
+    assert.deepEqual(Object.keys(LAYER_B_STEP_REQUIREMENTS).sort(), [...canonicalKeys].sort())
+
+    const cleared = makeManifest()
+    const target = cleared.steps.find(
+        (step) => step.journey === "ready-connected" && step.step === "loading",
+    )
+    assert.ok(target)
+    target.tokens = {
+        requiredTexts: [],
+        requiredKeys: [],
+        forbiddenTexts: [],
+        forbiddenKeys: [],
+    }
+    assertInvalid(cleared, memoryIo(cleared), "cleared manifest tokens")
+
+    const tampered = makeManifest()
+    const targetIndex = tampered.steps.findIndex(
+        (step) => step.journey === "ready-connected" && step.step === "loading",
+    )
+    assert.ok(targetIndex >= 0)
+    tampered.steps[targetIndex] = {
+        ...tampered.steps[targetIndex],
         tokens: {
-            ...missingToken.steps[panelIndex].tokens,
+            ...tampered.steps[targetIndex].tokens,
             requiredTexts: ["Definitely not rendered"],
         },
     }
-    assertInvalid(missingToken, memoryIo(missingToken), "missing required token")
+    assertInvalid(tampered, memoryIo(tampered), "tampered manifest text requirement")
 
-    const missingKey = makeManifest()
-    missingKey.steps[panelIndex] = {
-        ...missingKey.steps[panelIndex],
-        tokens: { ...missingKey.steps[panelIndex].tokens, requiredKeys: ["not-rendered"] },
+    const manifest = makeManifest()
+    const step = manifest.steps.find(
+        (candidate) => candidate.journey === "ready-connected" && candidate.step === "loading",
+    )
+    assert.ok(step)
+    const io = memoryIo(manifest)
+    const readTree = io.readTree
+    io.readTree = (relative) => {
+        const tree = readTree(relative)
+        if (relative !== step.tree || !tree) return tree
+        const mutated = structuredClone(tree)
+        mutated.elements = mutated.elements.filter(
+            (element) =>
+                element.key !== "panel-loading" &&
+                !(element.text ?? "").includes("Loading DCP stats…"),
+        )
+        return mutated
     }
-    assertInvalid(missingKey, memoryIo(missingKey), "missing required key")
+    assertInvalid(manifest, io, "tree missing canonical required tokens")
+})
 
-    const forbidden = makeManifest()
-    forbidden.steps[panelIndex] = {
-        ...forbidden.steps[panelIndex],
-        tokens: { ...forbidden.steps[panelIndex].tokens, forbiddenTexts: ["DCP"] },
+test("manifest validator rejects visible forbidden tokens from the canonical table", () => {
+    const missingForbiddenKey = makeManifest()
+    const noAgent = missingForbiddenKey.steps.find(
+        (step) => step.journey === "no-agent" && step.step === "ready",
+    )
+    assert.ok(noAgent)
+    const io = memoryIo(missingForbiddenKey)
+    const readTree = io.readTree
+    io.readTree = (relative) => {
+        const tree = readTree(relative)
+        if (relative !== noAgent.tree || !tree) return tree
+        const mutated = structuredClone(tree)
+        mutated.elements.push({
+            path: "zoom/panel/forbidden-key",
+            key: "panel-loading",
+            role: "group",
+            label: null,
+            text: null,
+            disabled: false,
+            rect: [10, 10, 80, 20],
+        })
+        return mutated
     }
-    assertInvalid(forbidden, memoryIo(forbidden), "visible forbidden token")
+    assertInvalid(missingForbiddenKey, io, "forbidden key from canonical table")
+
+    const missingForbiddenText = makeManifest()
+    const refreshAfter = missingForbiddenText.steps.find(
+        (step) => step.journey === "refresh" && step.step === "after",
+    )
+    assert.ok(refreshAfter)
+    const textIo = memoryIo(missingForbiddenText)
+    const readTextTree = textIo.readTree
+    textIo.readTree = (relative) => {
+        const tree = readTextTree(relative)
+        if (relative !== refreshAfter.tree || !tree) return tree
+        const mutated = structuredClone(tree)
+        mutated.elements.push({
+            path: "zoom/panel/forbidden-text",
+            key: "label",
+            role: "text",
+            label: null,
+            text: "Refreshing DCP stats…",
+            disabled: false,
+            rect: [10, 10, 120, 20],
+        })
+        return mutated
+    }
+    assertInvalid(missingForbiddenText, textIo, "forbidden text from canonical table")
+})
+
+test("manifest validator recomputes geometry instead of trusting geometry.ok", () => {
+    const manifest = makeManifest()
+    const panelIndex = manifest.steps.findIndex((step) => step.capture === "panel")
+    assert.ok(panelIndex >= 0)
+    const panelStep = manifest.steps[panelIndex]
+    const io = memoryIo(manifest)
+    const readTree = io.readTree
+    io.readTree = (relative) => {
+        const tree = readTree(relative)
+        if (relative !== panelStep.tree || !tree) return tree
+        const mutated = structuredClone(tree)
+        const child = mutated.elements.find((element) => element.key !== "dcp-panel")
+        assert.ok(child)
+        child.rect = [panelStep.width - 10, 300, 40, 20]
+        return mutated
+    }
+    assertInvalid(manifest, io, "overflowing tree with geometry.ok true")
+
+    const clipped = makeManifest()
+    const clippedStep = clipped.steps[panelIndex]
+    const clippedIo = memoryIo(clipped)
+    const readClippedTree = clippedIo.readTree
+    clippedIo.readTree = (relative) => {
+        const tree = readClippedTree(relative)
+        if (relative !== clippedStep.tree || !tree) return tree
+        const mutated = structuredClone(tree)
+        mutated.elements.push(
+            {
+                path: "zoom/panel/clip",
+                key: "clip",
+                role: "group",
+                label: null,
+                text: null,
+                disabled: false,
+                clips: true,
+                rect: [10, 300, 100, 50],
+            },
+            {
+                path: "zoom/panel/clip/child",
+                key: "child",
+                role: "text",
+                label: null,
+                text: null,
+                disabled: false,
+                rect: [150, 300, 100, 20],
+            },
+        )
+        return mutated
+    }
+    assertInvalid(clipped, clippedIo, "horizontally clipped tree with geometry.ok true")
+
+    const negative = makeManifest()
+    const negativeStep = negative.steps[panelIndex]
+    const negativeIo = memoryIo(negative)
+    const readNegativeTree = negativeIo.readTree
+    negativeIo.readTree = (relative) => {
+        const tree = readNegativeTree(relative)
+        if (relative !== negativeStep.tree || !tree) return tree
+        const mutated = structuredClone(tree)
+        const child = mutated.elements.find((element) => element.key !== "dcp-panel")
+        assert.ok(child)
+        child.rect = [10, 300, -20, 20]
+        return mutated
+    }
+    assertInvalid(negative, negativeIo, "negative-size tree with geometry.ok true")
+
+    const geometryPanel = makeManifest()
+    geometryPanel.steps[panelIndex] = {
+        ...geometryPanel.steps[panelIndex],
+        geometry: {
+            ...geometryPanel.steps[panelIndex].geometry,
+            panel: {
+                key: "dcp-panel",
+                path: "zoom/panel",
+                rect: [0, 0, geometryPanel.steps[panelIndex].width, 499],
+            },
+        },
+    }
+    assertInvalid(geometryPanel, memoryIo(geometryPanel), "geometry.panel mismatch")
+
+    const manifestPanel = makeManifest()
+    manifestPanel.steps[panelIndex] = {
+        ...manifestPanel.steps[panelIndex],
+        panel: {
+            key: "dcp-panel",
+            path: "zoom/panel",
+            rect: [0, 0, manifestPanel.steps[panelIndex].width, 499],
+        },
+    }
+    assertInvalid(manifestPanel, memoryIo(manifestPanel), "manifest panel mismatch")
 })
 
 test("manifest validator rejects state mismatches and absence mode mismatches", () => {
@@ -452,19 +646,6 @@ test("manifest validator rejects state mismatches and absence mode mismatches", 
             width: unexpectedAbsent.steps[0].width,
             height: 600,
         },
-        tokens: {
-            requiredTexts: ["Home"],
-            requiredKeys: ["home-page"],
-            forbiddenTexts: [],
-            forbiddenKeys: [],
-        },
     }
-    const io = memoryIo(unexpectedAbsent)
-    io.pngs.set(unexpectedAbsent.steps[0].png, { ...unexpectedAbsent.steps[0].snap })
-    io.readTree = (relative) => {
-        const step = unexpectedAbsent.steps.find((candidate) => candidate.tree === relative)
-        if (!step) return null
-        return step.capture === "viewport-absent" ? absentTree(step.width) : panelTree(step.width)
-    }
-    assertInvalid(unexpectedAbsent, io, "unexpected absence mode")
+    assertInvalid(unexpectedAbsent, memoryIo(unexpectedAbsent), "unexpected absence mode")
 })

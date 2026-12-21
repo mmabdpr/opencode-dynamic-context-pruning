@@ -18,6 +18,7 @@ import {
     LAYER_A_ONLY_WIDTHS,
     REAL_HOST_WIDTHS,
     matrixDigest,
+    stepRequirements,
     validateCanonicalMatrix,
     validateRunManifest,
 } from "./layer-b-validators.mjs"
@@ -72,6 +73,9 @@ const UNKNOWN_OUTCOME_TEXT =
     "Outcome unknown: the response was lost before it arrived. The run may still be active; check the session before trying again. The panel will not retry or resubmit."
 const RUN_FAILED_TEXT =
     "The out-of-band compression run failed. Check the refreshed snapshot before trying again; the panel will not retry."
+// The agentless ready state keeps the disabled Manual/OOB controls below the
+// fold at 900px; the canonical frame is tall enough to capture them visibly.
+const MIN_REAL_HOST_HEIGHT = 1200
 
 function canonicalStep(journeyID, stepID) {
     const journey = LAYER_A_MATRIX.journeys.find((item) => item.id === journeyID)
@@ -108,6 +112,41 @@ function patchControl(context, patch) {
         context.control[section] = { ...context.control[section], ...values }
     }
     writeControlFile(context)
+}
+
+function ackPath(context) {
+    return `${context.controlFile}.acks.ndjson`
+}
+
+function readAckEntries(context) {
+    const file = ackPath(context)
+    if (!existsSync(file)) return []
+    const entries = []
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+        if (!line.trim()) continue
+        try {
+            entries.push(JSON.parse(line))
+        } catch {
+            // Ignore a partial line while the fixture is appending.
+        }
+    }
+    return entries
+}
+
+async function waitForAck(context, baseline, description, predicate, timeoutMs = 10_000) {
+    const started = Date.now()
+    for (;;) {
+        const entries = readAckEntries(context)
+        const match = entries.slice(baseline).find(predicate)
+        if (match) return match
+        if (Date.now() - started >= timeoutMs) {
+            throw new Error(
+                `timed out waiting for fixture acknowledgement: ${description}; ` +
+                    `acks=${JSON.stringify(entries.slice(baseline))}`,
+            )
+        }
+        await sleep(50)
+    }
 }
 
 function readPngDimensions(file) {
@@ -246,6 +285,84 @@ function oobControls(tree, sessionID) {
         progress: findInPanel(tree.elements, panel, { key: "oob-progress" }),
         details: findInPanel(tree.elements, panel, { key: "oob-preview-details" }),
         result: findInPanel(tree.elements, panel, { key: "oob-result" }),
+    }
+}
+
+function assertAgentlessDisabledControls(tree, sessionID) {
+    const manual = manualControls(tree, sessionID)
+    assert(manual?.panel, "agentless ready capture has no visible panel")
+    assert(manual?.toggle, "Manual mode switch is missing")
+    assert(manual.toggle.disabled === true, "Manual mode switch must be disabled")
+    assert(
+        rectInside(manual.toggle.rect, manual.panel.rect),
+        `Manual mode switch ${JSON.stringify(manual.toggle.rect)} is not visible in panel ` +
+            JSON.stringify(manual.panel.rect),
+    )
+    const oob = oobControls(tree, sessionID)
+    assert(oob?.card, "the OOB card is missing from the agentless panel")
+    assert(oob?.preview, "OOB Preview is missing from the agentless panel")
+    assert(oob?.run, "OOB Run compression is missing from the agentless panel")
+    for (const [name, control] of [
+        ["OOB card", oob.card],
+        ["OOB Preview", oob.preview],
+        ["OOB Run compression", oob.run],
+    ]) {
+        assert(
+            rectInside(control.rect, manual.panel.rect),
+            `${name} ${JSON.stringify(control.rect)} is not visible in panel ` +
+                JSON.stringify(manual.panel.rect),
+        )
+    }
+    assert(oob.preview.disabled === true, "OOB Preview must be disabled")
+    assert(oob.run.disabled === true, "OOB Run compression must be disabled")
+    const inputs = tree.elements.filter(
+        (element) =>
+            typeof element?.path === "string" &&
+            element.path.startsWith(`${oob.card.path}/`) &&
+            element.role === "textbox",
+    )
+    assert(inputs.length >= 2, `expected the two OOB inputs, found ${inputs.length}`)
+    for (const input of inputs) {
+        assert(input.disabled === true, "OOB inputs must be disabled")
+        assert(
+            rectInside(input.rect, manual.panel.rect),
+            `OOB input ${JSON.stringify(input.rect)} is not visible in panel ` +
+                JSON.stringify(manual.panel.rect),
+        )
+    }
+    const warning = findInPanel(tree.elements, manual.panel, { key: "agent-warning" })
+    assert(warning, "agentless ready panel lost its missing-agent warning")
+    const refresh = findInPanel(tree.elements, manual.panel, {
+        role: "button",
+        label: "Refresh",
+    })
+    assert(refresh, "Refresh button is missing from the agentless panel")
+    assert(refresh.disabled !== true, "Refresh must be enabled for an agentless session")
+    assert(
+        rectInside(refresh.rect, manual.panel.rect),
+        "Refresh is not visible in the agentless panel",
+    )
+    return {
+        agentWarning: true,
+        controlsDisabled: true,
+        manualDisabled: true,
+        oobPreviewDisabled: true,
+        oobRunDisabled: true,
+        oobInputsDisabled: inputs.length,
+        refreshEnabled: true,
+    }
+}
+
+function ackEvidence(entry) {
+    return {
+        method: entry.method,
+        sessionID: entry.sessionID,
+        hold: entry.hold,
+        mode: entry.mode,
+        enabled: entry.enabled,
+        manualMode: entry.manualMode,
+        ts: entry.ts,
+        seq: entry.seq,
     }
 }
 
@@ -398,15 +515,15 @@ async function reopenTargetUnderControl(context, session, width) {
     await ensurePanel(context, session.id)
 }
 
-function captureTokenDefaults() {
-    return { requiredTexts: [], requiredKeys: [], forbiddenTexts: [], forbiddenKeys: [] }
-}
-
 async function captureMatrixStep(context, journeyID, stepID, width, options = {}) {
     const { journey, step } = canonicalStep(journeyID, stepID)
     assert(
         width === 768 || width === 1128,
         `real-host captures support only 768 and 1128, got ${width}`,
+    )
+    assert(
+        !Object.prototype.hasOwnProperty.call(options, "tokens"),
+        `${journey.id}/${step.id}: token requirements come from the canonical validator table`,
     )
     const absentExpected = EXPECTED_ABSENT_STEPS.has(`${journey.id}/${step.id}`)
     const capture = options.capture ?? (absentExpected ? "viewport-absent" : "panel")
@@ -423,10 +540,7 @@ async function captureMatrixStep(context, journeyID, stepID, width, options = {}
     )
     assert(viewport[1] > 0, "tree viewport height must be positive")
     const bounds = [0, 0, viewport[0], viewport[1]]
-    const tokens = { ...captureTokenDefaults(), ...(options.tokens ?? {}) }
-    for (const key of ["requiredTexts", "requiredKeys", "forbiddenTexts", "forbiddenKeys"]) {
-        tokens[key] = [...tokens[key]]
-    }
+    const tokens = stepRequirements(journey.id, step.id)
 
     let panel = null
     let geometry = null
@@ -467,7 +581,6 @@ async function captureMatrixStep(context, journeyID, stepID, width, options = {}
         scope = { path: panel.path }
         snapRect = panel.rect
     }
-    tokens.forbiddenKeys = tokens.forbiddenKeys.filter((key) => key !== "dcp-panel")
     tokenScope(tree.elements, scope, bounds, tokens)
 
     const directory = path.join(context.artifactRoot, journey.id, String(width))
@@ -571,11 +684,6 @@ async function captureOobConfirmStep(context, journeyID, width, primary) {
     return captureMatrixStep(context, journeyID, "confirm", width, {
         preloadedTree: tree,
         sessionID: primary.id,
-        tokens: {
-            requiredTexts: ["Confirm run", "Back", "Preview only — nothing has run yet."],
-            requiredKeys: ["oob-confirm", "oob-confirm-back"],
-            forbiddenKeys: ["oob-progress"],
-        },
         assertions: { confirmPending: true },
     })
 }
@@ -622,14 +730,6 @@ async function beginOobRunning(context, width, journeyID, mode) {
     await captureMatrixStep(context, journeyID, "running", width, {
         preloadedTree: await readTree(context.inspector),
         sessionID: primary.id,
-        tokens: {
-            requiredTexts: [
-                "Out-of-band compression running",
-                "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run.",
-            ],
-            requiredKeys: ["oob-progress", "oob-card"],
-            forbiddenKeys: ["oob-result"],
-        },
         assertions: { runPending: true },
     })
     return primary
@@ -664,11 +764,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "ready-connected", "loading", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [LOADING_TEXT],
-                requiredKeys: ["panel-loading"],
-                forbiddenKeys: ["context-card"],
-            },
             assertions: { phase: "loading" },
         })
         patchControl(context, { status: { hold: false }, snapshot: { hold: false } })
@@ -677,19 +772,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "ready-connected", "ready", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [
-                    "DCP",
-                    AVAILABLE_BADGE,
-                    "v4.0.0 · 8c2fff1",
-                    "Context",
-                    "~31,500 tokens · current estimate",
-                    "This session",
-                ],
-                requiredKeys: ["context-card", "session-stats-card"],
-                forbiddenTexts: [LOADING_TEXT, EMPTY_TEXT],
-                forbiddenKeys: ["panel-loading", "empty-data"],
-            },
             assertions: { ready: true, manualOff: true, oobOff: true, allTimeClosed: true },
         })
         return primary
@@ -702,12 +784,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "no-session", "idle", width, {
             preloadedTree: idleTree,
             sessionID: undefined,
-            tokens: {
-                requiredTexts: ["DCP", IDLE_TEXT, "Refresh"],
-                requiredKeys: ["panel-message"],
-                forbiddenTexts: [LOADING_TEXT, EMPTY_TEXT],
-                forbiddenKeys: ["context-card", "panel-loading"],
-            },
             assertions: { phase: "idle", refreshDisabled: true, noSessionRPC: true },
         })
         let tree = await readTree(context.inspector)
@@ -726,12 +802,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "no-session", "no-session", width, {
             preloadedTree: tree,
             capture: "viewport-absent",
-            tokens: {
-                requiredTexts: ["New session"],
-                requiredKeys: ["home-page"],
-                forbiddenTexts: [IDLE_TEXT, OFFLINE_TEXT, EMPTY_TEXT],
-                forbiddenKeys: ["dcp-panel"],
-            },
             assertions: { phase: "no-session", noPanelMounted: true },
         })
         context.lastActiveId = null
@@ -759,11 +829,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "no-agent", "loading", width, {
             preloadedTree: tree,
             sessionID: agentless.id,
-            tokens: {
-                requiredTexts: ["No agent selected for this session.", LOADING_TEXT],
-                requiredKeys: ["panel-loading", "agent-warning"],
-                forbiddenKeys: ["context-card"],
-            },
             assertions: { agentWarning: true, phase: "loading" },
         })
         patchControl(context, { status: { hold: false }, snapshot: { hold: false } })
@@ -772,16 +837,7 @@ const JOURNEYS = {
         await captureMatrixStep(context, "no-agent", "ready", width, {
             preloadedTree: tree,
             sessionID: agentless.id,
-            tokens: {
-                requiredTexts: ["No agent selected for this session.", AVAILABLE_BADGE],
-                requiredKeys: ["context-card", "agent-warning"],
-                forbiddenTexts: [LOADING_TEXT, EMPTY_TEXT],
-            },
-            assertions: {
-                agentWarning: true,
-                controlsDisabled: true,
-                refreshEnabled: true,
-            },
+            assertions: (current) => assertAgentlessDisabledControls(current, agentless.id),
         })
         return agentless
     },
@@ -804,11 +860,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "chat-switch", "before", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [AVAILABLE_BADGE, "Context"],
-                requiredKeys: ["context-card"],
-                forbiddenTexts: ["No agent selected for this session."],
-            },
             assertions: { ready: true },
         })
         patchControl(context, {
@@ -832,11 +883,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "chat-switch", "action", width, {
             preloadedTree: tree,
             sessionID: agentAppears.id,
-            tokens: {
-                requiredTexts: ["No agent selected for this session.", LOADING_TEXT],
-                requiredKeys: ["panel-loading", "agent-warning"],
-                forbiddenKeys: ["context-card"],
-            },
             assertions: { chatSwitch: true, loading: true, agentWarning: true },
         })
         patchControl(context, { status: { hold: false }, snapshot: { hold: false } })
@@ -845,10 +891,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "chat-switch", "after", width, {
             preloadedTree: tree,
             sessionID: agentAppears.id,
-            tokens: {
-                requiredTexts: ["No agent selected for this session.", AVAILABLE_BADGE],
-                requiredKeys: ["context-card", "agent-warning"],
-            },
             assertions: { chatSwitch: true, agentWarning: true, ready: true },
         })
         // Real host: sending a prompt in the composer records the default Build agent on the session.
@@ -891,12 +933,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "chat-switch", "agent-appears", width, {
             preloadedTree: tree,
             sessionID: agentAppears.id,
-            tokens: {
-                requiredTexts: [AVAILABLE_BADGE, "Context"],
-                requiredKeys: ["context-card"],
-                forbiddenTexts: ["No agent selected for this session.", LOADING_TEXT],
-                forbiddenKeys: ["agent-warning", "panel-loading"],
-            },
             assertions: { chatSwitch: true, agentAppears: true, controlsEnabled: true },
         })
         return agentAppears
@@ -917,7 +953,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "disabled", "loading", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: { requiredTexts: [LOADING_TEXT], requiredKeys: ["panel-loading"] },
             assertions: { phase: "loading" },
         })
         patchControl(context, { status: { hold: false, mode: "disabled" } })
@@ -937,12 +972,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "disabled", "disabled", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [DISABLED_BADGE, "v4.0.0 · 8c2fff1", DISABLED_TEXT, "Refresh"],
-                requiredKeys: ["panel-message"],
-                forbiddenTexts: [LOADING_TEXT, EMPTY_TEXT],
-                forbiddenKeys: ["context-card", "panel-loading"],
-            },
             assertions: { phase: "disabled", snapshotSkipped: true, refreshEnabled: true },
         })
     },
@@ -955,12 +984,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "connection-lost", "connected", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [AVAILABLE_BADGE, "Context"],
-                requiredKeys: ["context-card"],
-                forbiddenTexts: [OFFLINE_TEXT],
-                forbiddenKeys: ["panel-notice"],
-            },
             assertions: { connected: true },
         })
         killManagedService()
@@ -968,11 +991,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "connection-lost", "offline", width, {
             preloadedTree: offline,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [UNAVAILABLE_BADGE, "v4.0.0 · 8c2fff1", OFFLINE_TEXT, "Context"],
-                requiredKeys: ["panel-notice", "context-card"],
-                forbiddenKeys: ["panel-loading"],
-            },
             assertions: { connectionLost: true, staleDataRetained: true },
         })
         await waitForReloadIdlePanel(context)
@@ -1000,7 +1018,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "connection-lost", "reconnecting", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: { requiredTexts: [LOADING_TEXT], requiredKeys: ["panel-loading"] },
             assertions: { connectionLost: true, reconnecting: true, loading: true },
         })
         patchControl(context, { status: { hold: false }, snapshot: { hold: false } })
@@ -1009,12 +1026,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "connection-lost", "reconnected", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [AVAILABLE_BADGE, "Context", "~31,500 tokens · current estimate"],
-                requiredKeys: ["context-card"],
-                forbiddenTexts: [OFFLINE_TEXT, LOADING_TEXT],
-                forbiddenKeys: ["panel-notice", "panel-loading"],
-            },
             assertions: { reconnected: true, ready: true },
         })
         return primary
@@ -1035,7 +1046,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "status-error", "loading", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: { requiredTexts: [LOADING_TEXT], requiredKeys: ["panel-loading"] },
             assertions: { phase: "loading" },
         })
         patchControl(context, { status: { hold: false, mode: "http-error" } })
@@ -1070,12 +1080,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "status-error", "error", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [UNAVAILABLE_BADGE, "DCP request failed (HTTP 500).", "Refresh"],
-                requiredKeys: ["panel-message"],
-                forbiddenTexts: [LOADING_TEXT, EMPTY_TEXT],
-                forbiddenKeys: ["context-card", "panel-loading"],
-            },
             assertions: { phase: "error", statusError: true, message: errorMessage },
         })
         patchControl(context, { status: { hold: false, mode: "normal" } })
@@ -1086,12 +1090,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "status-error", "recovered", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [AVAILABLE_BADGE, "v4.0.0 · 8c2fff1", "Context"],
-                requiredKeys: ["context-card"],
-                forbiddenTexts: ["DCP request failed", LOADING_TEXT],
-                forbiddenKeys: ["panel-message", "panel-loading"],
-            },
             assertions: { phase: "ready", recovered: true },
         })
     },
@@ -1104,10 +1102,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "refresh", "before", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [AVAILABLE_BADGE, "Context"],
-                requiredKeys: ["context-card"],
-            },
             assertions: { ready: true },
         })
         patchControl(context, {
@@ -1134,34 +1128,56 @@ const JOURNEYS = {
         await captureMatrixStep(context, "refresh", "loading", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: ["Refreshing DCP stats…", "Compress out of band", "Preview"],
-                requiredKeys: ["oob-card", "oob-preview"],
-                forbiddenKeys: ["panel-loading"],
-            },
             assertions: (current) => {
                 assertVisibleRefreshState(current, primary.id)
                 return { refresh: true, loadingVisible: true, refreshDisabled: true }
             },
         })
-        patchControl(context, { status: { hold: false }, snapshot: { hold: false } })
+        patchControl(context, {
+            status: { hold: false, mode: "normal" },
+            snapshot: { hold: false, mode: "normal", liveTotal: 42000 },
+        })
         await waitForMatrixTree(
             context,
-            "the refresh completion",
-            (current) => isRefreshComplete(current, primary.id),
+            "the refreshed estimate from the held snapshot",
+            (current) =>
+                isRefreshComplete(current, primary.id) &&
+                panelTexts(current, primary.id).some((text) =>
+                    text.includes("~42,000 tokens · current estimate"),
+                ),
             20_000,
         )
         tree = await scrollToTop(context, primary.id)
         await captureMatrixStep(context, "refresh", "after", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [AVAILABLE_BADGE, "Context", "~31,500 tokens · current estimate"],
-                requiredKeys: ["context-card"],
-                forbiddenTexts: ["Refreshing DCP stats…", LOADING_TEXT],
-                forbiddenKeys: ["panel-loading"],
+            assertions: (current) => {
+                assert(isRefreshComplete(current, primary.id), "refresh did not complete")
+                const texts = panelTexts(current, primary.id)
+                const estimate =
+                    texts.find((text) => text.includes("tokens · current estimate")) ?? null
+                assert(
+                    estimate?.includes("~42,000 tokens · current estimate"),
+                    `refreshed estimate was ${JSON.stringify(estimate)}`,
+                )
+                assert(
+                    !texts.some((text) => text.includes("~31,500 tokens · current estimate")),
+                    "the stale ~31,500 estimate is still rendered after refresh",
+                )
+                const panel = panelForSession(current.elements, current.viewport, primary.id)
+                const refresh = findInPanel(current.elements, panel, {
+                    role: "button",
+                    label: "Refresh",
+                })
+                assert(refresh?.disabled !== true, "Refresh is not enabled after completion")
+                return {
+                    refresh: true,
+                    completed: true,
+                    beforeEstimate: "~31,500 tokens · current estimate",
+                    afterEstimate: estimate,
+                    estimateChanged: true,
+                }
             },
-            assertions: { refresh: true, completed: true },
         })
     },
 
@@ -1180,7 +1196,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "stats-empty", "loading", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: { requiredTexts: [LOADING_TEXT], requiredKeys: ["panel-loading"] },
             assertions: { phase: "loading" },
         })
         patchControl(context, {
@@ -1204,12 +1219,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "stats-empty", "empty", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [AVAILABLE_BADGE, EMPTY_TEXT, "~0 tokens · current estimate"],
-                requiredKeys: ["empty-data", "context-card"],
-                forbiddenTexts: [LOADING_TEXT],
-                forbiddenKeys: ["panel-loading"],
-            },
             assertions: { emptySnapshot: true, zeroTotals: true },
         })
     },
@@ -1224,20 +1233,13 @@ const JOURNEYS = {
         await captureMatrixStep(context, "manual-mode", "off", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [
-                    "Manual mode",
-                    "Off",
-                    "Pauses automatic compression nudges for this session. Other automatic pruning may still run.",
-                ],
-                requiredKeys: ["manual-card"],
-            },
             assertions: { manualState: "Off", pending: false },
         })
         patchControl(context, {
             manual: { hold: true, mode: "normal" },
             snapshot: { hold: true, mode: "normal" },
         })
+        const manualAckBaseline = readAckEntries(context).length
         tree = await readTree(context.inspector)
         await click(context.inspector, tree.elements, {
             role: "switch",
@@ -1259,32 +1261,87 @@ const JOURNEYS = {
             10_000,
             { intervalMs: 50 },
         )
+        const manualAck = await waitForAck(
+            context,
+            manualAckBaseline,
+            "the held manual mode RPC",
+            (entry) =>
+                entry.method === "manual" &&
+                entry.sessionID === primary.id &&
+                entry.hold === true &&
+                entry.enabled === true,
+        )
         await scrollCardIntoView(context, primary.id, "manual-card")
         await captureMatrixStep(context, "manual-mode", "saving", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: ["Manual mode", "Off", SAVING_TEXT],
-                requiredKeys: ["manual-card"],
+            assertions: (current) => {
+                const controls = manualControls(current, primary.id)
+                assert(controls?.toggle?.disabled === true, "Manual switch must be disabled")
+                const texts = panelTexts(current, primary.id).join("\n")
+                assert(texts.includes(SAVING_TEXT), "Saving indicator is missing")
+                assert(texts.includes("Off"), "Manual mode must still show Off")
+                return {
+                    manualState: "Off",
+                    pending: true,
+                    manualRpcPending: true,
+                    manualAck: ackEvidence(manualAck),
+                }
             },
-            assertions: { manualState: "Off", pending: true, manualRpcPending: true },
         })
+        const verifyAckBaseline = readAckEntries(context).length
         patchControl(context, { manual: { hold: false, mode: "normal" } })
-        await sleep(1_000)
+        const verifyAck = await waitForAck(
+            context,
+            verifyAckBaseline,
+            "the held verification snapshot RPC",
+            (entry) =>
+                entry.method === "snapshot" &&
+                entry.sessionID === primary.id &&
+                entry.hold === true &&
+                entry.mode === "normal" &&
+                entry.manualMode === true,
+        )
+        await waitForMatrixTree(
+            context,
+            "the held manual verification state",
+            (current) => {
+                const controls = manualControls(current, primary.id)
+                if (!controls?.toggle) return false
+                const texts = panelTexts(current, primary.id).join("\n")
+                return (
+                    controls.toggle.disabled === true &&
+                    texts.includes(SAVING_TEXT) &&
+                    texts.includes("Off")
+                )
+            },
+            5_000,
+            { intervalMs: 50 },
+        )
         await scrollCardIntoView(context, primary.id, "manual-card")
         await captureMatrixStep(context, "manual-mode", "verifying", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: ["Manual mode", "Off", SAVING_TEXT],
-                requiredKeys: ["manual-card"],
+            assertions: (current) => {
+                const controls = manualControls(current, primary.id)
+                assert(controls?.toggle?.disabled === true, "Manual switch must remain disabled")
+                const texts = panelTexts(current, primary.id).join("\n")
+                assert(texts.includes(SAVING_TEXT), "Saving indicator is missing while verifying")
+                assert(texts.includes("Off"), "Manual mode must still show Off while verifying")
+                return {
+                    manualState: "Off",
+                    pending: true,
+                    verifyingSnapshot: true,
+                    verificationSnapshotAck: ackEvidence(verifyAck),
+                }
             },
-            assertions: { manualState: "Off", pending: true, verifyingSnapshot: true },
         })
-        patchControl(context, { snapshot: { hold: false, mode: "normal" } })
+        patchControl(context, {
+            snapshot: { hold: false, mode: "normal", liveTotal: 36000 },
+        })
         tree = await waitForMatrixTree(
             context,
-            "the manual on state",
+            "the manual on state with the verified snapshot",
             (current) => {
                 const controls = manualControls(current, primary.id)
                 if (!controls?.toggle) return false
@@ -1292,7 +1349,8 @@ const JOURNEYS = {
                 return (
                     texts.includes("On") &&
                     !texts.includes(SAVING_TEXT) &&
-                    controls.toggle.disabled !== true
+                    controls.toggle.disabled !== true &&
+                    texts.includes("~36,000 tokens · current estimate")
                 )
             },
             20_000,
@@ -1302,16 +1360,28 @@ const JOURNEYS = {
         await captureMatrixStep(context, "manual-mode", "on", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [
-                    "Manual mode",
-                    "On",
-                    "Pauses automatic compression nudges for this session. Other automatic pruning may still run.",
-                ],
-                requiredKeys: ["manual-card"],
-                forbiddenTexts: [SAVING_TEXT],
+            assertions: (current) => {
+                const controls = manualControls(current, primary.id)
+                assert(controls?.toggle, "Manual mode switch is missing after verification")
+                assert(controls.toggle.disabled !== true, "Manual switch must be enabled")
+                const texts = panelTexts(current, primary.id).join("\n")
+                assert(texts.includes("On"), "Manual mode did not render On")
+                assert(!texts.includes(SAVING_TEXT), "Saving indicator remained after verification")
+                assert(
+                    texts.includes("~36,000 tokens · current estimate"),
+                    "verified snapshot estimate is missing",
+                )
+                assert(
+                    !texts.includes("~31,500 tokens · current estimate"),
+                    "stale estimate remained after verification",
+                )
+                return {
+                    manualState: "On",
+                    pending: false,
+                    verificationEstimate: "~36,000 tokens · current estimate",
+                    verificationSnapshotAck: ackEvidence(verifyAck),
+                }
             },
-            assertions: { manualState: "On", pending: false },
         })
     },
 
@@ -1322,11 +1392,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-preview-cancel", "off", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: ["Compress out of band", "Preview", "Run compression"],
-                requiredKeys: ["oob-card", "oob-preview", "oob-run"],
-                forbiddenKeys: ["oob-progress", "oob-result"],
-            },
             assertions: (current) => {
                 const controls = oobControls(current, primary.id)
                 assert(controls?.preview?.disabled !== true, "Preview must be enabled off")
@@ -1356,11 +1421,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-preview-cancel", "preview-pending", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: ["Resolving the compression plan…", "Compress out of band"],
-                requiredKeys: ["oob-card"],
-                forbiddenKeys: ["oob-preview-details"],
-            },
             assertions: { previewPending: true },
         })
         patchControl(context, { compress: { hold: false, mode: "plan" } })
@@ -1374,16 +1434,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-preview-cancel", "preview", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [
-                    "Preview only — nothing has run yet.",
-                    "Resolved instruction:",
-                    "Timeout:",
-                    "Projected context before:",
-                ],
-                requiredKeys: ["oob-preview-details", "oob-run"],
-                forbiddenKeys: ["oob-progress", "oob-result"],
-            },
             assertions: { previewResolved: true },
         })
         tree = await readTree(context.inspector)
@@ -1402,11 +1452,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-preview-cancel", "confirm", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: ["Confirm run", "Back", "Preview only — nothing has run yet."],
-                requiredKeys: ["oob-confirm", "oob-confirm-back"],
-                forbiddenKeys: ["oob-progress", "oob-result"],
-            },
             assertions: { confirmPending: true },
         })
         tree = await readTree(context.inspector)
@@ -1425,11 +1470,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-preview-cancel", "cancel", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: ["Preview only — nothing has run yet.", "Run compression"],
-                requiredKeys: ["oob-run", "oob-preview-details"],
-                forbiddenKeys: ["oob-confirm", "oob-confirm-back", "oob-progress", "oob-result"],
-            },
             assertions: { confirmCancelled: true, runNotStarted: true },
         })
     },
@@ -1450,13 +1490,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-run-success", "running", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [
-                    "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run.",
-                ],
-                requiredKeys: ["oob-progress", "oob-card"],
-                forbiddenKeys: ["oob-result"],
-            },
             assertions: { runPending: true },
         })
         patchControl(context, { compress: { hold: false, mode: "completed" } })
@@ -1477,19 +1510,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-run-success", "success", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [
-                    "Last out-of-band result",
-                    "Completed",
-                    "Context before",
-                    "Context after",
-                    "Token delta",
-                    "Rounds",
-                    "Chunks",
-                ],
-                requiredKeys: ["oob-result", "oob-card"],
-                forbiddenKeys: ["oob-progress"],
-            },
             assertions: { stopped: "completed", resultVisible: true },
         })
     },
@@ -1512,13 +1532,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-run-error", "running", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [
-                    "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run.",
-                ],
-                requiredKeys: ["oob-progress", "oob-card"],
-                forbiddenKeys: ["oob-result"],
-            },
             assertions: { runPending: true },
         })
         patchControl(context, { compress: { hold: false, mode: "typed-run-failed" } })
@@ -1549,12 +1562,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-run-error", "error", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [RUN_FAILED_TEXT, "Compress out of band"],
-                requiredKeys: ["oob-card"],
-                forbiddenTexts: ["Last out-of-band result"],
-                forbiddenKeys: ["oob-progress", "oob-result"],
-            },
             assertions: { failureKind: "run-failed", refreshedAfterFailure: true },
         })
     },
@@ -1580,13 +1587,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-outcome-unknown", "running", width, {
             preloadedTree: await readTree(context.inspector),
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [
-                    "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run.",
-                ],
-                requiredKeys: ["oob-progress", "oob-card"],
-                forbiddenKeys: ["oob-result"],
-            },
             assertions: { runPending: true },
         })
         patchControl(context, { compress: { hold: false, mode: "http-error" } })
@@ -1617,12 +1617,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "oob-outcome-unknown", "outcome-unknown", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [UNKNOWN_OUTCOME_TEXT, "Compress out of band"],
-                requiredKeys: ["oob-card"],
-                forbiddenTexts: ["Last out-of-band result"],
-                forbiddenKeys: ["oob-progress", "oob-result"],
-            },
             assertions: { failureKind: "unknown-outcome", refreshedAfterFailure: true },
         })
     },
@@ -1640,12 +1634,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "all-time", "closed", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: ["All-time DCP stats"],
-                requiredKeys: ["all-time", "all-time-trigger"],
-                forbiddenTexts: [],
-                forbiddenKeys: ["panel-loading", "panel-message", "empty-data"],
-            },
             assertions: { allTimeOpen: false, collapsed: true, triggerExpanded: false },
         })
         tree = await readTree(context.inspector)
@@ -1675,16 +1663,6 @@ const JOURNEYS = {
         await captureMatrixStep(context, "all-time", "open", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            tokens: {
-                requiredTexts: [
-                    "All-time DCP stats",
-                    "Estimated tokens pruned",
-                    "Tools pruned",
-                    "Messages pruned",
-                    "Sessions with recorded pruning",
-                ],
-                requiredKeys: ["all-time", "all-time-trigger"],
-            },
             assertions: { allTimeOpen: true, expanded: true },
         })
     },
@@ -1766,7 +1744,7 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
         app: options.app,
         plugin: options.plugin,
         widths,
-        height: options.height,
+        height: Math.max(options.height ?? 0, MIN_REAL_HOST_HEIGHT),
         artifactRoot,
         service: options.service,
         home: null,

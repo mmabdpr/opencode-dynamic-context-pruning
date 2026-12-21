@@ -1,9 +1,11 @@
-import { readFileSync, existsSync } from "node:fs"
+import { appendFileSync, readFileSync, existsSync } from "node:fs"
 import { Plugin } from "@opencode/plugin"
 
 const controlFile = process.env.DCP_E2E_CONTROL_FILE ?? ""
+const ackFile = controlFile ? `${controlFile}.acks.ndjson` : ""
 const manual = new Map()
 let lastReset = null
+let ackSequence = 0
 
 const baseContext = {
     system: 2000,
@@ -85,6 +87,26 @@ function applyReset(control) {
         lastReset = control.reset
         manual.clear()
     }
+}
+
+function recordAck(method, input) {
+    if (!ackFile) return
+    const control = readControl()
+    const section = control[method] && typeof control[method] === "object" ? control[method] : {}
+    const entry = {
+        ts: new Date().toISOString(),
+        pid: process.pid,
+        seq: ++ackSequence,
+        method,
+        sessionID: typeof input?.sessionID === "string" ? input.sessionID : null,
+        hold: section.hold === true,
+        mode: typeof section.mode === "string" ? section.mode : "normal",
+        enabled: typeof input?.enabled === "boolean" ? input.enabled : null,
+        dryRun: typeof input?.dryRun === "boolean" ? input.dryRun : null,
+        manualMode:
+            typeof input?.sessionID === "string" ? manual.get(input.sessionID) === true : null,
+    }
+    appendFileSync(ackFile, `${JSON.stringify(entry)}\n`)
 }
 
 async function gate(sectionName) {
@@ -262,7 +284,8 @@ export default Plugin.define({
     id: "dcp-e2e-fixture",
     async setup(ctx) {
         await ctx.rpc.register(definition, {
-            status: async () => {
+            status: async (input) => {
+                recordAck("status", input)
                 const section = await gate("status")
                 if (section.mode === "http-error") {
                     throw new Error("fixture status failure")
@@ -274,6 +297,7 @@ export default Plugin.define({
                 }
             },
             snapshot: async (input) => {
+                recordAck("snapshot", input)
                 const section = await gate("snapshot")
                 if (section.mode === "http-error") {
                     throw new Error("fixture snapshot failure")
@@ -296,6 +320,7 @@ export default Plugin.define({
                 }
             },
             manual: async (input) => {
+                recordAck("manual", input)
                 const section = await gate("manual")
                 if (section.mode === "http-error") {
                     throw new Error("fixture manual failure")
@@ -304,6 +329,7 @@ export default Plugin.define({
                 return {}
             },
             compress: async (input, rpcContext) => {
+                recordAck("compress", input)
                 const section = await gate("compress")
                 if (section.mode === "http-error") {
                     throw new Error("fixture compress failure")
