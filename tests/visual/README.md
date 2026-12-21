@@ -94,11 +94,16 @@ present it as current. The failed intermediate capture run
 `20261221T203351Z-ubuntu-dcp` is also retained unchanged as historical evidence
 and produced no manifest.
 
-The earlier 19-capture 768/1128 legacy set at
+The earlier 19-capture 768/1128 matrix (the legacy 18-step set plus the
+labeled `oob-banner` frame) at
 `tests/visual/artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/`
-and the historical `555b076` 16-step set under
-`tests/visual/artifacts/555b0769980e9f9fdc9617b9de638f75f866c3ba/` are
-superseded historical sets. The historical `e0ca142` set under
+is a superseded historical set. Its ready-panel action frame at each width
+shows the visible `Refreshing DCP stats…` loading state, and its chat-switch
+`refresh-loading` frames at each width show the disabled Refresh control after
+the agentless Refresh click before the settled warning frame. The historical
+`555b076` 16-step set under
+`tests/visual/artifacts/555b0769980e9f9fdc9617b9de638f75f866c3ba/` is also
+superseded. The historical `e0ca142` set under
 `tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/` contains 14
 PNGs from an earlier matrix and the narrow-width limitation probes. Do not cite
 those older PNG counts as the current matrix.
