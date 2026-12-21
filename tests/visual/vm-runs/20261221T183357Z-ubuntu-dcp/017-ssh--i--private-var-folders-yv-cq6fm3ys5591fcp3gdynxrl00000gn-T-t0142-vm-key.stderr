@@ -1,0 +1,6 @@
+Warning: Permanently added '10.211.55.13' (ED25519) to the list of known hosts.
+PROBE FAILED Error: timed out waiting for the desktop to leave the first-launch splash; last keys: panel, panel-body, home-scroll-area, home, home-content, no-server, no-server-cmd, no-server-copy, copy-glyph, no-server-retry, no-server-add, icon, label, no-server-disable-local, label, scroll-bar, press-strip, thumb-slot, thumb, drop-layer, main-bottom-spacer, side-region-wrap, side-region, side-region-clip, side-column-area, side-column, side-dim, side-bottom-spacer, overlay-target-popovers, knobs-layer
+    at waitForTree (file:///home/parallels/t0142-probe2.mjs:922:11)
+    at async dismissTrustModal (file:///home/parallels/t0142-probe2.mjs:1052:5)
+    at async prepareContextSessions (file:///home/parallels/t0142-probe2.mjs:1504:5)
+    at async probeMain (file:///home/parallels/t0142-probe2.mjs:1573:9)

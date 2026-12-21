@@ -1,0 +1,41 @@
+[dcp-e2e] connected to rune-inspect v2 (window-d65e6b2cbffehdu0OwmhRGieS5)
+[dcp-e2e] sessions primary=ses_d65e6abb6ffeXThfxDndVDUB9u agentless=ses_d65e699b2ffeUhZHwFNPsGaBLw agentAppears=ses_d65e68ee1ffe1OKjYD0shiBnvA
+[dcp-e2e] ready-connected 768 loading: ready-connected/768/loading.png
+[dcp-e2e] ready-connected 768 ready: ready-connected/768/ready.png
+[dcp-e2e] killed managed Desktop service pid(s) 21625
+[dcp-e2e] no-session 768 idle: no-session/768/idle.png
+[dcp-e2e] no-session 768 no-session: no-session/768/no-session.png (viewport absence)
+[dcp-e2e] no-agent 768 loading: no-agent/768/loading.png
+[dcp-e2e] no-agent 768 ready: no-agent/768/ready.png
+[dcp-e2e] chat-switch 768 before: chat-switch/768/before.png
+[dcp-e2e] chat-switch 768 action: chat-switch/768/action.png
+[dcp-e2e] chat-switch 768 after: chat-switch/768/after.png
+[dcp-e2e] chat-switch 768 agent-appears: chat-switch/768/agent-appears.png
+[dcp-e2e] disabled 768 loading: disabled/768/loading.png
+[dcp-e2e] disabled 768 disabled: disabled/768/disabled.png
+[dcp-e2e] connection-lost 768 connected: connection-lost/768/connected.png
+[dcp-e2e] killed managed Desktop service pid(s) 21860
+[dcp-e2e] connection-lost 768 offline: connection-lost/768/offline.png
+[dcp-e2e] connection-lost 768 reconnecting: connection-lost/768/reconnecting.png
+[dcp-e2e] connection-lost 768 reconnected: connection-lost/768/reconnected.png
+[dcp-e2e] status-error 768 loading: status-error/768/loading.png
+[dcp-e2e] status-error 768 error: status-error/768/error.png
+[dcp-e2e] status-error 768 recovered: status-error/768/recovered.png
+[dcp-e2e] refresh 768 before: refresh/768/before.png
+[dcp-e2e] refresh 768 loading: refresh/768/loading.png
+[dcp-e2e] refresh 768 after: refresh/768/after.png
+[dcp-e2e] stats-empty 768 loading: stats-empty/768/loading.png
+[dcp-e2e] stats-empty 768 empty: stats-empty/768/empty.png
+[dcp-e2e] manual-mode 768 off: manual-mode/768/off.png
+[dcp-e2e] manual-mode 768 saving: manual-mode/768/saving.png
+[dcp-e2e] manual-mode 768 verifying: manual-mode/768/verifying.png
+[dcp-e2e] manual-mode 768 on: manual-mode/768/on.png
+[dcp-e2e] oob-preview-cancel 768 off: oob-preview-cancel/768/off.png
+[dcp-e2e] oob-preview-cancel 768 preview-pending: oob-preview-cancel/768/preview-pending.png
+[dcp-e2e] oob-preview-cancel 768 preview: oob-preview-cancel/768/preview.png
+[dcp-e2e] oob-preview-cancel 768 confirm: oob-preview-cancel/768/confirm.png
+[dcp-e2e] oob-preview-cancel 768 cancel: oob-preview-cancel/768/cancel.png
+[dcp-e2e] oob-run-success 768 confirm: oob-run-success/768/confirm.png
+[dcp-e2e] oob-run-success 768 running: oob-run-success/768/running.png
+[dcp-e2e] oob-run-success 768 success: oob-run-success/768/success.png
+RUN_RC=1

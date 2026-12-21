@@ -1,0 +1,25 @@
+[dcp-e2e] PROBE6 ready={"panel":true,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":true,"relevant":["Refresh"]}
+[dcp-e2e] PROBE6 servicePids=[8271]
+[dcp-e2e] PROBE6 killed 8271
+[dcp-e2e] PROBE6 t500ms pids=[] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t1000ms pids=[] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t1500ms pids=[] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t2000ms pids=[] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t2500ms pids=[] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t3000ms pids=[] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t3500ms pids=[] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t4000ms pids=[] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t4500ms pids=[] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t5000ms pids=[8482] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["Can't reach this server · showing what was loaded","DCP unavailable","Refresh","OpenCode server is offline."]}
+[dcp-e2e] PROBE6 t5500ms pids=[8482] sig={"panel":true,"offline":true,"unavailable":true,"notice":true,"loading":false,"warning":false,"context":true,"relevant":["DCP unavailable","Refresh","OpenCode server is offline.","Can't reach this server · showing what was loaded"]}
+[dcp-e2e] PROBE6 t6000ms pids=[8482] sig={"panel":false,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":[]}
+[dcp-e2e] PROBE6 t6500ms pids=[8482] sig={"panel":false,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":[]}
+[dcp-e2e] PROBE6 t7000ms pids=[8482] sig={"panel":true,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":["Refresh"]}
+[dcp-e2e] PROBE6 t7500ms pids=[8482] sig={"panel":true,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":["Refresh"]}
+[dcp-e2e] PROBE6 t8000ms pids=[8482] sig={"panel":true,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":["Refresh"]}
+[dcp-e2e] PROBE6 t8500ms pids=[8482] sig={"panel":true,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":["Refresh"]}
+[dcp-e2e] PROBE6 t9000ms pids=[8482] sig={"panel":true,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":["Refresh"]}
+[dcp-e2e] PROBE6 t9500ms pids=[8482] sig={"panel":true,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":["Refresh"]}
+[dcp-e2e] PROBE6 t10000ms pids=[8482] sig={"panel":true,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":["Refresh"]}
+[dcp-e2e] PROBE6 final pids=[8482] sig={"panel":true,"offline":false,"unavailable":false,"notice":false,"loading":false,"warning":false,"context":false,"relevant":["Refresh"]}
+[dcp-e2e] PROBE6 done

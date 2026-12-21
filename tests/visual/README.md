@@ -114,6 +114,42 @@ against the submitted head. The generated `artifacts/` directory is ignored by
 git; each reviewed run is retained by force-adding the reviewed head directory
 to the task commit so garbage collection cannot erase the R-0013 evidence.
 
+## Layer B canonical real-host journey matrix
+
+The current canonical runner drives all 15 journeys and 42 steps from
+`tests/visual/matrix.ts` at both 768 and 1128 logical pixels (84 PNG/tree
+capture pairs) in the assigned `TestVM-Ubuntu26Arm-Clone-dcp` VM. It uses a
+fresh profile and the fixture plugin's `dcp.status`, `dcp.snapshot`,
+`dcp.manual`, and `dcp.compress` RPC handlers, coordinated by a per-run control
+file (`DCP_E2E_CONTROL_FILE`). The control file holds transient replies until
+the matching loading, pending, running, or confirmation state has been captured
+and supports normal, disabled, empty, HTTP failure, typed compression failure,
+and completed responses. The legacy two-journey runner remains in the driver
+for the historical evidence sets, but the canonical runner is the current
+real-host coverage for the Desktop panel.
+
+The runner validates every capture before writing `manifest.json`: canonical
+journey/step/state keys, duplicate and missing keys, requested and actual
+viewport widths, panel geometry, PNG dimensions against the staged inspector
+snapshot, required/forbidden visible tokens, required state coverage, and
+present PNG and tree files. The `no-session` journey records `idle` from the
+real post-reload idle panel and `no-session` as a full-viewport capture with an
+explicit no-panel assertion because OpenCode Desktop 2.6.4 unmounts the DCP
+panel on the home page. `tests/visual/layer-b-matrix.test.ts` unit-tests the
+matrix, manifest, PNG geometry, token, and absence validators with injected
+memory I/O; run it with
+`node --import tsx --test tests/visual/layer-b-matrix.test.ts`.
+
+On Node 22, where direct `.ts` imports are unavailable, `scripts/visual/load-matrix.mjs`
+transpiles `tests/visual/matrix.ts` with the `typescript` package from the
+plugin `node_modules` before importing it, so the dependency-free driver still
+runs in the VM after the plugin source and dependencies are present. Every VM
+command for a capture run must be retained under
+`tests/visual/vm-runs/<run-id>/` per R-0016. The newest reviewed
+`tests/visual/artifacts/<head>/layer-b/` directory supersedes the legacy
+19-capture 768/1128 matrix once its 84 PNGs have been inspected and the
+manifest has passed validation.
+
 ## Layer A canonical journey matrix (supporting only)
 
 `tests/visual/matrix.ts` is the sole canonical journey/state matrix for the

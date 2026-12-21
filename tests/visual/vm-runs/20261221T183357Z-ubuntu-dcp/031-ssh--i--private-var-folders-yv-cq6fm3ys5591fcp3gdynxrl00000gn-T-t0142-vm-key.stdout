@@ -1,0 +1,11 @@
+[dcp-e2e] PROBE5 initial={"hasWarning":true,"agentLabel":"Choose agent: Build"}
+[dcp-e2e] PROBE5 option-option-plan={"label":"Plan","rect":[62,808,88.45,28]}
+[dcp-e2e] PROBE5 after-option-plan={"hasWarning":true,"agentLabel":"Choose agent: Plan"} sessionAgent=undefined
+[dcp-e2e] PROBE5 option-option-build={"label":"Build","rect":[62,780,88.45,28]}
+[dcp-e2e] PROBE5 after-option-build={"hasWarning":true,"agentLabel":"Choose agent: Build"} sessionAgent=undefined
+[dcp-e2e] PROBE5 composer={"prompt":{"key":"prompt","role":"textbox","rect":[20,791,418,45]},"submit":{"key":"submit","role":"button","disabled":true,"rect":[410,844,28,28]}}
+[dcp-e2e] PROBE5 afterType submit={"rect":[410,844,28,28]}
+[dcp-e2e] PROBE5 afterSend getAgent="build"
+[dcp-e2e] PROBE5 final={"hasWarning":false,"agentLabel":"Choose agent: Build"}
+[dcp-e2e] PROBE5 finalGetAgent="build"
+[dcp-e2e] PROBE5 done

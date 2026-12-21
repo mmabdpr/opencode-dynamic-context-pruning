@@ -48,13 +48,20 @@ import os from "node:os"
 import path from "node:path"
 import process from "node:process"
 import { fileURLToPath } from "node:url"
+import {
+    EXPECTED_ABSENT_STEPS,
+    REAL_HOST_WIDTHS,
+    LAYER_A_ONLY_WIDTHS,
+    matrixDigest,
+    validateCanonicalMatrix,
+    validateRunManifest,
+} from "./layer-b-validators.mjs"
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(scriptDir, "..", "..")
 const DEFAULT_APP = "/Applications/OpenCode.app/Contents/MacOS/OpenCode"
 const DEFAULT_WIDTHS = [768, 1128]
-const REAL_HOST_WIDTHS = [768, 1128]
-const LAYER_A_ONLY_WIDTHS = [320, 480]
+const LAYER_A_ONLY_WIDTHS_LEGACY = [320, 480]
 const HOST_LIMITATION_EVIDENCE =
     "tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/layer-b/narrow-limitation/REPORT.md"
 const WIDE_WIDTH = 1128
@@ -137,6 +144,8 @@ function parseArgs(argv) {
 }
 
 function gitHead() {
+    const override = process.env.DCP_E2E_HEAD?.trim()
+    if (override) return override
     try {
         return execFileSync("git", ["rev-parse", "HEAD"], {
             cwd: repoRoot,
@@ -807,7 +816,10 @@ function prepareFixture(options) {
     rmSync(fixture, { recursive: true, force: true })
     mkdirSync(fixture, { recursive: true })
     copyDirectory(path.join(options.plugin, "gui"), path.join(fixture, "gui"))
-    writeFileSync(path.join(fixture, "server.mjs"), FIXTURE_SERVER)
+    writeFileSync(
+        path.join(fixture, "server.mjs"),
+        readFileSync(path.join(scriptDir, "layer-b-fixture-server.mjs"), "utf8"),
+    )
     writeFileSync(
         path.join(fixture, "package.json"),
         `${JSON.stringify(
@@ -849,6 +861,8 @@ async function launchApp(options) {
     const fixture = prepareFixture(options)
     const { home, workspace } = prepareProfile(options)
     writeConfig(home, fixture)
+    const controlFile = options.controlFile ?? path.join(home, "dcp-e2e-control.json")
+    writeFileSync(controlFile, "{}\n")
     const logPath = path.join(home, "opencode.log")
     const log = openSync(logPath, "w")
     const socketPath =
@@ -868,7 +882,8 @@ async function launchApp(options) {
         XDG_CACHE_HOME: path.join(home, ".cache"),
         RUNE_PREFS_DIR: path.join(home, ".rune"),
         OPENCODE_CONFIG_DIR: path.join(home, ".config", "opencode"),
-        DCP_E2E_DELAY_MS: process.env.DCP_E2E_DELAY_MS ?? "6000",
+        DCP_E2E_CONTROL_FILE: controlFile,
+        DCP_E2E_DELAY_MS: process.env.DCP_E2E_DELAY_MS ?? "0",
     }
     const child = spawn(
         options.app,
@@ -884,7 +899,7 @@ async function launchApp(options) {
             : ""
         throw new Error(`${error.message}\nOpenCode log tail:\n${tail}`)
     }
-    return { child, socketPath, home, workspace, logPath, fixture }
+    return { child, socketPath, home, workspace, logPath, fixture, controlFile }
 }
 
 async function click(inspector, elements, selector) {
@@ -1532,7 +1547,13 @@ async function prepareContextSessions(context) {
         "the missing-agent warning",
         60_000,
     )
-    context.sessions = { primary, agentless }
+    const agentAppearsTitle = `DCP agent appears e2e ${process.pid}`
+    const createdAppears = await apiRequest(context, "POST", "/api/session", {
+        title: agentAppearsTitle,
+        location: { directory: primary.location },
+    })
+    const agentAppears = { id: createdAppears.data.id, title: agentAppearsTitle }
+    context.sessions = { primary, agentless, agentAppears }
 }
 
 async function resizeWindow(context, width, height = context.height) {
@@ -1806,9 +1827,48 @@ async function main() {
     }
 }
 
+export {
+    parseArgs,
+    gitHead,
+    sleep,
+    log,
+    assert,
+    Inspector,
+    findElement,
+    requireElement,
+    findInPanel,
+    findElementByKeyPrefix,
+    viewportSize,
+    isPanelElement,
+    panelForSession,
+    findVisiblePanel,
+    rectInside,
+    launchApp,
+    click,
+    readTree,
+    waitForTree,
+    apiRequest,
+    settleTrust,
+    waitForTreeWithTrust,
+    openSession,
+    ensurePanel,
+    waitForSessionPanelData,
+    scrollCardIntoView,
+    resetPanelToTop,
+    activateSession,
+    prepareContextSessions,
+    resizeWindow,
+    WIDE_WIDTH,
+    EPSILON,
+    HOST_LIMITATION_EVIDENCE,
+    REFRESH_LOADING_TEXT,
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    main().catch((error) => {
-        process.stderr.write(`[dcp-e2e] FAILED: ${error.stack ?? error.message}\n`)
-        process.exit(1)
-    })
+    import("./layer-b-matrix-runner.mjs")
+        .then(({ canonicalMain }) => canonicalMain())
+        .catch((error) => {
+            process.stderr.write(`[dcp-e2e] FAILED: ${error.stack ?? error.message}\n`)
+            process.exit(1)
+        })
 }

@@ -1,0 +1,9 @@
+Warning: Permanently added '10.211.55.13' (ED25519) to the list of known hosts.
+PROBE FAILED Error: window.resize: window.resize "height" must be a finite number between 1 and 16384
+    at Inspector.handleLine (file:///home/parallels/t0142-probe2.mjs:207:17)
+    at Socket.<anonymous> (file:///home/parallels/t0142-probe2.mjs:184:32)
+    at Socket.emit (node:events:519:28)
+    at addChunk (node:internal/streams/readable:561:12)
+    at readableAddChunkPushByteMode (node:internal/streams/readable:512:3)
+    at Readable.push (node:internal/streams/readable:392:5)
+    at Pipe.onStreamRead (node:internal/stream_base_commons:189:23)

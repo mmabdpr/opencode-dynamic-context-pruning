@@ -1,0 +1,8 @@
+PROBE8 FAILED Error: window.resize: window.resize "height" must be a finite number between 1 and 16384
+    at Inspector.handleLine (file:///home/parallels/t0142-probe8.mjs:207:17)
+    at Socket.<anonymous> (file:///home/parallels/t0142-probe8.mjs:184:32)
+    at Socket.emit (node:events:519:28)
+    at addChunk (node:internal/streams/readable:561:12)
+    at readableAddChunkPushByteMode (node:internal/streams/readable:512:3)
+    at Readable.push (node:internal/streams/readable:392:5)
+    at Pipe.onStreamRead (node:internal/stream_base_commons:189:23)
