@@ -1,0 +1,190 @@
+[
+	{
+		"ID": "399b8e56-7644-4427-9334-a584da2ca7a8",
+		"Name": "TestVM-Ubuntu26Arm-Clone-dcp",
+		"Description": "",
+		"Type": "VM",
+		"State": "running",
+		"OS": "ubuntu",
+		"Template": "no",
+		"Uptime": "9974",
+		"Home path": "\/Volumes\/vm\/TestVMs\/TestVM-Ubuntu26Arm-Clone-dcp.pvm\/config.pvs",
+		"Home": "\/Volumes\/vm\/TestVMs\/TestVM-Ubuntu26Arm-Clone-dcp.pvm\/",
+		"Restore Image": "",
+		"GuestTools": {
+			"state": "installed",
+			"version": "27.1.0-58756"
+		},
+		"Mouse and Keyboard": {
+			"Smart mouse optimized for games": "auto",
+			"Sticky mouse": "off",
+			"Smooth scrolling": "off",
+			"Keyboard optimization mode": "auto"
+		},
+		"USB and Bluetooth": {
+			"Automatic sharing cameras": "on",
+			"Automatic sharing bluetooth": "off",
+			"Automatic sharing smart cards": "off",
+			"Automatic sharing gamepads": "on",
+			"Support USB 3.0": "on"
+		},
+		"Startup and Shutdown": {
+			"Autostart": "off",
+			"Autostart delay": 0,
+			"Autostop": "suspend",
+			"Startup view": "same",
+			"On shutdown": "close",
+			"On window close": "suspend",
+			"Pause idle": "off",
+			"Undo disks": "off"
+		},
+		"Optimization": {
+			"Faster virtual machine": "on",
+			"Hypervisor type": "apple",
+			"Adaptive hypervisor": "off",
+			"Disabled Windows logo": "on",
+			"Auto compress virtual disks": "off",
+			"Nested virtualization": "off",
+			"PMU virtualization": "off",
+			"Longer battery life": "off",
+			"Show battery status": "on"
+		},
+		"Security": {
+			"Encrypted": "no",
+			"TPM enabled": "no",
+			"TPM type": "off",
+			"Protected": "no",
+			"Archived": "no",
+			"Packed": "no"
+		},
+		"Smart Guard": {
+			"enabled": false
+		},
+		"Modality": {
+			"Opacity (percentage)": 50,
+			"Stay on top": "on",
+			"Show on all spaces ": "on",
+			"Capture mouse clicks": "on"
+		},
+		"Fullscreen": {
+			"Use all displays": "off",
+			"Activate spaces on click": "on",
+			"Optimize for games": "off",
+			"Gamma control": "on",
+			"Scale view mode": "auto"
+		},
+		"Coherence": {
+			"Show Windows systray in Mac menu": "on",
+			"Auto-switch to full screen": "on"
+		},
+		"Time Synchronization": {
+			"enabled": true,
+			"Smart mode": "off",
+			"Interval (in seconds)": 60,
+			"Timezone synchronization disabled": "off"
+		},
+		"Expiration": {
+			"enabled": false
+		},
+		"Boot order": "hdd0 cdrom0 ",
+		"BIOS type": "efi-arm64",
+		"EFI Secure boot": "off",
+		"Allow select boot device": "off",
+		"External boot device": "",
+		"SMBIOS settings": {
+			"BIOS Version": "",
+			"System serial number": "",
+			"Board Manufacturer": ""
+		},
+		"Hardware": {
+			"cpu": {
+				"cpus": 2,
+				"auto": "off",
+				"VT-x": true,
+				"hotplug": false,
+				"accl": "high",
+				"mode": "64",
+				"type": "arm"
+			},
+			"memory": {
+				"size": "4096Mb",
+				"auto": "off"
+			},
+			"video": {
+				"adapter-type": "virtio",
+				"size": "0Mb",
+				"3d-acceleration": "highest",
+				"vertical-sync": "on",
+				"high-resolution": "off",
+				"high-resolution-in-guest": "on",
+				"native-scaling-in-guest": "off",
+				"automatic-video-memory": "on"
+			},
+			"memory_quota": {
+				"auto": "yes"
+			},
+			"hdd0": {
+				"enabled": true,
+				"port": "sata:0",
+				"image": "\/Volumes\/vm\/TestVMs\/TestVM-Ubuntu26Arm-Clone-dcp.pvm\/harddisk1.hdd",
+				"type": "expanded",
+				"size": "65536Mb",
+				"online-compact": "on"
+			},
+			"cdrom0": {
+				"enabled": true,
+				"port": "sata:1",
+				"image": "",
+				"state": "disconnected"
+			},
+			"usb": {
+				"enabled": true
+			},
+			"net0": {
+				"enabled": true,
+				"type": "shared",
+				"mac": "001C4242BC38",
+				"card": "virtio"
+			},
+			"sound0": {
+				"enabled": true,
+				"output": "Default",
+				"mixer": "Default"
+			}
+		},
+		"Host Shared Folders": {
+			"enabled": false
+		},
+		"Host defined sharing": "Off",
+		"Shared Profile": {
+			"enabled": false
+		},
+		"Shared Applications": {
+			"enabled": true,
+			"Host-to-guest apps sharing": "off",
+			"Guest-to-host apps sharing": "off",
+			"Show guest apps folder in Dock": "off",
+			"Bounce dock icon when app flashes": "on"
+		},
+		"SmartMount": {
+			"enabled": false
+		},
+		"Network": {
+			"Conditioned": "off",
+			"ipAddresses": [{"type":"ipv4","ip":"10.211.55.13"},{"type":"ipv6","ip":"fdb2:2c26:f4e4:0:21c:42ff:fe42:bc38"},{"type":"ipv6","ip":"fe80::21c:42ff:fe42:bc38"}]
+		},
+		"Parent VM": "TestVM-Ubuntu26Arm",
+		"Miscellaneous Sharing": {
+			"Shared clipboard mode": "off",
+			"Shared cloud": "off"
+		},
+		"Advanced": {
+			"VM hostname synchronization": "off",
+			"Public SSH keys synchronization": "on",
+			"Show developer tools": "on",
+			"Swipe from edges": "off",
+			"Share host location": "on",
+			"Rosetta Linux": "off"
+		}
+	}
+]
