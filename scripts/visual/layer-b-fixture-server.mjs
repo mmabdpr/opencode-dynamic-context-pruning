@@ -105,6 +105,7 @@ function recordAck(method, input) {
         dryRun: typeof input?.dryRun === "boolean" ? input.dryRun : null,
         manualMode:
             typeof input?.sessionID === "string" ? manual.get(input.sessionID) === true : null,
+        liveTotal: Number.isFinite(section.liveTotal) ? section.liveTotal : null,
     }
     appendFileSync(ackFile, `${JSON.stringify(entry)}\n`)
 }

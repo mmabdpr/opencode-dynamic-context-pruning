@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process"
 import {
     copyFileSync,
     existsSync,
@@ -51,9 +50,12 @@ import {
     rectInside,
     resetPanelToTop,
     resizeWindow,
+    retainDesktopProcess,
+    runRecordedCommand,
     scrollCardIntoView,
     settleTrust,
     sleep,
+    stopLaunchedApp,
     viewportSize,
     waitForTreeWithTrust,
 } from "./desktop-dcp.e2e.mjs"
@@ -362,6 +364,7 @@ function ackEvidence(entry) {
         mode: entry.mode,
         enabled: entry.enabled,
         manualMode: entry.manualMode,
+        liveTotal: entry.liveTotal,
         ts: entry.ts,
         seq: entry.seq,
     }
@@ -408,16 +411,22 @@ async function waitForMatrixTree(
 }
 
 function managedServicePids() {
-    try {
-        return execFileSync("pgrep", ["-f", "[o]pencode-cli serve --service"], {
-            encoding: "utf8",
-        })
-            .split("\n")
-            .map((value) => Number(value.trim()))
-            .filter((value) => Number.isFinite(value) && value > 0)
-    } catch {
-        return []
+    const result = runRecordedCommand(["pgrep", "-f", "[o]pencode-cli serve --service"], {
+        cwd: process.cwd(),
+        label: "find managed Desktop service process",
+    })
+    if (result.error) {
+        throw new Error(`could not run pgrep for the managed service: ${result.error.message}`)
     }
+    if (result.exitCode === 1) return []
+    assert(
+        result.exitCode === 0,
+        `pgrep for the managed Desktop service failed (${result.exitCode}): ${result.stderr}`,
+    )
+    return result.stdout
+        .split("\n")
+        .map((value) => Number(value.trim()))
+        .filter((value) => Number.isFinite(value) && value > 0)
 }
 
 function killManagedService() {
@@ -748,6 +757,58 @@ async function waitForOobSettled(context, primary, description, predicate, timeo
         timeoutMs,
         { intervalMs: 100 },
     )
+}
+
+async function waitForPostRunRefresh(context, primary, ackBaseline, requiredTexts, description) {
+    const refreshedAck = await waitForAck(
+        context,
+        ackBaseline,
+        `the post-run refreshed snapshot RPC for ${primary.id}`,
+        (entry) =>
+            entry.method === "snapshot" &&
+            entry.sessionID === primary.id &&
+            entry.hold === false &&
+            entry.mode === "normal" &&
+            entry.liveTotal === 39000,
+    )
+    const tree = await waitForMatrixTree(
+        context,
+        description,
+        (current) => {
+            if (!isRefreshComplete(current, primary.id)) return false
+            const controls = oobControls(current, primary.id)
+            if (!controls || controls.progress) return false
+            const texts = panelTexts(current, primary.id).join("\n")
+            return (
+                requiredTexts.every((text) => texts.includes(text)) &&
+                texts.includes("~39,000 tokens · current estimate") &&
+                !texts.includes("~31,500 tokens · current estimate")
+            )
+        },
+        20_000,
+    )
+    return { tree, refreshedAck }
+}
+
+function assertPostRunRefresh(current, primary, refreshedAck, expectedTexts) {
+    assert(isRefreshComplete(current, primary.id), "post-run refresh did not complete")
+    const texts = panelTexts(current, primary.id).join("\n")
+    for (const text of expectedTexts) {
+        assert(texts.includes(text), `post-run capture is missing ${JSON.stringify(text)}`)
+    }
+    assert(
+        texts.includes("~39,000 tokens · current estimate"),
+        "the refreshed snapshot estimate is missing",
+    )
+    assert(
+        !texts.includes("~31,500 tokens · current estimate"),
+        "the stale estimate remained after the post-run refresh",
+    )
+    return {
+        refreshedAfterRun: true,
+        refreshedEstimate: "~39,000 tokens · current estimate",
+        postRunSnapshotAck: ackEvidence(refreshedAck),
+    }
 }
 
 const JOURNEYS = {
@@ -1493,25 +1554,36 @@ const JOURNEYS = {
             sessionID: primary.id,
             assertions: { runPending: true },
         })
-        patchControl(context, { compress: { hold: false, mode: "completed" } })
-        tree = await waitForOobSettled(
+        const refreshAckBaseline = readAckEntries(context).length
+        patchControl(context, {
+            compress: { hold: false, mode: "completed" },
+            snapshot: { hold: false, mode: "normal", liveTotal: 39000 },
+        })
+        const settled = await waitForPostRunRefresh(
             context,
             primary,
-            "the successful OOB result",
-            (current, controls) => Boolean(controls.result && !controls.progress),
-        )
-        await waitForMatrixTree(
-            context,
-            "the OOB success refresh",
-            (current) => Boolean(findElement(current.elements, { text: "Refresh" })),
-            20_000,
+            refreshAckBaseline,
+            ["Last out-of-band result", "Completed"],
+            "the successful OOB result and post-run refreshed snapshot",
         )
         await scrollCardIntoView(context, primary.id, "oob-card")
         tree = await readTree(context.inspector)
         await captureMatrixStep(context, "oob-run-success", "success", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            assertions: { stopped: "completed", resultVisible: true },
+            assertions: (current) => {
+                const controls = oobControls(current, primary.id)
+                assert(controls?.result, "the OOB result card is missing")
+                assert(!controls?.progress, "OOB progress remained after completion")
+                return {
+                    stopped: "completed",
+                    resultVisible: true,
+                    ...assertPostRunRefresh(current, primary, settled.refreshedAck, [
+                        "Last out-of-band result",
+                        "Completed",
+                    ]),
+                }
+            },
         })
     },
 
@@ -1535,35 +1607,34 @@ const JOURNEYS = {
             sessionID: primary.id,
             assertions: { runPending: true },
         })
-        patchControl(context, { compress: { hold: false, mode: "typed-run-failed" } })
-        await waitForMatrixTree(
+        const refreshAckBaseline = readAckEntries(context).length
+        patchControl(context, {
+            compress: { hold: false, mode: "typed-run-failed" },
+            snapshot: { hold: false, mode: "normal", liveTotal: 39000 },
+        })
+        const settled = await waitForPostRunRefresh(
             context,
-            "the OOB run-failed state",
-            (current) => {
-                const texts = panelTexts(current, primary.id).join("\n")
-                const controls = oobControls(current, primary.id)
-                return (
-                    texts.includes(RUN_FAILED_TEXT) &&
-                    Boolean(controls && !controls.progress && !controls.result)
-                )
-            },
-            20_000,
-        )
-        await waitForMatrixTree(
-            context,
-            "the OOB failure post-run refresh",
-            (current) => {
-                const text = panelTexts(current, primary.id).join("\n")
-                return text.includes(RUN_FAILED_TEXT) && text.includes("Refresh")
-            },
-            20_000,
+            primary,
+            refreshAckBaseline,
+            [RUN_FAILED_TEXT],
+            "the OOB failure and post-run refreshed snapshot",
         )
         await scrollCardIntoView(context, primary.id, "oob-card")
         tree = await readTree(context.inspector)
         await captureMatrixStep(context, "oob-run-error", "error", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            assertions: { failureKind: "run-failed", refreshedAfterFailure: true },
+            assertions: (current) => {
+                const controls = oobControls(current, primary.id)
+                assert(!controls?.result, "the failed OOB run must not render a result card")
+                assert(!controls?.progress, "OOB progress remained after failure")
+                return {
+                    failureKind: "run-failed",
+                    ...assertPostRunRefresh(current, primary, settled.refreshedAck, [
+                        RUN_FAILED_TEXT,
+                    ]),
+                }
+            },
         })
     },
 
@@ -1590,35 +1661,34 @@ const JOURNEYS = {
             sessionID: primary.id,
             assertions: { runPending: true },
         })
-        patchControl(context, { compress: { hold: false, mode: "http-error" } })
-        await waitForMatrixTree(
+        const refreshAckBaseline = readAckEntries(context).length
+        patchControl(context, {
+            compress: { hold: false, mode: "http-error" },
+            snapshot: { hold: false, mode: "normal", liveTotal: 39000 },
+        })
+        const settled = await waitForPostRunRefresh(
             context,
-            "the OOB unknown-outcome state",
-            (current) => {
-                const texts = panelTexts(current, primary.id).join("\n")
-                const controls = oobControls(current, primary.id)
-                return (
-                    texts.includes(UNKNOWN_OUTCOME_TEXT) &&
-                    Boolean(controls && !controls.progress && !controls.result)
-                )
-            },
-            20_000,
-        )
-        await waitForMatrixTree(
-            context,
-            "the OOB unknown-outcome post-run refresh",
-            (current) => {
-                const text = panelTexts(current, primary.id).join("\n")
-                return text.includes(UNKNOWN_OUTCOME_TEXT) && text.includes("Refresh")
-            },
-            20_000,
+            primary,
+            refreshAckBaseline,
+            [UNKNOWN_OUTCOME_TEXT],
+            "the OOB unknown-outcome state and post-run refreshed snapshot",
         )
         await scrollCardIntoView(context, primary.id, "oob-card")
         tree = await readTree(context.inspector)
         await captureMatrixStep(context, "oob-outcome-unknown", "outcome-unknown", width, {
             preloadedTree: tree,
             sessionID: primary.id,
-            assertions: { failureKind: "unknown-outcome", refreshedAfterFailure: true },
+            assertions: (current) => {
+                const controls = oobControls(current, primary.id)
+                assert(!controls?.result, "the unknown-outcome run must not render a result card")
+                assert(!controls?.progress, "OOB progress remained after unknown outcome")
+                return {
+                    failureKind: "unknown-outcome",
+                    ...assertPostRunRefresh(current, primary, settled.refreshedAck, [
+                        UNKNOWN_OUTCOME_TEXT,
+                    ]),
+                }
+            },
         })
     },
 
@@ -1800,12 +1870,10 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
         log(`wrote and validated ${manifest.steps.length} canonical captures to ${artifactRoot}`)
     } finally {
         inspector?.close()
-        if (launched && !options.keep) {
-            try {
-                process.kill(-launched.child.pid, "SIGTERM")
-            } catch {
-                // The app may already be gone.
-            }
+        if (launched) {
+            const exit = await stopLaunchedApp(launched, { terminate: !options.keep })
+            launched.exit = exit
+            retainDesktopProcess(launched, context.artifactRoot)
         }
     }
 }

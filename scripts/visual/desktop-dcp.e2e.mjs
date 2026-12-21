@@ -31,8 +31,10 @@
  *   --check <tree.json>    Validate geometry of an existing captured tree
  */
 
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import {
+    appendFileSync,
+    closeSync,
     copyFileSync,
     existsSync,
     mkdirSync,
@@ -166,6 +168,110 @@ function log(message) {
 
 function assert(condition, message) {
     if (!condition) throw new Error(message)
+}
+
+let driverTraceSequence = 0
+
+function shellQuote(value) {
+    return /^[A-Za-z0-9_./:=,@%+-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`
+}
+
+function traceEnvironment() {
+    return {
+        traceDir: process.env.DCP_E2E_TRACE_DIR ?? null,
+        runId: process.env.DCP_E2E_RUN_ID ?? process.env.RUN_ID ?? null,
+        task: process.env.DCP_E2E_TASK ?? process.env.TASK ?? null,
+        commit: process.env.DCP_E2E_HEAD ?? process.env.COMMIT ?? null,
+        vm: process.env.DCP_E2E_VM ?? process.env.VM_NAME ?? null,
+    }
+}
+
+function slugCommand(argv) {
+    const stem = argv
+        .slice(0, 3)
+        .join("-")
+        .replace(/[^A-Za-z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 80)
+    return stem || "command"
+}
+
+function appendTraceRecord(trace, record) {
+    if (!trace.traceDir) return
+    mkdirSync(trace.traceDir, { recursive: true })
+    appendFileSync(path.join(trace.traceDir, "commands.ndjson"), `${JSON.stringify(record)}\n`)
+}
+
+function writeTraceOutput(trace, stem, suffix, contents) {
+    const relative = `output/${stem}.${suffix}`
+    if (trace.traceDir) {
+        mkdirSync(path.join(trace.traceDir, "output"), { recursive: true })
+        writeFileSync(path.join(trace.traceDir, relative), contents, { flag: "wx" })
+    }
+    return relative
+}
+
+/**
+ * Runs a command inside the VM and, when a guest trace directory is configured,
+ * appends an R-0016 record with full argv, cwd, exit, and stdout/stderr files.
+ */
+export function runRecordedCommand(argv, options = {}) {
+    const startedAt = new Date()
+    const cwd = options.cwd ?? process.cwd()
+    const result = spawnSync(argv[0], argv.slice(1), {
+        cwd,
+        env: { ...process.env, ...(options.env ?? {}) },
+        encoding: "utf8",
+        timeout: options.timeoutMs,
+        maxBuffer: 64 * 1024 * 1024,
+    })
+    const finishedAt = new Date()
+    const stdout = result.stdout ?? ""
+    const stderr = result.stderr ?? ""
+    const timedOut = result.error?.code === "ETIMEDOUT"
+    const exitCode = timedOut ? 124 : typeof result.status === "number" ? result.status : 1
+    const trace = traceEnvironment()
+    let stdoutFile = null
+    let stderrFile = null
+    if (trace.traceDir) {
+        driverTraceSequence += 1
+        const stem = `driver-${String(driverTraceSequence).padStart(3, "0")}-${slugCommand(argv)}`
+        stdoutFile = writeTraceOutput(trace, stem, "stdout", stdout)
+        stderrFile = writeTraceOutput(trace, stem, "stderr", stderr)
+        appendTraceRecord(trace, {
+            ts: startedAt.toISOString(),
+            finishedAt: finishedAt.toISOString(),
+            runId: trace.runId,
+            task: trace.task,
+            commit: trace.commit,
+            vm: trace.vm,
+            seq: `driver-${driverTraceSequence}`,
+            recordedBy: "desktop-driver",
+            label: options.label ?? null,
+            argv,
+            command: argv.map(shellQuote).join(" "),
+            cwd,
+            environment: options.env ?? {},
+            environmentUnset: options.envUnset ?? [],
+            exitCode,
+            signal: result.signal ?? null,
+            timedOut,
+            durationMs: finishedAt.getTime() - startedAt.getTime(),
+            error: result.error ? String(result.error.message ?? result.error) : null,
+            stdoutFile,
+            stderrFile,
+        })
+    }
+    return {
+        stdout,
+        stderr,
+        exitCode,
+        signal: result.signal ?? null,
+        timedOut,
+        error: result.error ?? null,
+        stdoutFile,
+        stderrFile,
+    }
 }
 
 class Inspector {
@@ -367,13 +473,13 @@ function rectInside(inner, outer, epsilon = EPSILON) {
 }
 
 function horizontalOverflow(inner, outer, epsilon = EPSILON) {
-    const left = outer[0] - (inner[0] + inner[2])
+    const left = outer[0] - inner[0]
     const right = inner[0] + inner[2] - (outer[0] + outer[2])
     return Math.max(0, left, right) > epsilon
 }
 
 function verticalOverflow(inner, outer, epsilon = EPSILON) {
-    const top = outer[1] - (inner[1] + inner[3])
+    const top = outer[1] - inner[1]
     const bottom = inner[1] + inner[3] - (outer[1] + outer[3])
     return Math.max(0, top, bottom) > epsilon
 }
@@ -812,6 +918,26 @@ function prepareFixture(options) {
         existsSync(path.join(options.plugin, "gui", "plugin.toml")),
         `plugin ${options.plugin} has no gui/plugin.toml`,
     )
+    const packagePath = path.join(options.plugin, "package.json")
+    assert(existsSync(packagePath), `plugin ${options.plugin} has no package.json`)
+    const packageJson = JSON.parse(readFileSync(packagePath, "utf8"))
+    assert(
+        packageJson?.name === "@mmabdpr/opencode-dcp",
+        `plugin ${options.plugin} is not the DCP package`,
+    )
+    for (const built of [
+        "dist/index.js",
+        "dist/index.d.ts",
+        "dist/tui.js",
+        "dist/tui.d.ts",
+        "dist/cli/main.js",
+        "dist/cli/main.d.ts",
+    ]) {
+        assert(
+            existsSync(path.join(options.plugin, built)),
+            `plugin ${options.plugin} has no built ${built}; build and verify the package at the capture commit before running the driver`,
+        )
+    }
     const fixture = path.join(os.tmpdir(), `dcp-e2e-fixture-${process.pid}`)
     rmSync(fixture, { recursive: true, force: true })
     mkdirSync(fixture, { recursive: true })
@@ -863,8 +989,10 @@ async function launchApp(options) {
     writeConfig(home, fixture)
     const controlFile = options.controlFile ?? path.join(home, "dcp-e2e-control.json")
     writeFileSync(controlFile, "{}\n")
-    const logPath = path.join(home, "opencode.log")
-    const log = openSync(logPath, "w")
+    const stdoutPath = path.join(home, "opencode.stdout.log")
+    const stderrPath = path.join(home, "opencode.stderr.log")
+    const stdoutFd = openSync(stdoutPath, "w")
+    const stderrFd = openSync(stderrPath, "w")
     const socketPath =
         options.socket ?? path.join(os.tmpdir(), `dcp-e2e-${process.pid}`, "inspect.sock")
     mkdirSync(path.dirname(socketPath), { recursive: true })
@@ -885,21 +1013,167 @@ async function launchApp(options) {
         DCP_E2E_CONTROL_FILE: controlFile,
         DCP_E2E_DELAY_MS: process.env.DCP_E2E_DELAY_MS ?? "0",
     }
-    const child = spawn(
+    const argv = [
         options.app,
-        ["--inspect-socket", socketPath, "--inspect-background", "--directory", workspace],
-        { env, stdio: ["ignore", log, log], detached: true },
-    )
+        "--inspect-socket",
+        socketPath,
+        "--inspect-background",
+        "--directory",
+        workspace,
+    ]
+    let child
+    try {
+        child = spawn(argv[0], argv.slice(1), {
+            env,
+            stdio: ["ignore", stdoutFd, stderrFd],
+            detached: true,
+        })
+    } finally {
+        closeSync(stdoutFd)
+        closeSync(stderrFd)
+    }
     child.unref()
+    const startedAt = new Date().toISOString()
     try {
         await waitForSocket(socketPath)
     } catch (error) {
-        const tail = existsSync(logPath)
-            ? readFileSync(logPath, "utf8").split("\n").slice(-40).join("\n")
-            : ""
-        throw new Error(`${error.message}\nOpenCode log tail:\n${tail}`)
+        const readTail = (file) =>
+            existsSync(file) ? readFileSync(file, "utf8").split("\n").slice(-40).join("\n") : ""
+        throw new Error(
+            `${error.message}\nOpenCode stdout tail:\n${readTail(stdoutPath)}\n` +
+                `OpenCode stderr tail:\n${readTail(stderrPath)}`,
+        )
     }
-    return { child, socketPath, home, workspace, logPath, fixture, controlFile }
+    return {
+        child,
+        argv,
+        startedAt,
+        socketPath,
+        home,
+        workspace,
+        stdoutPath,
+        stderrPath,
+        fixture,
+        controlFile,
+    }
+}
+
+function waitForChildExit(child, timeoutMs) {
+    if (!child) return Promise.resolve({ timedOut: false })
+    if (child.exitCode !== null || child.signalCode !== null) {
+        return Promise.resolve({ timedOut: false })
+    }
+    return new Promise((resolve) => {
+        let settled = false
+        let timer = null
+        const finish = (timedOut) => {
+            if (settled) return
+            settled = true
+            if (timer) clearTimeout(timer)
+            child.removeListener("exit", onExit)
+            resolve({ timedOut })
+        }
+        const onExit = () => finish(false)
+        child.once("exit", onExit)
+        timer = setTimeout(() => finish(true), timeoutMs)
+    })
+}
+
+async function stopLaunchedApp(launched, options = {}) {
+    const child = launched?.child
+    if (!child) return { exitCode: null, signal: null, termination: null }
+    let termination = null
+    if (options.terminate !== false && child.exitCode === null && child.signalCode === null) {
+        try {
+            process.kill(-child.pid, "SIGTERM")
+            termination = "SIGTERM:process-group"
+        } catch {
+            try {
+                child.kill("SIGTERM")
+                termination = "SIGTERM:process"
+            } catch {
+                termination = null
+            }
+        }
+        const graceful = await waitForChildExit(child, options.graceMs ?? 5_000)
+        if (graceful.timedOut) {
+            try {
+                process.kill(-child.pid, "SIGKILL")
+                termination = "SIGKILL:process-group"
+            } catch {
+                try {
+                    child.kill("SIGKILL")
+                    termination = "SIGKILL:process"
+                } catch {
+                    // The process disappeared while terminating.
+                }
+            }
+            await waitForChildExit(child, 2_000)
+        }
+    }
+    return {
+        exitCode: typeof child.exitCode === "number" ? child.exitCode : null,
+        signal: child.signalCode ?? null,
+        termination,
+    }
+}
+
+function retainDesktopProcess(launched, artifactRoot) {
+    if (!launched || !artifactRoot) return null
+    const processDir = path.join(artifactRoot, "process")
+    mkdirSync(processDir, { recursive: true })
+    const stdoutFile = "process/desktop.stdout.log"
+    const stderrFile = "process/desktop.stderr.log"
+    const retainedStdout = path.join(artifactRoot, stdoutFile)
+    const retainedStderr = path.join(artifactRoot, stderrFile)
+    if (existsSync(launched.stdoutPath)) copyFileSync(launched.stdoutPath, retainedStdout)
+    else writeFileSync(retainedStdout, "")
+    if (existsSync(launched.stderrPath)) copyFileSync(launched.stderrPath, retainedStderr)
+    else writeFileSync(retainedStderr, "")
+    const trace = traceEnvironment()
+    const finishedAt = new Date().toISOString()
+    const exit = launched.exit ?? {}
+    const record = {
+        ts: launched.startedAt,
+        finishedAt,
+        runId: trace.runId,
+        task: trace.task,
+        commit: trace.commit,
+        vm: trace.vm,
+        seq: "desktop-process",
+        recordedBy: "desktop-driver",
+        label: "OpenCode Desktop process",
+        processKind: "desktop-app",
+        argv: launched.argv,
+        command: launched.argv.map(shellQuote).join(" "),
+        cwd: launched.workspace,
+        environment: {},
+        environmentUnset: [],
+        pid: launched.child?.pid ?? null,
+        exitCode: exit.exitCode ?? null,
+        signal: exit.signal ?? null,
+        termination: exit.termination ?? null,
+        timedOut: false,
+        durationMs: new Date(finishedAt).getTime() - new Date(launched.startedAt).getTime(),
+        error: null,
+        stdoutFile,
+        stderrFile,
+    }
+    writeFileSync(
+        path.join(processDir, "desktop-process.json"),
+        `${JSON.stringify(record, null, 2)}\n`,
+    )
+    if (trace.traceDir) {
+        const traceProcessDir = path.join(trace.traceDir, "process")
+        mkdirSync(traceProcessDir, { recursive: true })
+        copyFileSync(retainedStdout, path.join(trace.traceDir, stdoutFile))
+        copyFileSync(retainedStderr, path.join(trace.traceDir, stderrFile))
+        appendTraceRecord(trace, record)
+    }
+    log(
+        `retained Desktop process output and exit (exit=${record.exitCode}, signal=${record.signal}) in ${processDir}`,
+    )
+    return record
 }
 
 async function click(inspector, elements, selector) {
@@ -1817,12 +2091,10 @@ async function main() {
         log(`wrote ${context.manifest.steps.length} step captures to ${artifactRoot}`)
     } finally {
         inspector?.close()
-        if (launched && !options.keep) {
-            try {
-                process.kill(-launched.child.pid, "SIGTERM")
-            } catch {
-                // The app may already be gone.
-            }
+        if (launched) {
+            const exit = await stopLaunchedApp(launched, { terminate: !options.keep })
+            launched.exit = exit
+            retainDesktopProcess(launched, artifactRoot)
         }
     }
 }
@@ -1844,6 +2116,8 @@ export {
     findVisiblePanel,
     rectInside,
     launchApp,
+    stopLaunchedApp,
+    retainDesktopProcess,
     click,
     readTree,
     waitForTree,

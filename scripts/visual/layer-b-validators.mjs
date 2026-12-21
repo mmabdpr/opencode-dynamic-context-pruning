@@ -233,9 +233,10 @@ export const LAYER_B_STEP_REQUIREMENTS = Object.freeze({
             "Token delta",
             "Rounds",
             "Chunks",
+            "~39,000 tokens · current estimate",
         ],
         ["oob-result", "oob-card"],
-        [],
+        ["~31,500 tokens · current estimate"],
         ["oob-progress"],
     ),
     "oob-run-error/running": requirement(
@@ -245,9 +246,9 @@ export const LAYER_B_STEP_REQUIREMENTS = Object.freeze({
         ["oob-result"],
     ),
     "oob-run-error/error": requirement(
-        [RUN_FAILED_TEXT, "Compress out of band"],
+        [RUN_FAILED_TEXT, "Compress out of band", "~39,000 tokens · current estimate"],
         ["oob-card"],
-        ["Last out-of-band result"],
+        ["Last out-of-band result", "~31,500 tokens · current estimate"],
         ["oob-progress", "oob-result"],
     ),
     "oob-outcome-unknown/running": requirement(
@@ -257,9 +258,9 @@ export const LAYER_B_STEP_REQUIREMENTS = Object.freeze({
         ["oob-result"],
     ),
     "oob-outcome-unknown/outcome-unknown": requirement(
-        [UNKNOWN_OUTCOME_TEXT, "Compress out of band"],
+        [UNKNOWN_OUTCOME_TEXT, "Compress out of band", "~39,000 tokens · current estimate"],
         ["oob-card"],
-        ["Last out-of-band result"],
+        ["Last out-of-band result", "~31,500 tokens · current estimate"],
         ["oob-progress", "oob-result"],
     ),
     "all-time/closed": requirement(
@@ -457,13 +458,13 @@ function expectedSteps(matrix, widths) {
 }
 
 function horizontalOverflow(inner, outer) {
-    const left = outer[0] - (inner[0] + inner[2])
+    const left = outer[0] - inner[0]
     const right = inner[0] + inner[2] - (outer[0] + outer[2])
     return Math.max(0, left, right) > EPSILON
 }
 
 function verticalOverflow(inner, outer) {
-    const top = outer[1] - (inner[1] + inner[3])
+    const top = outer[1] - inner[1]
     const bottom = inner[1] + inner[3] - (outer[1] + outer[3])
     return Math.max(0, top, bottom) > EPSILON
 }

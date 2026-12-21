@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { LAYER_A_MATRIX } from "./matrix.ts"
+import { checkPanelGeometry } from "../../scripts/visual/desktop-dcp.e2e.mjs"
 import {
     EXPECTED_ABSENT_STEPS,
     LAYER_A_ONLY_WIDTHS,
@@ -648,4 +649,173 @@ test("manifest validator rejects state mismatches and absence mode mismatches", 
         },
     }
     assertInvalid(unexpectedAbsent, memoryIo(unexpectedAbsent), "unexpected absence mode")
+})
+
+test("geometry and manifest validation reject partial left and top overflow hidden by geometry.ok", () => {
+    const panel = {
+        path: "zoom/panel",
+        key: "dcp-panel",
+        role: "panel",
+        label: "DCP",
+        text: null,
+        disabled: false,
+        rect: [0, 0, 768, 500] as Rect,
+    }
+    const geometryTree = (extra: TestElement[]): TestTree => ({
+        elements: [panel, ...extra],
+        viewport: [768, 600],
+    })
+    const child = (fields: Partial<TestElement> & { path: string; rect: Rect }): TestElement => ({
+        key: null,
+        role: "group",
+        label: null,
+        text: null,
+        disabled: false,
+        ...fields,
+    })
+
+    assert.equal(checkPanelGeometry(geometryTree([]), { width: 768 }).ok, true)
+
+    const partialLeft = geometryTree([
+        child({ path: "zoom/panel/partial-left", key: "partial-left", rect: [-40, 300, 100, 20] }),
+    ])
+    const leftReport = checkPanelGeometry(partialLeft, { width: 768 })
+    assert.equal(leftReport.ok, false)
+    assert.match(leftReport.failures.join("; "), /overflows the panel horizontally/)
+
+    const partialTop = geometryTree([
+        child({
+            path: "zoom/panel/clip-top",
+            key: "clip-top",
+            clips: true,
+            rect: [10, 300, 100, 50],
+        }),
+        child({
+            path: "zoom/panel/clip-top/child",
+            key: "clip-top-child",
+            rect: [20, 240, 40, 80],
+        }),
+    ])
+    const topReport = checkPanelGeometry(partialTop, { width: 768 })
+    assert.equal(topReport.ok, false)
+    assert.match(topReport.failures.join("; "), /vertically clipped/)
+
+    const clippedLeft = geometryTree([
+        child({
+            path: "zoom/panel/clip-left",
+            key: "clip-left",
+            clips: true,
+            rect: [200, 300, 100, 50],
+        }),
+        child({
+            path: "zoom/panel/clip-left/child",
+            key: "clip-left-child",
+            rect: [160, 310, 80, 20],
+        }),
+    ])
+    const leftClipReport = checkPanelGeometry(clippedLeft, { width: 768 })
+    assert.equal(leftClipReport.ok, false)
+    assert.match(leftClipReport.failures.join("; "), /horizontally clipped/)
+
+    const manifest = makeManifest()
+    const panelIndex = manifest.steps.findIndex((step) => step.capture === "panel")
+    const panelStep = manifest.steps[panelIndex]
+    const withExtra = (extra: TestElement[]) => {
+        const io = memoryIo(manifest)
+        const readTree = io.readTree
+        io.readTree = (relative) => {
+            const tree = readTree(relative)
+            if (relative !== panelStep.tree || !tree) return tree
+            const mutated = structuredClone(tree)
+            mutated.elements.push(...extra)
+            return mutated
+        }
+        return io
+    }
+    assertInvalid(
+        manifest,
+        withExtra([
+            child({
+                path: "zoom/panel/partial-left",
+                key: "partial-left",
+                rect: [-40, 300, 100, 20],
+            }),
+        ]),
+        "partial left overflow with geometry.ok true",
+    )
+    assertInvalid(
+        manifest,
+        withExtra([
+            child({
+                path: "zoom/panel/clip-top",
+                key: "clip-top",
+                clips: true,
+                rect: [10, 300, 100, 50],
+            }),
+            child({
+                path: "zoom/panel/clip-top/child",
+                key: "clip-top-child",
+                rect: [20, 240, 40, 80],
+            }),
+        ]),
+        "partial top clipping with geometry.ok true",
+    )
+    assertInvalid(
+        manifest,
+        withExtra([
+            child({
+                path: "zoom/panel/clip-left",
+                key: "clip-left",
+                clips: true,
+                rect: [200, 300, 100, 50],
+            }),
+            child({
+                path: "zoom/panel/clip-left/child",
+                key: "clip-left-child",
+                rect: [160, 310, 80, 20],
+            }),
+        ]),
+        "partial left clipping with geometry.ok true",
+    )
+})
+
+test("OOB post-run steps require the refreshed estimate and reject the stale estimate", () => {
+    for (const [journey, step] of [
+        ["oob-run-success", "success"],
+        ["oob-run-error", "error"],
+        ["oob-outcome-unknown", "outcome-unknown"],
+    ]) {
+        const required = stepRequirements(journey, step)
+        assert.ok(
+            required.requiredTexts.includes("~39,000 tokens · current estimate"),
+            `${journey}/${step} must require the refreshed estimate`,
+        )
+        assert.ok(
+            required.forbiddenTexts.includes("~31,500 tokens · current estimate"),
+            `${journey}/${step} must reject the stale estimate`,
+        )
+    }
+
+    const manifest = makeManifest()
+    const target = manifest.steps.find(
+        (step) => step.journey === "oob-run-error" && step.step === "error",
+    )
+    assert.ok(target)
+    const io = memoryIo(manifest)
+    const readTree = io.readTree
+    io.readTree = (relative) => {
+        const tree = readTree(relative)
+        if (relative !== target.tree || !tree) return tree
+        const mutated = structuredClone(tree)
+        for (const element of mutated.elements) {
+            if (typeof element.text === "string") {
+                element.text = element.text.replace(
+                    "~39,000 tokens · current estimate",
+                    "~31,500 tokens · current estimate",
+                )
+            }
+        }
+        return mutated
+    }
+    assertInvalid(manifest, io, "OOB capture with stale estimate")
 })
