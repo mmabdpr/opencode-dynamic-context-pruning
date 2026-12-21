@@ -283,10 +283,15 @@ forces a fresh review.
 
 The retained real-host set at
 `tests/visual/artifacts/4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f/layer-b/`
-does not yet contain `review/verdict.json`; until an independent reviewer
-commits a genuine verdict, `npm run validate:visual:layer-b` and the PR Checks
-gate are expected to fail on that missing verdict. Never fabricate a verdict or
-screenshot to make the gate green.
+requires the independent reviewer's `review/verdict.json` for
+`npm run validate:visual:layer-b` and the PR Checks gate to pass. Because
+`artifacts/` is ignored by git, force-add the verdict file when committing it:
+
+```sh
+git add -f tests/visual/artifacts/<head>/layer-b/review/verdict.json
+```
+
+Never fabricate a verdict or screenshot to make the gate green.
 
 ## Layer A canonical journey matrix (supporting only)
 
