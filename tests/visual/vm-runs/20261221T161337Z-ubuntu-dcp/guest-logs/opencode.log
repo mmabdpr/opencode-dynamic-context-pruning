@@ -1,0 +1,2 @@
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)
+event loop: OS windowing error: failed to connect to Wayland (OS windowing error: Wayland connect failed: no Wayland compositor socket available) and X11 (OS windowing error: X11 XcbConn::connect failed: xcb_connect failed (error 1))

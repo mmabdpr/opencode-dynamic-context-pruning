@@ -1,0 +1,64 @@
+--- mounts ---
+TARGET SOURCE FSTYPE OPTIONS
+/tmp   tmpfs  tmpfs  rw,nosuid,nodev,nr_inodes=1048576,inode64,usrquota
+--- find ---
+   960694      4 -rw-r--r--   1 parallels parallels     1283 Dec 21 10:21 /home/parallels/t0140-a2-harness.sh
+   960716      4 drwxr-xr-x  14 parallels parallels     4096 Dec 21 10:27 /home/parallels/t0140-src-3ee3601
+   961486      4 -rw-r--r--   1 parallels parallels     1020 Dec 21 10:28 /home/parallels/t0140-a2-harness3.sh
+   917782      4 drwxr-xr-x  13 parallels parallels     4096 Dec 21 09:46 /home/parallels/t0140-src
+   918959  26040 -rw-r--r--   1 parallels parallels 26662839 Dec 21 10:19 /home/parallels/t0140-src-83cde87.tar.gz
+   962137      4 drwxrwxr-x   2 parallels parallels     4096 Dec 21 11:16 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp
+   962139      4 -rw-rw-r--   1 parallels parallels      990 Dec 21 11:15 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stderr.log
+   962142      4 -rw-rw-r--   1 parallels parallels      357 Dec 21 11:16 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/opencode.log
+   962138      0 -rw-rw-r--   1 parallels parallels        0 Dec 21 11:15 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stdout.log
+   962186      4 -rw-r--r--   1 parallels parallels     2949 Dec 21 11:21 /home/parallels/t0140-runner-20261221T161934Z-ubuntu-dcp.sh
+   962141      4 drwxrwxr-x   2 parallels parallels     4096 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp
+   962188      4 -rw-rw-r--   1 parallels parallels      594 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stderr.log
+   962235      4 -rw-rw-r--   1 parallels parallels     1927 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/opencode.log
+   962187      0 -rw-rw-r--   1 parallels parallels        0 Dec 21 11:21 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stdout.log
+   918955      4 drwxrwxr-x   6 parallels parallels     4096 Dec 21 11:15 /home/parallels/t0140-artifacts
+   917542      4 drwxr-xr-x  14 parallels parallels     4096 Dec 21 10:19 /home/parallels/t0140-src-83cde87
+   919153   4252 -rw-r--r--   1 parallels parallels  4353339 Dec 21 11:20 /home/parallels/t0140-src-7db4ce9.tar.gz
+   917783   4248 -rw-r--r--   1 parallels parallels  4349751 Dec 21 09:45 /home/parallels/t0140-src.tar.gz
+   960713  26080 -rw-r--r--   1 parallels parallels 26704483 Dec 21 10:26 /home/parallels/t0140-src-3ee3601.tar.gz
+   962136      4 -rw-r--r--   1 parallels parallels     2772 Dec 21 11:15 /home/parallels/t0140-runner-20261221T161337Z-ubuntu-dcp.sh
+   961530      4 drwxr-xr-x  13 parallels parallels     4096 Dec 21 11:20 /home/parallels/t0140-src-7db4ce9
+--- tmp listing ---
+total 12
+drwxrwxrwt 14 root        root  320 Dec 21 11:36 .
+drwxr-xr-x 21 root        root 4096 Aug 12 08:29 ..
+drwxrwxrwt  2 root        root   40 Dec 21 11:35 .ICE-unix
+-r--r--r--  1 gdm-greeter gdm    11 Dec 21 11:35 .X1024-lock
+-r--r--r--  1 gdm-greeter gdm    11 Dec 21 11:35 .X1025-lock
+drwxrwxrwt  2 root        root   80 Dec 21 11:35 .X11-unix
+drwxrwxrwt  2 root        root   40 Dec 21 11:35 .XIM-unix
+drwxrwxrwt  2 root        root   40 Dec 21 11:35 .font-unix
+drwx------  2 root        root   40 Dec 21 11:35 snap-private-tmp
+drwx------  3 root        root   60 Dec 21 11:35 systemd-private-c34a80efe6bf443d826fcedd9b77a70a-ModemManager.service-Ljgn6s
+drwx------  3 root        root   60 Dec 21 11:35 systemd-private-c34a80efe6bf443d826fcedd9b77a70a-colord.service-jvnF3H
+drwx------  3 root        root   60 Dec 21 11:35 systemd-private-c34a80efe6bf443d826fcedd9b77a70a-polkit.service-XkJNkP
+drwx------  3 root        root   60 Dec 21 11:35 systemd-private-c34a80efe6bf443d826fcedd9b77a70a-power-profiles-daemon.service-n34TRt
+drwx------  3 root        root   60 Dec 21 11:35 systemd-private-c34a80efe6bf443d826fcedd9b77a70a-switcheroo-control.service-DpUB7Y
+drwx------  3 root        root   60 Dec 21 11:35 systemd-private-c34a80efe6bf443d826fcedd9b77a70a-systemd-logind.service-E5C5jw
+drwx------  3 root        root   60 Dec 21 11:35 systemd-private-c34a80efe6bf443d826fcedd9b77a70a-upower.service-GqWCSn
+--- home logs ---
+   962139      4 -rw-rw-r--   1 parallels parallels      990 Dec 21 11:15 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stderr.log
+   962142      4 -rw-rw-r--   1 parallels parallels      357 Dec 21 11:16 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/opencode.log
+   962138      0 -rw-rw-r--   1 parallels parallels        0 Dec 21 11:15 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stdout.log
+   962188      4 -rw-rw-r--   1 parallels parallels      594 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stderr.log
+   962235      4 -rw-rw-r--   1 parallels parallels     1927 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/opencode.log
+   962187      0 -rw-rw-r--   1 parallels parallels        0 Dec 21 11:21 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stdout.log
+   918431      8 -rw-rw-r--   1 parallels parallels     6572 Dec 21 09:45 /home/parallels/.npm/_logs/2026-12-21T14_45_46_207Z-debug-0.log
+   961417      4 -rw-rw-r--   1 parallels parallels     1689 Dec 21 10:27 /home/parallels/.npm/_logs/2026-12-21T15_27_27_242Z-debug-0.log
+   961416      4 -rw-rw-r--   1 parallels parallels     1694 Dec 21 10:27 /home/parallels/.npm/_logs/2026-12-21T15_27_26_654Z-debug-0.log
+   918504    224 -rw-rw-r--   1 parallels parallels   226048 Dec 21 09:46 /home/parallels/.npm/_logs/2026-12-21T14_46_00_525Z-debug-0.log
+   917720      4 -rw-rw----   1 parallels parallels     1516 Dec 21 09:42 /home/parallels/.npm/_logs/2026-12-21T14_42_41_259Z-debug-0.log
+   918566      4 -rw-rw-r--   1 parallels parallels     1680 Dec 21 09:46 /home/parallels/.npm/_logs/2026-12-21T14_46_26_630Z-debug-0.log
+   960624      4 -rw-rw-r--   1 parallels parallels     1695 Dec 21 10:20 /home/parallels/.npm/_logs/2026-12-21T15_19_52_960Z-debug-0.log
+   962059      4 -rw-rw-r--   1 parallels parallels     1744 Dec 21 11:20 /home/parallels/.npm/_logs/2026-12-21T16_20_43_995Z-debug-0.log
+   918555      4 -rw-rw-r--   1 parallels parallels     1687 Dec 21 09:46 /home/parallels/.npm/_logs/2026-12-21T14_46_26_101Z-debug-0.log
+   960625      4 -rw-rw-r--   1 parallels parallels     1686 Dec 21 10:19 /home/parallels/.npm/_logs/2026-12-21T15_19_53_392Z-debug-0.log
+   962066      4 -rw-rw-r--   1 parallels parallels     1693 Dec 21 11:15 /home/parallels/.npm/_logs/2026-12-21T16_15_14_309Z-debug-0.log
+   917722     32 -rw-------   1 parallels parallels    32768 Dec 19 03:26 /home/parallels/.local/share/gvfs-metadata/root-aabbba52.log
+   917607     32 -rw-------   1 parallels parallels    32768 Dec 19 03:25 /home/parallels/.local/share/gvfs-metadata/home-df307da9.log
+   917707     24 -rw-r-----   1 parallels parallels    19136 Dec 21 11:19 /home/parallels/.cache/ubuntu-pro/ubuntu-pro.log

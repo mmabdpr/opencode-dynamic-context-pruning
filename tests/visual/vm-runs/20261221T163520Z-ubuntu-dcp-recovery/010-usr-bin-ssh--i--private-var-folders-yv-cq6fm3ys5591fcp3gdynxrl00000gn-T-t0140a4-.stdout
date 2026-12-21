@@ -1,0 +1,25 @@
+utc=2026-12-21T16:37:47Z host=ubuntu-26-04 boot=2026-12-21 11:35:31
+--- guest recovered source hashes ---
+6c96561b8292a06243aa39c1fe05af51f19028424b7ab31e646e2a0338c7e570  /home/parallels/t0140-a2-harness3.sh
+b2e5c39b68645006d41b14bc7c4e55f5c2c163df584e8b0b8b2adb130e0482f4  /home/parallels/t0140-runner-20261221T161337Z-ubuntu-dcp.sh
+176d6efbd0408dbc2a8cdac6a95233ac0d78c829a1367a64ec5823da8d292c75  /home/parallels/t0140-runner-20261221T161934Z-ubuntu-dcp.sh
+--- specific prior tmp path checks ---
+ABSENT /tmp/appimage-extract.log
+ABSENT /tmp/t0140-xvfb.log
+ABSENT /tmp/t0140-diag2-xvfb.out
+ABSENT /tmp/t0140-diag2-xvfb.err
+ABSENT /tmp/t0140-test-xvfb.out
+ABSENT /tmp/t0140-test-xvfb.err
+ABSENT /tmp/t0140-test-app.out
+ABSENT /tmp/dcp-e2e-home-5985
+ABSENT /tmp/dcp-e2e-home-5985/opencode.log
+--- tmp filesystem ---
+TARGET SOURCE FSTYPE OPTIONS
+/tmp   tmpfs  tmpfs  rw,nosuid,nodev,nr_inodes=1048576,inode64,usrquota
+--- retained guest log files ---
+-rw-rw-r-- 1 parallels parallels 990 Dec 21 11:15 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stderr.log
+-rw-rw-r-- 1 parallels parallels 357 Dec 21 11:16 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/opencode.log
+-rw-rw-r-- 1 parallels parallels 0 Dec 21 11:15 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stdout.log
+-rw-rw-r-- 1 parallels parallels 594 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stderr.log
+-rw-rw-r-- 1 parallels parallels 1927 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/opencode.log
+-rw-rw-r-- 1 parallels parallels 0 Dec 21 11:21 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stdout.log

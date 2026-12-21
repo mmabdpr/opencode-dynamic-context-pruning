@@ -1,0 +1,45 @@
+host=ubuntu-26-04
+now=2026-12-21T16:36:04Z
+ABSENT /tmp/appimage-extract.log
+ABSENT /tmp/t0140-xvfb.log
+ABSENT /tmp/t0140-a2-xvfb.log
+ABSENT /tmp/t0140-diag2-xvfb.out
+ABSENT /tmp/t0140-diag2-xvfb.err
+ABSENT /tmp/t0140-test-xvfb.out
+ABSENT /tmp/t0140-test-xvfb.err
+ABSENT /tmp/t0140-test-app.out
+-rw-r--r-- 1 parallels parallels 1020 Dec 21 10:28 /home/parallels/t0140-a2-harness3.sh
+-rw-r--r-- 1 parallels parallels 2949 Dec 21 11:21 /home/parallels/t0140-runner-20261221T161934Z-ubuntu-dcp.sh
+--- tmp matches ---
+--- home matches ---
+drwxrwxr-x  3 parallels parallels     4096 Dec 21 09:44 /home/parallels/opencode-app
+drwxrwxr-x  3 parallels parallels     4096 Dec 21 10:20 /home/parallels/opencode-app-run2
+drwxrwxr-x  3 parallels parallels     4096 Dec 21 10:27 /home/parallels/opencode-app-run3
+drwxrwxr-x  3 parallels parallels     4096 Dec 21 11:15 /home/parallels/opencode-app-run4
+drwxrwxr-x  3 parallels parallels     4096 Dec 21 11:21 /home/parallels/opencode-app-run5
+-rw-r--r--  1 parallels parallels     1283 Dec 21 10:21 /home/parallels/t0140-a2-harness.sh
+-rw-r--r--  1 parallels parallels     1020 Dec 21 10:28 /home/parallels/t0140-a2-harness3.sh
+drwxrwxr-x  6 parallels parallels     4096 Dec 21 11:15 /home/parallels/t0140-artifacts
+drwxrwxr-x  3 parallels parallels     4096 Dec 21 10:28 /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82
+drwxrwxr-x  3 parallels parallels     4096 Dec 21 11:21 /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4
+drwxrwxr-x  3 parallels parallels     4096 Dec 21 10:21 /home/parallels/t0140-artifacts/83cde87c11c6508be04c35ff7d32df8b5a077a18
+drwxrwxr-x  3 parallels parallels     4096 Dec 21 09:50 /home/parallels/t0140-artifacts/b563b2da9963951bef884dc819fe47143fd6a5b0
+-rw-r--r--  1 parallels parallels     2772 Dec 21 11:15 /home/parallels/t0140-runner-20261221T161337Z-ubuntu-dcp.sh
+-rw-r--r--  1 parallels parallels     2949 Dec 21 11:21 /home/parallels/t0140-runner-20261221T161934Z-ubuntu-dcp.sh
+drwxr-xr-x 13 parallels parallels     4096 Dec 21 09:46 /home/parallels/t0140-src
+drwxr-xr-x 14 parallels parallels     4096 Dec 21 10:27 /home/parallels/t0140-src-3ee3601
+-rw-r--r--  1 parallels parallels 26704483 Dec 21 10:26 /home/parallels/t0140-src-3ee3601.tar.gz
+drwxr-xr-x 13 parallels parallels     4096 Dec 21 11:20 /home/parallels/t0140-src-7db4ce9
+-rw-r--r--  1 parallels parallels  4353339 Dec 21 11:20 /home/parallels/t0140-src-7db4ce9.tar.gz
+drwxr-xr-x 14 parallels parallels     4096 Dec 21 10:19 /home/parallels/t0140-src-83cde87
+-rw-r--r--  1 parallels parallels 26662839 Dec 21 10:19 /home/parallels/t0140-src-83cde87.tar.gz
+-rw-r--r--  1 parallels parallels  4349751 Dec 21 09:45 /home/parallels/t0140-src.tar.gz
+drwxrwxr-x  2 parallels parallels     4096 Dec 21 11:16 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp
+drwxrwxr-x  2 parallels parallels     4096 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp
+--- opencode logs ---
+   962139      4 -rw-rw-r--   1 parallels parallels      990 Dec 21 11:15 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stderr.log
+   962142      4 -rw-rw-r--   1 parallels parallels      357 Dec 21 11:16 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/opencode.log
+   962138      0 -rw-rw-r--   1 parallels parallels        0 Dec 21 11:15 /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stdout.log
+   962188      4 -rw-rw-r--   1 parallels parallels      594 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stderr.log
+   962235      4 -rw-rw-r--   1 parallels parallels     1927 Dec 21 11:23 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/opencode.log
+   962187      0 -rw-rw-r--   1 parallels parallels        0 Dec 21 11:21 /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stdout.log

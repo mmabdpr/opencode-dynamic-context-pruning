@@ -1,0 +1,6 @@
+utc=2026-12-21T16:38:32Z
+boot_utc=2026-12-21T11:35:31Z
+--- guest process check ---
+--- guest temp mounts ---
+TARGET SOURCE FSTYPE OPTIONS
+/tmp   tmpfs  tmpfs  rw,nosuid,nodev,nr_inodes=1048576,inode64,usrquota
