@@ -30,8 +30,7 @@ const NODE_MODULES = `${HOME}/t0140-src-7db4ce9/node_modules`
 const TARBALL = `${HOME}/t0142-src-${RUN_ID}.tgz`
 const DISPLAY_NAME = ":99"
 const OS_LABEL = "Ubuntu 26.04 LTS aarch64 kernel 7.0.0-29-generic"
-const DESKTOP_LABEL =
-    "OpenCode Desktop 2.6.4 (opencode-rune 2.6.4 stable) Linux ARM64 AppImage"
+const DESKTOP_LABEL = "OpenCode Desktop 2.6.4 (opencode-rune 2.6.4 stable) Linux ARM64 AppImage"
 const BUILT_FILES = [
     "package.json",
     "gui/plugin.toml",
@@ -342,18 +341,12 @@ async function main() {
         )}\n`,
     )
 
-    const recoverySearch = execute(
-        ["find", HOME, "-maxdepth", "3", "-name", "*183357*"],
-        {
-            cwd: HOME,
-            allowExitCodes: [0, 1],
-            label: "search for superseded first-run guest records",
-        },
-    )
-    writeFileSync(
-        path.join(TRACE_DIR, "recovered-first-run-search.txt"),
-        recoverySearch.stdout,
-    )
+    const recoverySearch = execute(["find", HOME, "-maxdepth", "3", "-name", "*183357*"], {
+        cwd: HOME,
+        allowExitCodes: [0, 1],
+        label: "search for superseded first-run guest records",
+    })
+    writeFileSync(path.join(TRACE_DIR, "recovered-first-run-search.txt"), recoverySearch.stdout)
     const recovered = recoverySearch.stdout
         .split("\n")
         .map((line) => line.trim())
