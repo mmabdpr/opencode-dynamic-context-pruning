@@ -3,6 +3,13 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import path from "node:path"
 import ts from "typescript"
+import {
+    assertVisibleRefreshState,
+    isRefreshComplete,
+    isRefreshLoading,
+    isVisibleRefreshLoading,
+    refreshLoadingState,
+} from "../scripts/visual/desktop-dcp.e2e.mjs"
 
 const root = process.cwd()
 
@@ -798,4 +805,145 @@ test("README records the verified host contract and its remaining caveat", () =>
     ]) {
         assert.ok(readme.includes(expected), `README missing ${expected}`)
     }
+})
+
+type HarnessElement = {
+    path: string
+    key: string | null
+    role: string
+    label: string | null
+    text: string | null
+    disabled: boolean
+    rect: [number, number, number, number]
+}
+
+const REFRESH_SESSION = "ses_refresh_loading"
+const REFRESH_PANEL_PATH = `root/${REFRESH_SESSION}/js:dcp:panel:main`
+
+function refreshTree(
+    options: {
+        loading?: boolean
+        loadingRect?: [number, number, number, number]
+        refreshDisabled?: boolean
+        contextCard?: boolean
+    } = {},
+) {
+    const elements: HarnessElement[] = [
+        {
+            path: REFRESH_PANEL_PATH,
+            key: "dcp-panel",
+            role: "panel",
+            label: null,
+            text: null,
+            disabled: false,
+            rect: [100, 100, 400, 300],
+        },
+        {
+            path: `${REFRESH_PANEL_PATH}/refresh`,
+            key: "label",
+            role: "button",
+            label: "Refresh",
+            text: "Refresh",
+            disabled: options.refreshDisabled ?? false,
+            rect: [350, 115, 80, 24],
+        },
+    ]
+    if (options.contextCard ?? true) {
+        elements.push({
+            path: `${REFRESH_PANEL_PATH}/context-card`,
+            key: "context-card",
+            role: "group",
+            label: null,
+            text: null,
+            disabled: false,
+            rect: [120, 150, 200, 100],
+        })
+    }
+    if (options.loading) {
+        elements.push({
+            path: `${REFRESH_PANEL_PATH}/oob-card/#2`,
+            key: null,
+            role: "text",
+            label: null,
+            text: "Refreshing DCP stats…",
+            disabled: false,
+            rect: options.loadingRect ?? [130, 200, 200, 14],
+        })
+    }
+    return { elements, revision: 1, viewport: [1000, 800] }
+}
+
+test("refresh loading predicate rejects the stale Context card and requires a loading state", () => {
+    const dataOnly = refreshTree({ contextCard: true })
+    assert.equal(isRefreshLoading(dataOnly, REFRESH_SESSION), false)
+    assert.equal(isVisibleRefreshLoading(dataOnly, REFRESH_SESSION), false)
+    assert.equal(isRefreshComplete(dataOnly, REFRESH_SESSION), true)
+
+    const loading = refreshTree({ loading: true, refreshDisabled: true })
+    assert.equal(isRefreshLoading(loading, REFRESH_SESSION), true)
+    assert.equal(isVisibleRefreshLoading(loading, REFRESH_SESSION), true)
+    assert.equal(isRefreshComplete(loading, REFRESH_SESSION), false)
+
+    const loadingWithEnabledRefresh = refreshTree({ loading: true, refreshDisabled: false })
+    assert.equal(isRefreshLoading(loadingWithEnabledRefresh, REFRESH_SESSION), false)
+    assert.throws(
+        () => assertVisibleRefreshState(loadingWithEnabledRefresh, REFRESH_SESSION),
+        /Refresh button must be disabled/,
+    )
+})
+
+test("refresh loading capture assertions require the indicator inside the panel", () => {
+    const visible = refreshTree({ loading: true, refreshDisabled: true })
+    assert.deepEqual(assertVisibleRefreshState(visible, REFRESH_SESSION), {
+        loadingVisible: true,
+        loadingText: "Refreshing DCP stats…",
+        refreshDisabled: true,
+    })
+    assert.equal(refreshLoadingState(visible, REFRESH_SESSION).visible, true)
+
+    const clipped = refreshTree({
+        loading: true,
+        loadingRect: [130, 700, 200, 14],
+        refreshDisabled: true,
+    })
+    assert.equal(isRefreshLoading(clipped, REFRESH_SESSION), true)
+    assert.equal(isVisibleRefreshLoading(clipped, REFRESH_SESSION), false)
+    assert.throws(
+        () => assertVisibleRefreshState(clipped, REFRESH_SESSION),
+        /clipped outside the panel/,
+    )
+
+    const missing = refreshTree({ refreshDisabled: true })
+    assert.throws(
+        () => assertVisibleRefreshState(missing, REFRESH_SESSION),
+        /loading indicator .* is missing/,
+    )
+})
+
+test("visual harness captures the visible Refresh loading state before scrolling to the top", () => {
+    const source = read("scripts/visual/desktop-dcp.e2e.mjs")
+    assert.doesNotMatch(
+        source,
+        /findElement\(elements,\s*\{\s*key:\s*"panel-loading"\s*\}\)\s*\|\|/,
+        "the refresh predicate must not fall back to an already-present tree element",
+    )
+    assert.match(source, /isRefreshLoading\(tree,\s*session\.id\)/)
+    assert.match(
+        source,
+        /scrollCardIntoView\(context,\s*session\.id,\s*"oob-card"\)[\s\S]*?assertVisibleRefreshState\(tree,\s*session\.id\)/,
+    )
+})
+
+test("visual harness README pins the assigned Ubuntu VM and rules out QEMU and host captures", () => {
+    const readme = read("tests/visual/README.md").replace(/\s+/g, " ")
+    for (const expected of [
+        "TestVM-Ubuntu26Arm-Clone-dcp",
+        "Do not use any other virtual machine, do not use QEMU",
+        "host screenshots or host-window captures",
+        "historical `555b076`",
+        "historical `e0ca142`",
+    ]) {
+        assert.ok(readme.includes(expected), `tests/visual/README.md missing ${expected}`)
+    }
+    assert.equal(/\bParallels or QEMU\b/.test(readme), false)
 })

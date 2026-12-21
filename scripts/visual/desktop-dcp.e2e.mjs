@@ -60,6 +60,7 @@ const HOST_LIMITATION_EVIDENCE =
 const WIDE_WIDTH = 1128
 const AGENTLESS_BANNER_HEIGHT = 1200
 const EPSILON = 0.5
+const REFRESH_LOADING_TEXT = "Refreshing DCP stats…"
 
 function parseArgs(argv) {
     const options = {
@@ -366,6 +367,71 @@ function verticalOverflow(inner, outer, epsilon = EPSILON) {
     const top = outer[1] - (inner[1] + inner[3])
     const bottom = inner[1] + inner[3] - (outer[1] + outer[3])
     return Math.max(0, top, bottom) > epsilon
+}
+
+export function refreshLoadingState(tree, sessionID) {
+    const elements = tree?.elements ?? []
+    const panel = panelForSession(elements, tree?.viewport, sessionID)
+    if (!panel) {
+        return {
+            panel: null,
+            indicator: null,
+            visible: false,
+            refresh: null,
+            refreshDisabled: false,
+        }
+    }
+    const indicator = findInPanel(elements, panel, { text: REFRESH_LOADING_TEXT }) ?? null
+    const refresh = findInPanel(elements, panel, { role: "button", label: "Refresh" }) ?? null
+    const visible =
+        Boolean(indicator) &&
+        indicator.rect[2] > 0 &&
+        indicator.rect[3] > 0 &&
+        rectInside(indicator.rect, panel.rect)
+    return {
+        panel,
+        indicator,
+        visible,
+        refresh,
+        refreshDisabled: refresh?.disabled === true,
+    }
+}
+
+export function isRefreshLoading(tree, sessionID) {
+    const state = refreshLoadingState(tree, sessionID)
+    return Boolean(state.indicator) && state.refreshDisabled
+}
+
+export function isVisibleRefreshLoading(tree, sessionID) {
+    const state = refreshLoadingState(tree, sessionID)
+    return state.visible && state.refreshDisabled
+}
+
+export function isRefreshComplete(tree, sessionID) {
+    const elements = tree?.elements ?? []
+    const panel = panelForSession(elements, tree?.viewport, sessionID)
+    if (!panel) return false
+    const indicator = findInPanel(elements, panel, { text: REFRESH_LOADING_TEXT })
+    const refresh = findInPanel(elements, panel, { role: "button", label: "Refresh" })
+    const contextCard = findInPanel(elements, panel, { key: "context-card" })
+    return Boolean(contextCard && refresh && refresh.disabled !== true && !indicator)
+}
+
+export function assertVisibleRefreshState(tree, sessionID) {
+    const state = refreshLoadingState(tree, sessionID)
+    assert(state.panel, "refresh loading state has no visible panel")
+    assert(state.indicator, `refresh loading indicator "${REFRESH_LOADING_TEXT}" is missing`)
+    assert(
+        state.visible,
+        `refresh loading indicator "${REFRESH_LOADING_TEXT}" is clipped outside the panel`,
+    )
+    assert(state.refresh, "refresh loading state has no Refresh button")
+    assert(state.refreshDisabled, "Refresh button must be disabled while loading")
+    return {
+        loadingVisible: true,
+        loadingText: REFRESH_LOADING_TEXT,
+        refreshDisabled: true,
+    }
 }
 
 /**
@@ -728,7 +794,7 @@ async function launchApp(options) {
         XDG_CACHE_HOME: path.join(home, ".cache"),
         RUNE_PREFS_DIR: path.join(home, ".rune"),
         OPENCODE_CONFIG_DIR: path.join(home, ".config", "opencode"),
-        DCP_E2E_DELAY_MS: process.env.DCP_E2E_DELAY_MS ?? "450",
+        DCP_E2E_DELAY_MS: process.env.DCP_E2E_DELAY_MS ?? "6000",
     }
     const child = spawn(
         options.app,
@@ -819,6 +885,8 @@ async function captureStep(context, journey, step, _tree, width, assertions = nu
     if (!report.ok) {
         throw new Error(`${journey}/${width}/${step}: ${report.failures.join("; ")}`)
     }
+    const resolvedAssertions =
+        typeof assertions === "function" ? assertions(tree, panel) : assertions
     context.manifest.steps.push({
         journey,
         width,
@@ -831,7 +899,7 @@ async function captureStep(context, journey, step, _tree, width, assertions = nu
         viewport: tree.viewport,
         snap: snap ?? null,
         geometry: report,
-        ...(assertions === null ? {} : { assertions }),
+        ...(resolvedAssertions === null ? {} : { assertions: resolvedAssertions }),
     })
     log(`${journey} ${width} ${step}: ${png}`)
     return { tree, report, png }
@@ -1420,21 +1488,29 @@ async function journeyReadyPanel(context, width) {
     const before = await resetPanelToTop(context, session.id)
     const beforeCapture = await captureStep(context, "wide-ready-panel", "before", before, width)
     await click(inspector, beforeCapture.tree.elements, { text: "Refresh" })
-    const action = await waitForTreeWithTrust(
+    await waitForTreeWithTrust(
         context,
-        (elements, tree) => {
-            const panel = panelForSession(elements, tree.viewport, session.id)
-            return Boolean(
-                panel &&
-                (findElement(elements, { key: "panel-loading" }) ||
-                    findElement(elements, { key: "context-card" })),
-            )
-        },
-        "the refresh action",
+        (_elements, tree) => isRefreshLoading(tree, session.id),
+        "the refresh loading state",
         5_000,
     )
-    await captureStep(context, "wide-ready-panel", "action", action, width)
-    const after = await waitForSessionPanelData(context, session.id)
+    await scrollCardIntoView(context, session.id, "oob-card")
+    await waitForTreeWithTrust(
+        context,
+        (_elements, tree) => isVisibleRefreshLoading(tree, session.id),
+        "the visible refresh loading state",
+        5_000,
+    )
+    await captureStep(context, "wide-ready-panel", "action", null, width, (tree) =>
+        assertVisibleRefreshState(tree, session.id),
+    )
+    await waitForTreeWithTrust(
+        context,
+        (_elements, tree) => isRefreshComplete(tree, session.id),
+        "the refreshed ready panel",
+        30_000,
+    )
+    const after = await resetPanelToTop(context, session.id)
     await captureStep(context, "wide-ready-panel", "after", after, width)
     const titles = after.elements
         .filter((element) => element.role === "text")

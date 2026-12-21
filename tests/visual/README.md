@@ -7,11 +7,12 @@ by R-0013/R-0014.
 
 ## Isolation requirement
 
-Run this harness **inside an isolated Parallels or QEMU virtual machine** with a
-clean OpenCode profile. Do not run it against the host desktop and do not use
-host screenshots as evidence. The harness itself creates an isolated `HOME`,
-`XDG_*`, `RUNE_PREFS_DIR`, and `OPENCODE_CONFIG_DIR`, but the VM boundary is the
-evidence boundary.
+Run this harness **only inside the assigned Parallels Desktop VM
+`TestVM-Ubuntu26Arm-Clone-dcp`** with a clean OpenCode profile. Do not use any
+other virtual machine, do not use QEMU, do not run it against the host desktop,
+and never use host screenshots or host-window captures as evidence. The harness
+itself creates an isolated `HOME`, `XDG_*`, `RUNE_PREFS_DIR`, and
+`OPENCODE_CONFIG_DIR`, but the VM boundary is the evidence boundary.
 
 ## Prerequisites in the VM
 
@@ -19,8 +20,8 @@ evidence boundary.
   point `--app` at the AppImage executable).
 - Node.js 22 available to run the driver.
 - A built copy of this plugin with `node_modules` installed next to `gui/`.
-- A graphical session for the OpenCode window (macOS Parallels guest, or Xvfb
-  on Linux).
+- A graphical session for the OpenCode window inside the assigned VM (for
+  example Xvfb on Linux).
 
 ## Run
 
@@ -62,15 +63,19 @@ not a replacement, crop, or fabricated composite.
 
 ## Current and historical evidence sets
 
-The current retained set is the 16-step 768/1128 matrix above plus the labeled
-`oob-banner` frame, captured in the isolated VM. A retained head directory is
-immutable once reviewed; a newer head directory supersedes older ones.
+The current retained set is the 17-capture 768/1128 matrix above (the 16-step
+matrix plus the labeled `oob-banner` frame), captured in the assigned
+`TestVM-Ubuntu26Arm-Clone-dcp` VM. A retained head directory is immutable once
+reviewed; a newer head directory supersedes older ones.
 
-The historical `e0ca142` set under
+The historical `555b076` set under
+`tests/visual/artifacts/555b0769980e9f9fdc9617b9de638f75f866c3ba/` is the
+earlier 16-step 768/1128 matrix; it is superseded by the current head. The
+historical `e0ca142` set under
 `tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/` contains 14
 PNGs from an earlier matrix and the narrow-width limitation probes. It is
-superseded by the 16-step `555b076` set and by the current head; do not cite its
-PNG count as the current matrix.
+superseded by the 16-step `555b076` set and by the current head; do not cite
+either historical PNG count as the current matrix.
 
 Real-host screenshots are supported at 768 and 1128 only. The 320 and 480
 matrix points are covered by the Layer A journey driver
