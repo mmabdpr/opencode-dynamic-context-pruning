@@ -1,0 +1,94 @@
+tar: package/dist/chunk-2BYMY5KB.js.map: Wrote only 1536 of 10240 bytes
+tar: package/dist/chunk-AUM3MV4T.js.map: Cannot write: Disk quota exceeded
+tar: package/dist/chunk-NPZC3NJ7.js.map: Cannot write: Disk quota exceeded
+tar: package/dist/index.js.map: Cannot write: Disk quota exceeded
+tar: package/dist/cli/main.js.map: Cannot write: Disk quota exceeded
+tar: package/dist/tui.js.map: Cannot write: Disk quota exceeded
+tar: package/README.md: Cannot write: Disk quota exceeded
+tar: package/gui/plugin.toml: Cannot write: Disk quota exceeded
+tar: package/dist/config-D6HFxjPt.d.ts: Cannot write: Disk quota exceeded
+tar: package/gui/controller.ts: Cannot write: Disk quota exceeded
+tar: package/gui/host-console.ts: Cannot write: Disk quota exceeded
+tar: package/gui/host-plugin.d.ts: Cannot write: Disk quota exceeded
+tar: package/gui/host-ui.d.ts: Cannot write: Disk quota exceeded
+tar: package/dist/index.d.ts: Cannot write: Disk quota exceeded
+tar: package/gui/init.ts: Cannot write: Disk quota exceeded
+tar: package/dist/cli/main.d.ts: Cannot write: Disk quota exceeded
+tar: package/gui/model.ts: Cannot write: Disk quota exceeded
+tar: package/gui/oob.ts: Cannot write: Disk quota exceeded
+tar: package/gui/render.ts: Cannot write: Disk quota exceeded
+tar: package/gui/rpc.ts: Cannot write: Disk quota exceeded
+tar: package/dist/tui.d.ts: Cannot write: Disk quota exceeded
+tar: Exiting with failure status due to previous errors
+node:internal/errors:983
+  const err = new Error(message);
+              ^
+
+Error: Command failed: tar -xzf /tmp/dcp-package-yph5gS/mmabdpr-opencode-dcp-4.0.0.tgz -C /tmp/dcp-package-yph5gS/unpacked
+tar: package/dist/chunk-2BYMY5KB.js.map: Wrote only 1536 of 10240 bytes
+tar: package/dist/chunk-AUM3MV4T.js.map: Cannot write: Disk quota exceeded
+tar: package/dist/chunk-NPZC3NJ7.js.map: Cannot write: Disk quota exceeded
+tar: package/dist/index.js.map: Cannot write: Disk quota exceeded
+tar: package/dist/cli/main.js.map: Cannot write: Disk quota exceeded
+tar: package/dist/tui.js.map: Cannot write: Disk quota exceeded
+tar: package/README.md: Cannot write: Disk quota exceeded
+tar: package/gui/plugin.toml: Cannot write: Disk quota exceeded
+tar: package/dist/config-D6HFxjPt.d.ts: Cannot write: Disk quota exceeded
+tar: package/gui/controller.ts: Cannot write: Disk quota exceeded
+tar: package/gui/host-console.ts: Cannot write: Disk quota exceeded
+tar: package/gui/host-plugin.d.ts: Cannot write: Disk quota exceeded
+tar: package/gui/host-ui.d.ts: Cannot write: Disk quota exceeded
+tar: package/dist/index.d.ts: Cannot write: Disk quota exceeded
+tar: package/gui/init.ts: Cannot write: Disk quota exceeded
+tar: package/dist/cli/main.d.ts: Cannot write: Disk quota exceeded
+tar: package/gui/model.ts: Cannot write: Disk quota exceeded
+tar: package/gui/oob.ts: Cannot write: Disk quota exceeded
+tar: package/gui/render.ts: Cannot write: Disk quota exceeded
+tar: package/gui/rpc.ts: Cannot write: Disk quota exceeded
+tar: package/dist/tui.d.ts: Cannot write: Disk quota exceeded
+tar: Exiting with failure status due to previous errors
+
+    at genericNodeError (node:internal/errors:983:15)
+    at wrappedFn (node:internal/errors:537:14)
+    at checkExecSyncError (node:child_process:916:11)
+    at execFileSync (node:child_process:952:15)
+    at assertPackedCliRuns (file:///home/parallels/t0142-src-20261221T212637Z-ubuntu-dcp/scripts/verify-package.mjs:667:9)
+    at file:///home/parallels/t0142-src-20261221T212637Z-ubuntu-dcp/scripts/verify-package.mjs:762:5
+    at ModuleJob.run (node:internal/modules/esm/module_job:343:25)
+    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:665:26)
+    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5) {
+  status: 2,
+  signal: null,
+  output: [
+    null,
+    Buffer(0) [Uint8Array] [],
+    Buffer(1435) [Uint8Array] [
+      116,  97, 114,  58,  32, 112,  97,  99, 107,  97, 103, 101,
+       47, 100, 105, 115, 116,  47,  99, 104, 117, 110, 107,  45,
+       50,  66,  89,  77,  89,  53,  75,  66,  46, 106, 115,  46,
+      109,  97, 112,  58,  32,  87, 114, 111, 116, 101,  32, 111,
+      110, 108, 121,  32,  49,  53,  51,  54,  32, 111, 102,  32,
+       49,  48,  50,  52,  48,  32,  98, 121, 116, 101, 115,  10,
+      116,  97, 114,  58,  32, 112,  97,  99, 107,  97, 103, 101,
+       47, 100, 105, 115, 116,  47,  99, 104, 117, 110, 107,  45,
+       65,  85,  77,  51,
+      ... 1335 more items
+    ]
+  ],
+  pid: 53382,
+  stdout: Buffer(0) [Uint8Array] [],
+  stderr: Buffer(1435) [Uint8Array] [
+    116,  97, 114,  58,  32, 112,  97,  99, 107,  97, 103, 101,
+     47, 100, 105, 115, 116,  47,  99, 104, 117, 110, 107,  45,
+     50,  66,  89,  77,  89,  53,  75,  66,  46, 106, 115,  46,
+    109,  97, 112,  58,  32,  87, 114, 111, 116, 101,  32, 111,
+    110, 108, 121,  32,  49,  53,  51,  54,  32, 111, 102,  32,
+     49,  48,  50,  52,  48,  32,  98, 121, 116, 101, 115,  10,
+    116,  97, 114,  58,  32, 112,  97,  99, 107,  97, 103, 101,
+     47, 100, 105, 115, 116,  47,  99, 104, 117, 110, 107,  45,
+     65,  85,  77,  51,
+    ... 1335 more items
+  ]
+}
+
+Node.js v22.22.1

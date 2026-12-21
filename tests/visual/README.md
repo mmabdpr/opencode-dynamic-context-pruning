@@ -69,19 +69,36 @@ replacement, crop, or fabricated composite.
 
 The current retained real-host set is the canonical 84-capture Layer B matrix
 at
-`tests/visual/artifacts/0591e5e284239e0a36a87648e7d0109da983f561/layer-b/`
+`tests/visual/artifacts/4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f/layer-b/`
 (15 journeys, 42 steps, 768 and 1128 widths), captured in the assigned
 `TestVM-Ubuntu26Arm-Clone-dcp` VM at capture commit
-`0591e5e284239e0a36a87648e7d0109da983f561`. The complete R-0016 run is
-`tests/visual/vm-runs/20261221T203745Z-ubuntu-dcp/`, including the uploaded
-guest script and guest command trace. The `manifest.json` `head` names the
-capture commit; the submitted delivery HEAD is the commit that retains that
-artifact directory (a descendant of the capture commit). Full gates and the
-independent visual verdict are recorded at the submitted delivery HEAD, not at
-the capture commit alone. A retained head directory is immutable once reviewed;
-a newer valid head directory supersedes older ones.
+`4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f`. The complete R-0016 run is
+`tests/visual/vm-runs/20261221T212724Z-ubuntu-dcp/`, including the outer
+command records, uploaded guest script, full guest command trace, built-package
+build/verification provenance under `layer-b/provenance/`, and retained
+Desktop process output and exit under `layer-b/process/` and
+`guest-trace/process/`. The `manifest.json` `head` names the capture commit;
+the submitted delivery HEAD is the commit that retains that artifact directory
+(a descendant of the capture commit). Full gates and the independent visual
+verdict must be recorded at the submitted delivery HEAD, not at the capture
+commit alone; a new head requires fresh verifier and independent visual
+verdicts, and those records are not edited in place. A retained head directory
+is immutable once reviewed; a newer valid head directory supersedes older ones.
 
-The historical canonical attempt at `tests/visual/artifacts/71832f2de2b814850e5872d0372512cedce8c7e5/`
+The previous canonical set at
+`tests/visual/artifacts/0591e5e284239e0a36a87648e7d0109da983f561/layer-b/`
+and its run `tests/visual/vm-runs/20261221T203745Z-ubuntu-dcp/` are retained
+unchanged as superseded historical evidence, each marked by a `SUPERSEDED.md`.
+Functional review found that set accepted partial left/top geometry overflow,
+did not prove the OOB post-run snapshot acknowledgement/refreshed estimate,
+omitted Desktop process output/exit and guest `pgrep` command records, and
+lacked built-package provenance at the capture commit. Two failed attempts
+during the current fix (`20261221T211932Z-ubuntu-dcp` at `c74de44` and
+`20261221T212637Z-ubuntu-dcp` at `4dbb6b4`) are also retained unchanged with
+`INCOMPLETE.md` markers; neither produced a manifest.
+
+The historical canonical attempt at
+`tests/visual/artifacts/71832f2de2b814850e5872d0372512cedce8c7e5/`
 was captured at `71832f2` (parent of prior delivery `1506b0e`) and is marked
 superseded by its `SUPERSEDED.md` and
 `tests/visual/vm-runs/20261221T183357Z-ubuntu-dcp/SUPERSEDED.md`. Functional
@@ -92,7 +109,13 @@ the run omitted the uploaded script and guest command trace. Its original
 manifest label and files are preserved unchanged as historical evidence; do not
 present it as current. The failed intermediate capture run
 `20261221T203351Z-ubuntu-dcp` is also retained unchanged as historical evidence
-and produced no manifest.
+and produced no manifest. The superseded `20261221T203745Z-ubuntu-dcp`
+`SUPERSEDED.md` records that the older first run remains incomplete; its
+missing uploaded script and guest trace were searched for in the VM during the
+current run (`find /home/parallels -maxdepth 3 -name '*183357*'` returned
+nothing), are not covered by the historical-evidence exception, and could not
+be recovered without fabrication. The current run's `RECOVERY-NOTE.md` records
+that exact gap.
 
 The earlier 19-capture 768/1128 matrix (the legacy 18-step set plus the
 labeled `oob-banner` frame) at
@@ -157,35 +180,50 @@ snapshot, required/forbidden visible tokens, required state coverage, and
 present PNG and tree files. Canonical per-step token requirements live in
 `scripts/visual/layer-b-validators.mjs`, and manifest validation recomputes
 panel geometry and visible-token scope from each captured tree rather than
-trusting manifest-supplied `geometry.ok` or token arrays. The canonical
+trusting manifest-supplied `geometry.ok` or token arrays. Both the live driver
+check and manifest recomputation reject partial left and top overflow in
+addition to right/bottom overflow and clipping-container escapes. The canonical
 viewport height is at least 1200px so the agentless-ready frame visibly
 includes the disabled Manual and out-of-band controls. The fixture writes an
-acknowledgement record to `<DCP_E2E_CONTROL_FILE>.acks.ndjson` when each RPC
-handler enters, so manual verification is captured only after observing the
-held verification snapshot RPC (no sleep as proof). Refresh and manual
-verification require distinct fixture estimates (`~42,000` and `~36,000`
-tokens) in their resulting captures. The `no-session` journey records `idle`
-from the real post-reload idle panel and `no-session` as a full-viewport
-capture with an explicit no-panel assertion because OpenCode Desktop 2.6.4
-unmounts the DCP panel on the home page.
+acknowledgement record (including the section's `liveTotal`) to
+`<DCP_E2E_CONTROL_FILE>.acks.ndjson` when each RPC handler enters, so manual
+verification is captured only after observing the held verification snapshot
+RPC (no sleep as proof). Refresh and manual verification require distinct
+fixture estimates (`~42,000` and `~36,000` tokens) in their resulting captures.
+OOB success, failure, and unknown-outcome captures additionally require a
+post-run `dcp.snapshot` acknowledgement with `hold: false` and `liveTotal:
+39000`, render `~39,000 tokens · current estimate`, and forbid the stale
+`~31,500` estimate; the captured assertions record that acknowledgement. The
+`no-session` journey records `idle` from the real post-reload idle panel and
+`no-session` as a full-viewport capture with an explicit no-panel assertion
+because OpenCode Desktop 2.6.4 unmounts the DCP panel on the home page.
 `tests/visual/layer-b-matrix.test.ts` unit-tests the matrix, manifest, PNG
-geometry, token, and absence validators with injected memory I/O; run it with
+geometry, partial left/top overflow regression, token, refreshed-OOB estimate,
+and absence validators with injected memory I/O; run it with
 `node --import tsx --test tests/visual/layer-b-matrix.test.ts`.
 
 On Node 22, where direct `.ts` imports are unavailable, `scripts/visual/load-matrix.mjs`
 transpiles `tests/visual/matrix.ts` with the `typescript` package from the
 plugin `node_modules` before importing it, so the dependency-free driver still
-runs in the VM after the plugin source and dependencies are present. Every VM
-command for a capture run must be retained under
-`tests/visual/vm-runs/<run-id>/` per R-0016: the outer host commands in
+runs in the VM after the plugin source and dependencies are present. The driver
+refuses a plugin tree without the built `dist/` entry points, and the guest
+capture script builds (`npm run build`) and verifies (`npm run verify:package`)
+the package at the capture commit before launching the driver, retaining the
+command output and source/built-package SHA-256 hashes under the artifact
+`provenance/` directory. Every VM command for a capture run must be retained
+under `tests/visual/vm-runs/<run-id>/` per R-0016: the outer host commands in
 `commands.ndjson`, the exact uploaded guest script under `guest/`, and the
 guest `commands.ndjson` plus per-command stdout/stderr files under
-`guest-trace/`. Prior run directories are append-only/immutable and must never
-be truncated or overwritten. The current complete run is
-`tests/visual/vm-runs/20261221T203745Z-ubuntu-dcp/`; its manifest matches the
-capture commit `0591e5e284239e0a36a87648e7d0109da983f561`, while full-gate
-verification and independent visual review are recorded at the submitted
-delivery commit that retains the artifact directory.
+`guest-trace/`. Driver-level `pgrep` commands append their own full records to
+the guest `commands.ndjson`, and the Desktop process stdout/stderr and exit
+record are retained in `process/` under both the artifact directory and guest
+trace. Prior run directories are append-only/immutable and must never be
+truncated or overwritten. The current complete run is
+`tests/visual/vm-runs/20261221T212724Z-ubuntu-dcp/`; its manifest matches the
+capture commit `4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f`, while full-gate
+verification and independent visual review must be recorded at the submitted
+delivery commit that retains the artifact directory (fresh verifier and visual
+verdicts are required whenever the head changes).
 
 ## Layer A canonical journey matrix (supporting only)
 

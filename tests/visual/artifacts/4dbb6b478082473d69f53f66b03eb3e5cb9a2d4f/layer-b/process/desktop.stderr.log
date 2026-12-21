@@ -1,0 +1,38 @@
+plugins: browser sleeps again (recorded at boot)
+plugins: btw sleeps again (recorded at boot)
+plugins: context sleeps again (recorded at boot)
+plugins: debug sleeps again (recorded at boot)
+plugins: details sleeps again (recorded at boot)
+plugins: file sleeps again (recorded at boot)
+plugins: goal sleeps again (recorded at boot)
+plugins: media sleeps again (recorded at boot)
+plugins: microsoft-office sleeps again (recorded at boot)
+plugins: pairing sleeps again (recorded at boot)
+plugins: review sleeps again (recorded at boot)
+plugins: rune-ui sleeps again (recorded at boot)
+plugins: sources sleeps again (recorded at boot)
+plugins: ssh sleeps again (recorded at boot)
+plugins: terminal sleeps again (recorded at boot)
+plugins: updater sleeps again (recorded at boot)
+plugins: usage sleeps again (recorded at boot)
+plugins: sidecar GUI plugin sync failed: GET /api/plugin?location%5Bdirectory%5D=%2Ftmp%2Fdcp-e2e-home-53855: connection failed: Connection refused (os error 111)
+opencode-rune: starting local OpenCode background service (pid 53974)
+net-trust: read 122 roots from the system store in 18100 us (126 total unique roots)
+browser engine: downloading 158.0.7.67 in the background
+browser engine: needs 531 MB, 1489 MB free
+browser engine: the background download stops for this run
+plugins: record saving: dcp enabled=true trusted=06fa34ed6779
+plugins: record saved: dcp enabled=true trusted=06fa34ed6779
+opencode-rune: starting local OpenCode background service (pid 54229)
+plugins: browser sleeps again (cold while active)
+opencode-rune: starting local OpenCode background service (pid 54564)
+plugin dcp: [dcp] warn dcp.gui.refresh {"outcome":"failed","reason":"internal"}
+plugins: file sleeps again (cold while active)
+plugins: media sleeps again (cold while active)
+plugins: review sleeps again (cold while active)
+plugins: terminal sleeps again (cold while active)
+opencode-rune: starting local OpenCode background service (pid 55253)
+opencode-rune: starting local OpenCode background service (pid 55585)
+plugin dcp: [dcp] warn dcp.gui.refresh {"outcome":"failed","reason":"internal"}
+plugins: browser sleeps again (cold while active)
+plugins: file sleeps again (cold while active)
