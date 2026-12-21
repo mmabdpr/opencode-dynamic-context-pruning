@@ -1,0 +1,32 @@
+srw------- 1 parallels parallels 0 Dec 21 11:18 /tmp/t0140-test.sock
+paralle+    3833    3832  0 11:18 ?        00:00:00 bash -c Xvfb :99 -screen 0 1920x1200x24 -nolisten tcp -ac >/tmp/t0140-test-xvfb.out 2>/tmp/t0140-test-xvfb.err & p=$!; sleep 1; rm -rf /tmp/t0140-test-home; mkdir -p /tmp/t0140-test-home; rm -f /tmp/t0140-test.sock; env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:99 HOME=/tmp/t0140-test-home XDG_CONFIG_HOME=/tmp/t0140-test-home/.config XDG_DATA_HOME=/tmp/t0140-test-home/.local/share XDG_STATE_HOME=/tmp/t0140-test-home/.local/state XDG_CACHE_HOME=/tmp/t0140-test-home/.cache RUNE_PREFS_DIR=/tmp/t0140-test-home/.rune OPENCODE_CONFIG_DIR=/tmp/t0140-test-home/.config/opencode timeout 12s /home/parallels/opencode-app-run4/squashfs-root/usr/bin/opencode --inspect-socket /tmp/t0140-test.sock --inspect-background --directory /tmp/t0140-test-home >/tmp/t0140-test-app.out 2>&1 & ap=$!; sleep 6; ls -la /tmp/t0140-test.sock 2>&1 || true; ps -ef | grep -E '[o]pencode|[X]vfb' || true; echo '--- app log ---'; cat /tmp/t0140-test-app.out; kill $ap 2>/dev/null || true; wait $ap 2>/dev/null || true; kill $p; wait $p 2>/dev/null || true
+paralle+    3834    3833  1 11:18 ?        00:00:00 Xvfb :99 -screen 0 1920x1200x24 -nolisten tcp -ac
+paralle+    3844    3833  0 11:18 ?        00:00:00 timeout 12s /home/parallels/opencode-app-run4/squashfs-root/usr/bin/opencode --inspect-socket /tmp/t0140-test.sock --inspect-background --directory /tmp/t0140-test-home
+paralle+    3846    3844 34 11:18 ?        00:00:02 /home/parallels/opencode-app-run4/squashfs-root/usr/bin/opencode --inspect-socket /tmp/t0140-test.sock --inspect-background --directory /tmp/t0140-test-home
+paralle+    3988    3846 99 11:18 ?        00:00:05 /tmp/t0140-test-home/.local/share/rune-opencode.stable/cli/2.6.4-arm64-a1cff60557f9/opencode-cli serve --service
+--- app log ---
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)
+plugins: browser sleeps again (recorded at boot)
+plugins: btw sleeps again (recorded at boot)
+plugins: context sleeps again (recorded at boot)
+plugins: debug sleeps again (recorded at boot)
+plugins: details sleeps again (recorded at boot)
+plugins: file sleeps again (recorded at boot)
+plugins: goal sleeps again (recorded at boot)
+plugins: media sleeps again (recorded at boot)
+plugins: microsoft-office sleeps again (recorded at boot)
+plugins: pairing sleeps again (recorded at boot)
+plugins: review sleeps again (recorded at boot)
+plugins: rune-ui sleeps again (recorded at boot)
+plugins: sources sleeps again (recorded at boot)
+plugins: ssh sleeps again (recorded at boot)
+plugins: terminal sleeps again (recorded at boot)
+plugins: updater sleeps again (recorded at boot)
+plugins: usage sleeps again (recorded at boot)
+plugins: sidecar GUI plugin sync failed: GET /api/plugin?location%5Bdirectory%5D=%2Ftmp%2Ft0140-test-home: connection failed: Connection refused (os error 111)
+plugins: sidecar GUI plugin sync failed: GET /api/plugin?location%5Bdirectory%5D=%2Ftmp%2Ft0140-test-home: connection failed: Connection refused (os error 111)
+opencode-rune: starting local OpenCode background service (pid 3988)
+net-trust: read 122 roots from the system store in 96603 us (126 total unique roots)
+browser engine: downloading 158.0.7.67 in the background
+browser engine: needs 531 MB, 1464 MB free
+browser engine: the background download stops for this run

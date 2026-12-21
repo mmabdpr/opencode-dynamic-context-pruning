@@ -1,0 +1,6 @@
+ready=1
+paralle+   25238   25234  0 09:49 ?        00:00:00 /bin/sh /usr/bin/xvfb-run -a -s -screen 0 1920x1200x24 env HOME=/tmp/t0140-probe/home XDG_CONFIG_HOME=/tmp/t0140-probe/home/.config XDG_DATA_HOME=/tmp/t0140-probe/home/.local/share XDG_STATE_HOME=/tmp/t0140-probe/home/.local/state XDG_CACHE_HOME=/tmp/t0140-probe/home/.cache RUNE_PREFS_DIR=/tmp/t0140-probe/home/.rune OPENCODE_CONFIG_DIR=/tmp/t0140-probe/home/.config/opencode DCP_E2E_DELAY_MS=450 /home/parallels/opencode-app/squashfs-root/usr/bin/opencode --inspect-socket /tmp/t0140-probe/inspect.sock --inspect-background --directory /tmp/t0140-probe/ws
+paralle+   25249   25238  7 09:49 ?        00:00:00 Xvfb :99 -screen 0 1920x1200x24 -nolisten tcp -auth /tmp/xvfb-run.9w8jDP/Xauthority
+paralle+   25279   25238 57 09:49 ?        00:00:00 /home/parallels/opencode-app/squashfs-root/usr/bin/opencode --inspect-socket /tmp/t0140-probe/inspect.sock --inspect-background --directory /tmp/t0140-probe/ws
+---log---
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)

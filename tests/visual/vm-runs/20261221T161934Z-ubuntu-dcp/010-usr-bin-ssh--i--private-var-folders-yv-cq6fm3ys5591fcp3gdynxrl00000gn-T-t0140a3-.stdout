@@ -1,0 +1,83 @@
+=== runner start UTC 2026-12-21T16:21:15Z ===
+=== runner source: /home/parallels/t0140-runner-20261221T161934Z-ubuntu-dcp.sh sha256 176d6efbd0408dbc2a8cdac6a95233ac0d78c829a1367a64ec5823da8d292c75 ===
+=== guest cwd: /home/parallels/t0140-src-7db4ce9 ===
+=== source HEAD: 7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4 ===
+[dcp-e2e] connected to rune-inspect v2 (window-d6697b431ffeMFZwaGZGfmBPdG)
+[dcp-e2e] sessions primary=ses_d6697a805ffeKdrT3OCkp35pVp agentless=ses_d6696b689ffeZ7Fevgc6yjKRAn
+[dcp-e2e] wide-ready-panel 768 before: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/wide-ready-panel/768/before.png
+[dcp-e2e] wide-ready-panel 768 action: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/wide-ready-panel/768/action.png
+[dcp-e2e] wide-ready-panel 768 after: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/wide-ready-panel/768/after.png
+[dcp-e2e] wide-ready-panel 768 oob: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/wide-ready-panel/768/oob.png
+[dcp-e2e] chat-switch-no-agent 768 before: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/768/before.png
+[dcp-e2e] chat-switch-no-agent 768 action: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/768/action.png
+[dcp-e2e] chat-switch-no-agent 768 after: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/768/after.png
+[dcp-e2e] chat-switch-no-agent 768 refresh-loading: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/768/refresh-loading.png
+[dcp-e2e] chat-switch-no-agent 768 refocus: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/768/refocus.png
+[dcp-e2e] chat-switch-no-agent 768 oob: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/768/oob.png
+[dcp-e2e] chat-switch-no-agent 768 oob-banner: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/768/oob-banner.png
+[dcp-e2e] wide-ready-panel 1128 before: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/wide-ready-panel/1128/before.png
+[dcp-e2e] wide-ready-panel 1128 action: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/wide-ready-panel/1128/action.png
+[dcp-e2e] wide-ready-panel 1128 after: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/wide-ready-panel/1128/after.png
+[dcp-e2e] chat-switch-no-agent 1128 before: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/1128/before.png
+[dcp-e2e] chat-switch-no-agent 1128 action: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/1128/action.png
+[dcp-e2e] chat-switch-no-agent 1128 after: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/1128/after.png
+[dcp-e2e] chat-switch-no-agent 1128 refresh-loading: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/1128/refresh-loading.png
+[dcp-e2e] chat-switch-no-agent 1128 refocus: /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/chat-switch-no-agent/1128/refocus.png
+[dcp-e2e] wrote 19 step captures to /home/parallels/t0140-artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b
+=== harness exit status: 0 ===
+=== profile: /tmp/dcp-e2e-home-2834 ===
+=== full stream: /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/opencode.log (1927 bytes) ===
+plugins: browser sleeps again (recorded at boot)
+plugins: btw sleeps again (recorded at boot)
+plugins: context sleeps again (recorded at boot)
+plugins: debug sleeps again (recorded at boot)
+plugins: details sleeps again (recorded at boot)
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)
+plugins: file sleeps again (recorded at boot)
+plugins: goal sleeps again (recorded at boot)
+plugins: media sleeps again (recorded at boot)
+plugins: microsoft-office sleeps again (recorded at boot)
+plugins: pairing sleeps again (recorded at boot)
+plugins: review sleeps again (recorded at boot)
+plugins: rune-ui sleeps again (recorded at boot)
+plugins: sources sleeps again (recorded at boot)
+plugins: ssh sleeps again (recorded at boot)
+plugins: terminal sleeps again (recorded at boot)
+plugins: updater sleeps again (recorded at boot)
+plugins: usage sleeps again (recorded at boot)
+plugins: sidecar GUI plugin sync failed: GET /api/plugin?location%5Bdirectory%5D=%2Ftmp%2Fdcp-e2e-home-2834: connection failed: Connection refused (os error 111)
+plugins: sidecar GUI plugin sync failed: GET /api/plugin?location%5Bdirectory%5D=%2Ftmp%2Fdcp-e2e-home-2834: connection failed: Connection refused (os error 111)
+opencode-rune: starting local OpenCode background service (pid 2981)
+net-trust: read 122 roots from the system store in 119041 us (126 total unique roots)
+browser engine: downloading 158.0.7.67 in the background
+browser engine: needs 531 MB, 1489 MB free
+browser engine: the background download stops for this run
+plugins: record saving: dcp enabled=true trusted=06fa34ed6779
+plugins: record saved: dcp enabled=true trusted=06fa34ed6779
+plugins: goal sleeps again (cold while active)
+rune: keep_awake (system) unavailable: org.freedesktop.login1 and org.freedesktop.portal.Inhibit D-Bus services unavailable
+plugins: browser sleeps again (cold while active)
+=== end stream: /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/opencode.log ===
+=== full stream: /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stdout.log (0 bytes) ===
+=== end stream: /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stdout.log ===
+=== full stream: /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stderr.log (594 bytes) ===
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+=== end stream: /home/parallels/t0140-vm-logs-20261221T161934Z-ubuntu-dcp/xvfb.stderr.log ===
+=== runner finish UTC 2026-12-21T16:23:39Z status 0 ===

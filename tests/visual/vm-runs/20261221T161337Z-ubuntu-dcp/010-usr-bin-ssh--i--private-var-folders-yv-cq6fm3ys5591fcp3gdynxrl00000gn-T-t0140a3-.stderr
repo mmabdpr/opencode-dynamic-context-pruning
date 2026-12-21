@@ -1,0 +1,7 @@
+[dcp-e2e] FAILED: Error: inspector socket /tmp/dcp-e2e-2913/inspect.sock did not become ready
+OpenCode log tail:
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)
+event loop: OS windowing error: failed to connect to Wayland (OS windowing error: Wayland connect failed: no Wayland compositor socket available) and X11 (OS windowing error: X11 XcbConn::connect failed: xcb_connect failed (error 1))
+
+    at launchApp (file:///home/parallels/t0140-src-7db4ce9/scripts/visual/desktop-dcp.e2e.mjs:885:15)
+    at async main (file:///home/parallels/t0140-src-7db4ce9/scripts/visual/desktop-dcp.e2e.mjs:1772:24)

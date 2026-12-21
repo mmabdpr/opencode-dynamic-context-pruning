@@ -1,0 +1,14 @@
+TestVM-Ubuntu26Arm               stopped      {541cfb26-eaf3-4414-bf3e-0da2646ae1ad}
+TestVM-Ubuntu26Arm-Clone-dcp     stopped      {399b8e56-7644-4427-9334-a584da2ca7a8}
+TestVM-Ubuntu26Arm-Clone-oc fleet running      {39c1026c-1920-45c8-83a2-6a3a82500c53}
+TestVM-Windows11                 stopped      {c63e1be4-6bae-4085-aed5-0554eefdeed9}
+TestVM-Windows11-Clone-dcp       stopped      {e3520ee2-2909-4a9d-b547-2ccfed7104d7}
+TestVM-Windows11-Clone-oc fleet  suspended    {2b94a444-2109-4cbe-82b8-0f292ceb73ba}
+TestVM-macOS                     stopped      {f0ab2614-2774-47fe-a945-9700464fddf0}
+TestVM-macOS-Clone-dcp           stopped      {2acae7b8-db60-4af4-b16b-308bc2abb142}
+TestVM-macOS-Clone-oc fleet      suspended    {5d430121-7e13-41f4-b32b-c82dc9ea7388}
+WIN11                            stopped      {64218fdd-a77a-418b-a4e5-f3490f3434c5}
+WIN11-Clone1                     stopped      {19f52773-dfe9-4d4e-9a4a-62805274872b}
+WIN11-Game                       stopped      {cb073334-a3ba-4b7c-a3b6-892c7cf4fefe}
+fedora-kde                       stopped      {161de358-b6c8-42c8-b8ee-738620dbe35b}
+macOS                            stopped      {22da6b68-890c-4db4-80c9-0d3f5859cb2f}

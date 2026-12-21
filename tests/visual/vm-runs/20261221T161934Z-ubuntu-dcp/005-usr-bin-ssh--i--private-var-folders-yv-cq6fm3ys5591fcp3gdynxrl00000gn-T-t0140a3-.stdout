@@ -1,0 +1,4 @@
+uid=1000(parallels) gid=1000(parallels) groups=1000(parallels),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),100(users),101(lxd)
+ubuntu-26-04
+7.0.0-29-generic
+2026-12-21T16:20:25Z

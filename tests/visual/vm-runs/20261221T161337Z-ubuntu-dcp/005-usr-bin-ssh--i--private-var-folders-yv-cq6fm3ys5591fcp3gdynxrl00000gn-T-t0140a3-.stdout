@@ -1,0 +1,8 @@
+uid=1000(parallels) gid=1000(parallels) groups=1000(parallels),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),100(users),101(lxd)
+ubuntu-26-04
+7.0.0-29-generic
+git version 2.53.0
+v22.22.1
+/dev/sda2        62G   14G   45G  24% /
+/home/parallels/opencode-app/opencode-desktop-linux-arm64.AppImage
+/home/parallels/t0140-src-3ee3601/node_modules

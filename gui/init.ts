@@ -19,9 +19,10 @@ export function setupWindow(ctx: WindowContext): WindowRuntime {
     const layout = ctx.GetService("Layout")
     const system = ctx.GetService("System")
     const updates = ctx.CreateSignal<[]>()
+    // The plugin sandbox exposes `console` but not `globalThis`.
     const diagnostics = createHostConsoleAdapter({
         level: DEFAULT_HOST_CONSOLE_LEVEL,
-        console: globalThis.console,
+        console,
     })
     const controller = createController({
         now: () => system.Now(),

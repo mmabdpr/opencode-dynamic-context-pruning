@@ -1,0 +1,30 @@
+plugins: browser sleeps again (recorded at boot)
+plugins: btw sleeps again (recorded at boot)
+plugins: context sleeps again (recorded at boot)
+plugins: debug sleeps again (recorded at boot)
+plugins: details sleeps again (recorded at boot)
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)
+plugins: file sleeps again (recorded at boot)
+plugins: goal sleeps again (recorded at boot)
+plugins: media sleeps again (recorded at boot)
+plugins: microsoft-office sleeps again (recorded at boot)
+plugins: pairing sleeps again (recorded at boot)
+plugins: review sleeps again (recorded at boot)
+plugins: rune-ui sleeps again (recorded at boot)
+plugins: sources sleeps again (recorded at boot)
+plugins: ssh sleeps again (recorded at boot)
+plugins: terminal sleeps again (recorded at boot)
+plugins: updater sleeps again (recorded at boot)
+plugins: usage sleeps again (recorded at boot)
+plugins: sidecar GUI plugin sync failed: GET /api/plugin?location%5Bdirectory%5D=%2Ftmp%2Fdcp-e2e-home-2834: connection failed: Connection refused (os error 111)
+plugins: sidecar GUI plugin sync failed: GET /api/plugin?location%5Bdirectory%5D=%2Ftmp%2Fdcp-e2e-home-2834: connection failed: Connection refused (os error 111)
+opencode-rune: starting local OpenCode background service (pid 2981)
+net-trust: read 122 roots from the system store in 119041 us (126 total unique roots)
+browser engine: downloading 158.0.7.67 in the background
+browser engine: needs 531 MB, 1489 MB free
+browser engine: the background download stops for this run
+plugins: record saving: dcp enabled=true trusted=06fa34ed6779
+plugins: record saved: dcp enabled=true trusted=06fa34ed6779
+plugins: goal sleeps again (cold while active)
+rune: keep_awake (system) unavailable: org.freedesktop.login1 and org.freedesktop.portal.Inhibit D-Bus services unavailable
+plugins: browser sleeps again (cold while active)

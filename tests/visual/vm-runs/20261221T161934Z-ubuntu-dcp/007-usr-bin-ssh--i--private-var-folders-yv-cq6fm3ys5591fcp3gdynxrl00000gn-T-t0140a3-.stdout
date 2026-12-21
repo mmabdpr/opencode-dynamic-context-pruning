@@ -1,0 +1,35 @@
+7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4
+
+> @mmabdpr/opencode-dcp@4.0.0 build
+> npm run clean && tsup && chmod +x dist/cli/main.js
+
+
+> @mmabdpr/opencode-dcp@4.0.0 clean
+> rm -rf dist
+
+CLI Building entry: index.ts, tui.tsx, cli/main.ts
+CLI Using tsconfig: tsconfig.json
+CLI tsup v8.5.1
+CLI Using tsup config: /home/parallels/t0140-src-7db4ce9/tsup.config.ts
+CLI Target: node22
+CLI Cleaning output folder
+ESM Build start
+ESM dist/index.js              186.46 KB
+ESM dist/cli/main.js           37.65 KB
+ESM dist/tui.js                28.76 KB
+ESM dist/chunk-KIVGN3HQ.js     34.08 KB
+ESM dist/chunk-AIVWO3SE.js     266.09 KB
+ESM dist/chunk-KKOZVRZB.js     33.12 KB
+ESM dist/index.js.map          409.80 KB
+ESM dist/cli/main.js.map       93.14 KB
+ESM dist/tui.js.map            73.64 KB
+ESM dist/chunk-KIVGN3HQ.js.map 74.14 KB
+ESM dist/chunk-KKOZVRZB.js.map 88.80 KB
+ESM dist/chunk-AIVWO3SE.js.map 620.67 KB
+ESM ⚡️ Build success in 366ms
+DTS Build start
+DTS ⚡️ Build success in 18793ms
+DTS dist/cli/main.d.ts        20.00 B
+DTS dist/tui.d.ts             4.01 KB
+DTS dist/index.d.ts           19.48 KB
+DTS dist/config-D6HFxjPt.d.ts 841.00 B

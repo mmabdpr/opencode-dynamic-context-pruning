@@ -1,0 +1,8 @@
+uid=1000(parallels) gid=1000(parallels) groups=1000(parallels),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),100(users),101(lxd)
+Linux ubuntu-26-04 7.0.0-29-generic #29-Ubuntu SMP PREEMPT_DYNAMIC Sat Jul 18 01:12:25 UTC 2026 aarch64 GNU/Linux
+HOME=/home/parallels USER=parallels
+PRETTY_NAME="Ubuntu 26.04 LTS"
+NAME="Ubuntu"
+VERSION_ID="26.04"
+VERSION="26.04 LTS (Resolute Raccoon)"
+VERSION_CODENAME=resolute

@@ -1,0 +1,69 @@
+===ssh dir===
+total 12
+drwx------  3 parallels parallels 4096 Dec 21 09:35 .
+drwxr-x--- 16 parallels parallels 4096 Dec 19 03:26 ..
+drwx------  2 parallels parallels 4096 Aug 12 08:20 agent
+-rw-------  1 parallels parallels    0 Dec 21 09:35 authorized_keys
+===runtime===
+total 0
+drwx------ 9 parallels parallels 340 Dec 21 09:40 .
+drwxr-xr-x 4 root      root       80 Dec 21 09:40 ..
+srw-rw-rw- 1 parallels parallels   0 Dec 21 09:40 bus
+drwx------ 3 parallels parallels  60 Dec 21 09:40 dbus-1
+drwx------ 2 parallels parallels  60 Dec 21 09:40 gcr
+drwx------ 2 parallels parallels 160 Dec 21 09:40 gnupg
+drwx------ 2 parallels parallels  60 Dec 21 09:40 keyring
+srw------- 1 parallels parallels   0 Dec 21 09:40 openssh_agent
+srw-rw-rw- 1 parallels parallels   0 Dec 21 09:40 pipewire-0
+srw-rw-rw- 1 parallels parallels   0 Dec 21 09:40 pipewire-0-manager
+-rw-rw---- 1 parallels parallels   0 Dec 21 09:40 pipewire-0-manager.lock
+-rw-rw---- 1 parallels parallels   0 Dec 21 09:40 pipewire-0.lock
+srw-rw-rw- 1 parallels parallels   0 Dec 21 09:40 pk-debconf-socket
+drwxr-xr-x 2 parallels parallels  80 Dec 21 09:40 pulse
+srw-rw-rw- 1 parallels parallels   0 Dec 21 09:40 snapd-session-agent.socket
+drwxr-xr-x 2 parallels parallels  60 Dec 21 09:40 speech-dispatcher
+drwxr-xr-x 6 parallels parallels 200 Dec 21 09:40 systemd
+===x11===
+total 0
+drwxrwxrwt  2 root        root  80 Dec 21 09:35 .
+drwxrwxrwt 15 root        root 340 Dec 21 09:40 ..
+srwxr-xr-x  1 gdm-greeter gdm    0 Dec 21 09:35 X1024
+srwxr-xr-x  1 gdm-greeter gdm    0 Dec 21 09:35 X1025
+===procs===
+message+    1018       1  0 09:35 ?        00:00:01 @dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only
+gdm-gre+    1601    1547  0 09:35 ?        00:00:00 /usr/bin/dbus-daemon --session --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only
+gdm-gre+    1609    1463  0 09:35 tty1     00:00:00 /usr/libexec/gdm-wayland-session gnome-session
+gdm-gre+    1636    1609  0 09:35 tty1     00:00:00 /usr/libexec/gnome-session-init-worker gnome-login
+gdm-gre+    1680    1547  0 09:35 ?        00:00:00 /usr/libexec/gnome-session-ctl --monitor
+gdm-gre+    1721    1547  0 09:35 ?        00:00:00 /usr/libexec/gnome-session-service --session=gnome-login
+gdm-gre+    1727    1547  1 09:35 ?        00:00:04 /usr/bin/gnome-shell --mode=gdm
+gdm-gre+    1832    1825  0 09:35 ?        00:00:00 /usr/bin/dbus-daemon --config-file=/usr/share/defaults/at-spi2/accessibility.conf --nofork --print-address 11 --address=unix:path=/run/user/60578/at-spi/bus
+gdm-gre+    1839    1547  0 09:35 ?        00:00:00 /usr/libexec/at-spi2-registryd --use-gnome-session
+gdm-gre+    1898    1547  0 09:35 ?        00:00:00 /usr/bin/gjs -m /usr/share/gnome-shell/org.gnome.Shell.Notifications
+gdm-gre+    1984    1547  0 09:35 ?        00:00:00 /usr/bin/gjs -m /usr/share/gnome-shell/org.gnome.ScreenSaver
+paralle+    3355    3332  0 09:40 ?        00:00:00 /usr/bin/dbus-daemon --session --address=systemd: --nofork --nopidfile --systemd-activation --syslog-only
+===shell env===
+pid=3451
+DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+XDG_RUNTIME_DIR=/run/user/1000
+XDG_SESSION_CLASS=background
+XDG_SESSION_ID=c5
+XDG_SESSION_TYPE=unspecified
+===sudo===
+sudo: interactive authentication is required
+sudo_exit=1
+===apt node===
+nodejs:
+  Installed: (none)
+  Candidate: 22.22.1+dfsg+~cs22.19.15-1ubuntu1
+  Version table:
+     22.22.1+dfsg+~cs22.19.15-1ubuntu1 500
+        500 http://archive.ubuntu.com/ubuntu resolute/universe arm64 Packages
+===net===
+HTTP/2 103 
+link: </_build/assets/shell-CCeeNTUI.css>; as=style; rel=preload, </_build/assets/home-BzHKqXjW.css>; as=style; rel=preload
+
+HTTP/2 200 
+date: Mon, 21 Dec 2026 14:40:27 GMT
+===ssh service===
+inactive

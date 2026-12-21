@@ -1,0 +1,24 @@
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Solving dependencies...
+The following additional packages will be installed:
+  libxcb-xkb1
+The following NEW packages will be installed:
+  libxcb-xkb1 libxkbcommon-x11-0
+0 upgraded, 2 newly installed, 0 to remove and 452 not upgraded.
+Need to get 46.2 kB of archives.
+After this operation, 259 kB of additional disk space will be used.
+Get:1 http://archive.ubuntu.com/ubuntu resolute/main arm64 libxcb-xkb1 arm64 1.17.0-2ubuntu1 [32.2 kB]
+Get:2 http://archive.ubuntu.com/ubuntu resolute/main arm64 libxkbcommon-x11-0 arm64 1.13.1-1 [14.0 kB]
+Fetched 46.2 kB in 0s (133 kB/s)
+Selecting previously unselected package libxcb-xkb1:arm64.
+(Reading database… (Reading database… 5%(Reading database… 10%(Reading database… 15%(Reading database… 20%(Reading database… 25%(Reading database… 30%(Reading database… 35%(Reading database… 40%(Reading database… 45%(Reading database… 50%(Reading database… 55%(Reading database… 60%(Reading database… 65%(Reading database… 70%(Reading database… 75%(Reading database… 80%(Reading database… 85%(Reading database… 90%(Reading database… 95%(Reading database… 100%(Reading database… 200311 files and directories currently installed.)
+Preparing to unpack …/libxcb-xkb1_1.17.0-2ubuntu1_arm64.deb…
+Unpacking libxcb-xkb1:arm64 (1.17.0-2ubuntu1)…
+Selecting previously unselected package libxkbcommon-x11-0:arm64.
+Preparing to unpack …/libxkbcommon-x11-0_1.13.1-1_arm64.deb…
+Unpacking libxkbcommon-x11-0:arm64 (1.13.1-1)…
+Setting up libxcb-xkb1:arm64 (1.17.0-2ubuntu1)…
+Setting up libxkbcommon-x11-0:arm64 (1.13.1-1)…
+Processing triggers for libc-bin (2.43-2ubuntu2.3)…

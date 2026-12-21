@@ -1,0 +1,9 @@
+2.6.6
+linux-x64-zst https://opencode.ai/files/bin/2.6.6/opencode-desktop-linux-x86_64.tar.zst 8f8e34ce802f63140744d2e90e4b1ba4a88c18d222540d743d8dd2a14c29b4d8 171490589
+linux-x64-appimage https://opencode.ai/files/bin/2.6.6/opencode-desktop-linux-x86_64.AppImage 8728e03bef567b5059a75d419e6b6bb255c49b5ed818fbfe8ea836616e046586 201751032
+linux-x64-deb https://opencode.ai/files/bin/2.6.6/opencode-desktop-linux-amd64.deb be39967703c866ae75b9fe7cb30be967316b3bba93a506536f5f57f13e3fc98a 162152848
+linux-x64-rpm https://opencode.ai/files/bin/2.6.6/opencode-desktop-linux-x86_64.rpm cd18a8a0e828e339b3da8cb047b2976e23346f8d1084985eecff2cffbd1fe847 171790271
+linux-arm64-zst https://opencode.ai/files/bin/2.6.6/opencode-desktop-linux-arm64.tar.zst a7390f5f4ad00871e06340fbc11661750166516b24e6603c0af6fdbea0bd0c5c 164669442
+linux-arm64-appimage https://opencode.ai/files/bin/2.6.6/opencode-desktop-linux-arm64.AppImage 43da02fedd0d78f187ccd75c190f68d1f69ff118758f210236946202296a3122 193554952
+linux-arm64-deb https://opencode.ai/files/bin/2.6.6/opencode-desktop-linux-arm64.deb 5aa1540be3658a0d4a89bfd71e9469e214bfc18508b14b637e4bd4d47fe2c031 148719128
+linux-arm64-rpm https://opencode.ai/files/bin/2.6.6/opencode-desktop-linux-aarch64.rpm 7c177eec426b7c1420020f78ae45ace52ebc013974be0fb1393e251942ed3907 165035259

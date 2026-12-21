@@ -1,0 +1,42 @@
+npm ERR! code ERESOLVE
+npm ERR! ERESOLVE could not resolve
+npm ERR! 
+npm ERR! While resolving: @opencode/plugin@2.0.4
+npm ERR! Found: @opentui/core@0.4.5
+npm ERR! node_modules/@opentui/core
+npm ERR!   @opentui/core@"^0.4.5" from the root project
+npm ERR!   @opentui/core@"0.4.5" from @opentui/solid@0.4.5
+npm ERR!   node_modules/@opentui/solid
+npm ERR!     @opentui/solid@"^0.4.5" from the root project
+npm ERR! 
+npm ERR! Could not resolve dependency:
+npm ERR! peerOptional @opentui/core@">=0.5.10" from @opencode/plugin@2.0.4
+npm ERR! node_modules/@opencode/plugin
+npm ERR!   dev @opencode/plugin@"^2.0.4" from the root project
+npm ERR!   peerOptional @opencode/plugin@"^2.0.4" from opencode-request-logger@0.1.0
+npm ERR!   tests/logger
+npm ERR!     opencode-request-logger@0.1.0
+npm ERR!     node_modules/opencode-request-logger
+npm ERR!       workspace tests/logger from the root project
+npm ERR! 
+npm ERR! Conflicting peer dependency: @opentui/core@0.9.19
+npm ERR! node_modules/@opentui/core
+npm ERR!   peerOptional @opentui/core@">=0.5.10" from @opencode/plugin@2.0.4
+npm ERR!   node_modules/@opencode/plugin
+npm ERR!     dev @opencode/plugin@"^2.0.4" from the root project
+npm ERR!     peerOptional @opencode/plugin@"^2.0.4" from opencode-request-logger@0.1.0
+npm ERR!     tests/logger
+npm ERR!       opencode-request-logger@0.1.0
+npm ERR!       node_modules/opencode-request-logger
+npm ERR!         workspace tests/logger from the root project
+npm ERR! 
+npm ERR! Fix the upstream dependency conflict, or retry
+npm ERR! this command with --force or --legacy-peer-deps
+npm ERR! to accept an incorrect (and potentially broken) dependency resolution.
+npm ERR! 
+npm ERR! 
+npm ERR! For a full report see:
+npm ERR! /home/parallels/.npm/_logs/2026-12-21T14_45_46_207Z-eresolve-report.txt
+
+npm ERR! A complete log of this run can be found in:
+npm ERR!     /home/parallels/.npm/_logs/2026-12-21T14_45_46_207Z-debug-0.log

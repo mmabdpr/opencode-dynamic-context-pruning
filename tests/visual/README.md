@@ -7,11 +7,12 @@ by R-0013/R-0014.
 
 ## Isolation requirement
 
-Run this harness **inside an isolated Parallels or QEMU virtual machine** with a
-clean OpenCode profile. Do not run it against the host desktop and do not use
-host screenshots as evidence. The harness itself creates an isolated `HOME`,
-`XDG_*`, `RUNE_PREFS_DIR`, and `OPENCODE_CONFIG_DIR`, but the VM boundary is the
-evidence boundary.
+Run this harness **only inside the assigned Parallels Desktop VM
+`TestVM-Ubuntu26Arm-Clone-dcp`** with a clean OpenCode profile. Do not use any
+other virtual machine, do not use QEMU, do not run it against the host desktop,
+and never use host screenshots or host-window captures as evidence. The harness
+itself creates an isolated `HOME`, `XDG_*`, `RUNE_PREFS_DIR`, and
+`OPENCODE_CONFIG_DIR`, but the VM boundary is the evidence boundary.
 
 ## Prerequisites in the VM
 
@@ -19,8 +20,8 @@ evidence boundary.
   point `--app` at the AppImage executable).
 - Node.js 22 available to run the driver.
 - A built copy of this plugin with `node_modules` installed next to `gui/`.
-- A graphical session for the OpenCode window (macOS Parallels guest, or Xvfb
-  on Linux).
+- A graphical session for the OpenCode window inside the assigned VM (for
+  example Xvfb on Linux).
 
 ## Run
 
@@ -38,16 +39,57 @@ The driver creates a temporary fixture package that:
   step is observable),
 - opens an isolated workspace and profile.
 
-Then it drives these journeys at 768 and 1128 logical pixels by default:
+Then it drives 18 retained steps across these journeys at 768 and 1128 logical
+pixels (7 `wide-ready-panel` and 11 `chat-switch-no-agent`):
 
-1. `wide-ready-panel` – before / action (Refresh) / after / OOB.
-2. `chat-switch-no-agent` – first session, second (agentless) session, warning
-   and enabled Refresh, then refresh recovery / OOB.
+1. `wide-ready-panel` – before / action (Refresh) / after at 768 and 1128, plus
+   OOB at 768.
+2. `chat-switch-no-agent` – before / action / after / refresh-loading (disabled
+   Refresh after clicking Refresh) / refocus (settled warning with Refresh
+   enabled) at 768 and 1128, plus OOB at 768, then the extra `oob-banner` frame
+   at 768x1200.
+
+Every `before` step drives the panel scroll back to the top with a real wheel
+gesture and asserts that the DCP header and Context title are visible, so a
+capture never inherits the scroll offset of a previous journey.
 
 The `oob` step scrolls the out-of-band card fully into view at 768 and asserts
 that the entire OOB and Manual cards are visible. For the ready panel it proves
 Manual mode and out-of-band compression are enabled; for the agentless panel it
-proves both are disabled and the missing-agent warning remains visible.
+proves both are disabled and the missing-agent warning remains present in the
+tree. The agentless 768x800 frame scrolls the top `No agent selected` banner out
+of view while the warning stays in the tree. The adjacent
+`chat-switch-no-agent/768/oob-banner.png` capture uses a 768x1200 window and
+asserts that the top `No agent selected` banner, the Manual card, and the OOB
+card all share one frame with the same disabled controls; the warning is
+visibly captured in that extra `oob-banner` frame. It is an extra frame, not a
+replacement, crop, or fabricated composite.
+
+## Current and historical evidence sets
+
+The current retained set is the 19-capture 768/1128 matrix above (the 18-step
+matrix plus the labeled `oob-banner` frame), captured in the assigned
+`TestVM-Ubuntu26Arm-Clone-dcp` VM at
+`tests/visual/artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/`.
+The committed ready-panel action frame at each width shows the visible
+`Refreshing DCP stats…` loading state; the chat-switch `refresh-loading` frames
+at each width show the disabled Refresh control after the agentless Refresh
+click before the settled warning frame. A retained head directory is immutable
+once reviewed; a newer head directory supersedes older ones.
+
+The historical `555b076` set under
+`tests/visual/artifacts/555b0769980e9f9fdc9617b9de638f75f866c3ba/` is the
+earlier 16-step 768/1128 matrix; it is superseded by the current head. The
+historical `e0ca142` set under
+`tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/` contains 14
+PNGs from an earlier matrix and the narrow-width limitation probes. It is
+superseded by the 16-step `555b076` set and by the current head; do not cite
+either historical PNG count as the current matrix.
+
+The user granted an explicit historical-evidence exception for the affected
+earlier runs; see `tests/visual/vm-runs/HISTORICAL-EVIDENCE-EXCEPTION.md`.
+The exception applies only to those historical records and does not alter
+R-0016 or R-0014 for future runs.
 
 Real-host screenshots are supported at 768 and 1128 only. The 320 and 480
 matrix points are covered by the Layer A journey driver

@@ -1,0 +1,5 @@
+[dcp-e2e] FAILED: Error: Refresh stays enabled for an agentless session
+    at assert (file:///home/parallels/t0140-src-83cde87/scripts/visual/desktop-dcp.e2e.mjs:159:27)
+    at journeyChatSwitch (file:///home/parallels/t0140-src-83cde87/scripts/visual/desktop-dcp.e2e.mjs:1567:5)
+    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    at async main (file:///home/parallels/t0140-src-83cde87/scripts/visual/desktop-dcp.e2e.mjs:1686:13)

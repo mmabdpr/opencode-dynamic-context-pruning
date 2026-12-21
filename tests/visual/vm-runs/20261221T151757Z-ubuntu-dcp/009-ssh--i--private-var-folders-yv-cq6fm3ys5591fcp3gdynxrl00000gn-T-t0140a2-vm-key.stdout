@@ -1,0 +1,22 @@
+[dcp-e2e] connected to rune-inspect v2 (window-d66ce2a94ffe6M3xql9yHcvUHa)
+[dcp-e2e] sessions primary=ses_d66ce1c6fffewZZXN7yJ9sUFHj agentless=ses_d66cdf1dbffew8zhwBUD4Qkq5E
+[dcp-e2e] wide-ready-panel 768 before: /home/parallels/t0140-artifacts/83cde87c11c6508be04c35ff7d32df8b5a077a18/layer-b/wide-ready-panel/768/before.png
+[dcp-e2e] wide-ready-panel 768 action: /home/parallels/t0140-artifacts/83cde87c11c6508be04c35ff7d32df8b5a077a18/layer-b/wide-ready-panel/768/action.png
+[dcp-e2e] wide-ready-panel 768 after: /home/parallels/t0140-artifacts/83cde87c11c6508be04c35ff7d32df8b5a077a18/layer-b/wide-ready-panel/768/after.png
+[dcp-e2e] wide-ready-panel 768 oob: /home/parallels/t0140-artifacts/83cde87c11c6508be04c35ff7d32df8b5a077a18/layer-b/wide-ready-panel/768/oob.png
+[dcp-e2e] chat-switch-no-agent 768 before: /home/parallels/t0140-artifacts/83cde87c11c6508be04c35ff7d32df8b5a077a18/layer-b/chat-switch-no-agent/768/before.png
+[dcp-e2e] chat-switch-no-agent 768 action: /home/parallels/t0140-artifacts/83cde87c11c6508be04c35ff7d32df8b5a077a18/layer-b/chat-switch-no-agent/768/action.png
+=== Xvfb output (full) ===
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+=== end Xvfb output ===

@@ -1,0 +1,20 @@
+
+
+Running kernel seems to be up-to-date (ABI upgrades are not detected).
+
+Restarting services...
+
+Service restarts being deferred:
+ systemctl restart NetworkManager.service
+ systemctl restart networkd-dispatcher.service
+ systemctl restart systemd-logind.service
+ systemctl restart unattended-upgrades.service
+ systemctl restart wpa_supplicant.service
+
+No containers need to be restarted.
+
+User sessions running outdated binaries:
+ gdm-greeter @ user manager: (sd-pam)[1562]
+ gdm-greeter @ user service: ssh-agent.service[1681], xdg-desktop-portal-gnome.service[2225], xdg-desktop-portal.service[2210]
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.

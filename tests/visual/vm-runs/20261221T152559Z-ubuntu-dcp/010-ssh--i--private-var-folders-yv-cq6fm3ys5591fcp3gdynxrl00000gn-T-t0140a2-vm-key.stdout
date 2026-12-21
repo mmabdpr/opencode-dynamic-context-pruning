@@ -1,0 +1,21 @@
+[dcp-e2e] connected to rune-inspect v2 (window-d66c5dc1cffeDF6E204C2dd1SM)
+[dcp-e2e] sessions primary=ses_d66c5cf35ffeb5TtMlS3o6UrmR agentless=ses_d66c5a4e5ffeDeXCQCzon8Fhrv
+[dcp-e2e] wide-ready-panel 768 before: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/wide-ready-panel/768/before.png
+[dcp-e2e] wide-ready-panel 768 action: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/wide-ready-panel/768/action.png
+[dcp-e2e] wide-ready-panel 768 after: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/wide-ready-panel/768/after.png
+[dcp-e2e] wide-ready-panel 768 oob: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/wide-ready-panel/768/oob.png
+[dcp-e2e] chat-switch-no-agent 768 before: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/768/before.png
+[dcp-e2e] chat-switch-no-agent 768 action: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/768/action.png
+[dcp-e2e] chat-switch-no-agent 768 after: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/768/after.png
+[dcp-e2e] chat-switch-no-agent 768 refocus: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/768/refocus.png
+[dcp-e2e] chat-switch-no-agent 768 oob: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/768/oob.png
+[dcp-e2e] chat-switch-no-agent 768 oob-banner: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/768/oob-banner.png
+[dcp-e2e] wide-ready-panel 1128 before: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/wide-ready-panel/1128/before.png
+[dcp-e2e] wide-ready-panel 1128 action: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/wide-ready-panel/1128/action.png
+[dcp-e2e] wide-ready-panel 1128 after: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/wide-ready-panel/1128/after.png
+[dcp-e2e] chat-switch-no-agent 1128 before: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/1128/before.png
+[dcp-e2e] chat-switch-no-agent 1128 action: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/1128/action.png
+[dcp-e2e] chat-switch-no-agent 1128 after: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/1128/after.png
+[dcp-e2e] chat-switch-no-agent 1128 refocus: /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/chat-switch-no-agent/1128/refocus.png
+[dcp-e2e] wrote 17 step captures to /home/parallels/t0140-artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b
+=== harness exit status: 0 ===

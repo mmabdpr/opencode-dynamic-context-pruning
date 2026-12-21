@@ -1,0 +1,2 @@
+curl: (23) Failure writing output to destination, passed 4 returned 0
+curl: (22) The requested URL returned error: 404

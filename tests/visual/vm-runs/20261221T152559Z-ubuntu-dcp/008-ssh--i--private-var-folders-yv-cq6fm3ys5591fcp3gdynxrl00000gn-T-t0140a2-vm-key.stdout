@@ -1,0 +1,24 @@
+root        2228    2222  0 10:18 ?        00:00:00 fusermount3 -o rw,nosuid,nodev,fsname=portal,auto_unmount,subtype=portal -- /run/user/60578/doc
+root        3550    3544  0 10:21 ?        00:00:00 fusermount3 -o rw,nosuid,nodev,fsname=portal,auto_unmount,subtype=portal -- /run/user/1000/doc
+paralle+    3652       1  1 10:21 ?        00:00:08 /tmp/dcp-e2e-home-3500/.local/share/rune-opencode.stable/cli/2.6.4-arm64-a1cff60557f9/opencode-cli serve --service
+===x11===
+total 0
+drwxrwxrwt  2 root        root  80 Dec 21 10:29 .
+drwxrwxrwt 21 root        root 540 Dec 21 10:29 ..
+srwxr-xr-x  1 gdm-greeter gdm    0 Dec 21 10:18 X1024
+srwxr-xr-x  1 gdm-greeter gdm    0 Dec 21 10:18 X1025
+===sockets===
+LISTEN 0      512        127.0.0.1:49374      0.0.0.0:*    users:(("opencode-cli",pid=3652,fd=7))
+LISTEN 0      4096       127.0.0.1:631        0.0.0.0:*                                          
+LISTEN 0      10         127.0.0.1:30631      0.0.0.0:*                                          
+===artifacts===
+===disk===
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda2        62G   14G   45G  24% /
+===tmp===
+drwxrwxr-x 2 parallels parallels  60 Dec 21 10:21 /tmp/dcp-e2e-3500
+drwxrwxr-x 2 parallels parallels  40 Dec 21 10:29 /tmp/dcp-e2e-5196
+drwxrwxr-x 3 parallels parallels 120 Dec 21 10:21 /tmp/dcp-e2e-fixture-3500
+drwxrwxr-x 3 parallels parallels 120 Dec 21 10:28 /tmp/dcp-e2e-fixture-5196
+drwxrwxr-x 7 parallels parallels 160 Dec 21 10:21 /tmp/dcp-e2e-home-3500
+drwxrwxr-x 6 parallels parallels 140 Dec 21 10:28 /tmp/dcp-e2e-home-5196
