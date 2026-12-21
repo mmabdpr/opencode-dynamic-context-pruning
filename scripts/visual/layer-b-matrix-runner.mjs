@@ -520,6 +520,17 @@ async function reopenTargetUnderControl(context, session, width) {
     await resizeWindow(context, WIDE_WIDTH, context.height)
     await openSession(context, session)
     await ensurePanel(context, session.id)
+    // After the desktop service reloads, a newly mounted panel can render idle
+    // until it is routed to a session again. Cycling through the other open
+    // session emits a real route change for the requested target.
+    let tree = await readTree(context.inspector)
+    if (matrixIdlePanel(tree)) {
+        const alternate = alternateSession(context, session)
+        await openSession(context, alternate)
+        await ensurePanel(context, alternate.id)
+        await openSession(context, session)
+        await ensurePanel(context, session.id)
+    }
     context.lastActiveId = session.id
     await resizeWindow(context, width, context.height)
     await ensurePanel(context, session.id)
