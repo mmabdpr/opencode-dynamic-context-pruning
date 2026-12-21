@@ -319,7 +319,8 @@ function assertAgentlessDisabledControls(tree, sessionID) {
         (element) =>
             typeof element?.path === "string" &&
             element.path.startsWith(`${oob.card.path}/`) &&
-            element.role === "textbox",
+            element.role === "textbox" &&
+            element.key === "input",
     )
     assert(inputs.length >= 2, `expected the two OOB inputs, found ${inputs.length}`)
     for (const input of inputs) {
