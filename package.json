@@ -42,6 +42,8 @@
         "test": "node --import tsx --test tests/*.test.ts && npm test --workspace=tests/logger",
         "test:visual:layer-a": "node --import tsx --test tests/layer-a-matrix.test.ts && node --import tsx tests/visual/layer-a/cli.ts generate",
         "validate:visual:layer-a": "node --import tsx tests/visual/layer-a/cli.ts validate",
+        "test:visual:layer-b": "node --import tsx --test tests/visual/layer-b-matrix.test.ts tests/visual/layer-b-review.test.ts",
+        "validate:visual:layer-b": "node scripts/visual/layer-b-review-check.mjs",
         "test:coverage": "c8 node --import tsx --test tests/*.test.ts",
         "test:coverage:strict": "npm run test:coverage && c8 check-coverage --100 --per-file",
         "coverage:check": "node scripts/coverage-check.mjs",
