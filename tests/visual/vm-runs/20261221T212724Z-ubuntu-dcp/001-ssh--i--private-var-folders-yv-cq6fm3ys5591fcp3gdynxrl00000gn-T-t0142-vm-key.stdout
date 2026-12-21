@@ -1,0 +1,45 @@
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda2        62G   16G   43G  27% /
+tmpfs           1.7G  1.4G  340M  80% /tmp
+/dev/sda2        62G   16G   43G  27% /
+---
+196K	/tmp/dcp-e2e-fixture-50786
+2.0M	/tmp/dcp-e2e-home-9302
+2.1M	/tmp/dcp-e2e-home-10477
+2.1M	/tmp/dcp-e2e-home-14758
+2.1M	/tmp/dcp-e2e-home-15387
+2.1M	/tmp/dcp-e2e-home-8156
+2.1M	/tmp/dcp-e2e-home-8717
+2.1M	/tmp/dcp-e2e-home-9796
+2.2M	/tmp/dcp-e2e-home-40802
+2.4M	/tmp/dcp-e2e-home-16069
+2.5M	/tmp/dcp-e2e-home-17111
+2.6M	/tmp/dcp-e2e-home-18119
+2.6M	/tmp/dcp-e2e-home-19167
+2.9M	/tmp/dcp-e2e-home-20216
+2.9M	/tmp/dcp-e2e-home-21510
+3.0M	/tmp/dcp-e2e-home-22883
+3.1M	/tmp/dcp-e2e-home-24815
+3.1M	/tmp/dcp-e2e-home-26122
+3.4M	/tmp/dcp-e2e-home-28662
+3.5M	/tmp/dcp-e2e-home-50786
+3.9M	/tmp/dcp-e2e-home-30558
+4.0M	/tmp/dcp-e2e-home-33848
+4.0M	/tmp/dcp-e2e-home-41864
+4.3M	/home/parallels/t0142-src-20261221T211932Z-ubuntu-dcp.tgz
+4.3M	/home/parallels/t0142-src-20261221T212637Z-ubuntu-dcp.tgz
+12M	/home/parallels/t0142-src-20261221T211932Z-ubuntu-dcp
+12M	/home/parallels/t0142-src-20261221T212637Z-ubuntu-dcp
+25M	/home/parallels/t0142-src.tgz
+27M	/home/parallels/t0142-src-20261221T203351Z-ubuntu-dcp.tgz
+27M	/home/parallels/t0142-src-20261221T203745Z-ubuntu-dcp.tgz
+80M	/home/parallels/.npm
+93M	/home/parallels/t0142-artifacts
+143M	/home/parallels/t0142-src
+160M	/home/parallels/t0142-src-20261221T203351Z-ubuntu-dcp
+160M	/home/parallels/t0142-src-20261221T203745Z-ubuntu-dcp
+254M	/tmp/dcp-e2e-home-5233
+254M	/tmp/dcp-e2e-home-6333
+254M	/tmp/dcp-e2e-home-6705
+254M	/tmp/dcp-e2e-home-7209
+254M	/tmp/dcp-e2e-home-7598

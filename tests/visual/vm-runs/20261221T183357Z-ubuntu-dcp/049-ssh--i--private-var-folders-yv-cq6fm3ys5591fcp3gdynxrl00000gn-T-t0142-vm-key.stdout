@@ -1,0 +1,15 @@
+[dcp-e2e] connected to rune-inspect v2 (window-d65f20809ffeaKaWAhbwB4jUFi)
+[dcp-e2e] sessions primary=ses_d65f201b9ffeZ9Jn2euIrXZytU agentless=ses_d65f1a3ebffelvSHBdoJa1v46E agentAppears=ses_d65f19900ffeu09Y5ZGNq3M6oq
+[dcp-e2e] ready-connected 768 loading: ready-connected/768/loading.png
+[dcp-e2e] ready-connected 768 ready: ready-connected/768/ready.png
+[dcp-e2e] killed managed Desktop service pid(s) 16189
+[dcp-e2e] no-session 768 idle: no-session/768/idle.png
+[dcp-e2e] no-session 768 no-session: no-session/768/no-session.png (viewport absence)
+[dcp-e2e] no-agent 768 loading: no-agent/768/loading.png
+[dcp-e2e] no-agent 768 ready: no-agent/768/ready.png
+[dcp-e2e] chat-switch 768 before: chat-switch/768/before.png
+[dcp-e2e] chat-switch 768 action: chat-switch/768/action.png
+[dcp-e2e] chat-switch 768 after: chat-switch/768/after.png
+[dcp-e2e] chat-switch 768 agent-appears: chat-switch/768/agent-appears.png
+[dcp-e2e] disabled 768 loading: disabled/768/loading.png
+RUN_RC=1

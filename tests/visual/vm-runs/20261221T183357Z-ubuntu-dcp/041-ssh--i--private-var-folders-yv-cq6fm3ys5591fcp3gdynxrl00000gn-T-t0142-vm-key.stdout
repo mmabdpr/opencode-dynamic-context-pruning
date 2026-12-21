@@ -1,0 +1,10 @@
+[dcp-e2e] PROBE10 ready={"panel":true,"texts":["DCP","DCP available","v4.0.0 · 8c2fff1","Refresh","Context","~31,500 tokens · current estimate","System","~2,000 · 6%","User","~5,000 · 16%","Assistant","~12,000 · 38%"],"allHint":["Session","Session","DCP primary e2e 10477","DCP primary e2e 10477","DCP primary e2e 10477","DCP","DCP","DCP available","This session","Pauses automatic compression nudges for this session. Other automatic pruning may still run.","Runs inside the DCP plugin process. This panel sends at most a 240-second run, never queues or retries, and cannot cancel a run once it starts. The host's own compaction action is separate.","All-time DCP stats"]}
+[dcp-e2e] PROBE10 delete=null
+[dcp-e2e] PROBE10 t0={"panel":false,"texts":[],"allHint":["Session","Session","/tmp/dcp-e2e-home-10477/Documents/Default Project"]}
+[dcp-e2e] PROBE10 t1={"panel":false,"texts":[],"allHint":["Session","Session","/tmp/dcp-e2e-home-10477/Documents/Default Project"]}
+[dcp-e2e] PROBE10 t2={"panel":false,"texts":[],"allHint":["Session","Session","/tmp/dcp-e2e-home-10477/Documents/Default Project"]}
+[dcp-e2e] PROBE10 t3={"panel":false,"texts":[],"allHint":["Session","Session","/tmp/dcp-e2e-home-10477/Documents/Default Project"]}
+[dcp-e2e] PROBE10 t4={"panel":false,"texts":[],"allHint":["Session","Session","/tmp/dcp-e2e-home-10477/Documents/Default Project"]}
+[dcp-e2e] PROBE10 draftTab={"key":"t-draft_d660a2bf4ffezaFzmN8Y4J4yq0","rect":[166,8,224,28]}
+[dcp-e2e] PROBE10 afterDraftTab={"panel":false,"texts":[],"allHint":["Session","Session","/tmp/dcp-e2e-home-10477/Documents/Default Project"]}
+[dcp-e2e] PROBE10 done

@@ -1,0 +1,5936 @@
+{
+  "schemaVersion": 1,
+  "layer": "B",
+  "evidenceScope": "real-host",
+  "matrixDigest": "70e4317479a16ace507818e2706179c1fb29e175c10cdd117b895d50c1009e23",
+  "head": "71832f2de2b814850e5872d0372512cedce8c7e5",
+  "app": "/home/parallels/opencode-app-run5/squashfs-root/usr/bin/opencode",
+  "plugin": "/home/parallels/t0142-src",
+  "profile": "/tmp/dcp-e2e-home-33848",
+  "service": "http://127.0.0.1:49374",
+  "vm": "Parallels Desktop TestVM-Ubuntu26Arm-Clone-dcp",
+  "os": "Ubuntu 26.04 LTS aarch64 kernel 7.0.0-29-generic",
+  "desktop": "OpenCode Desktop 2.6.4 (opencode-rune 2.6.4 stable) Linux ARM64 AppImage",
+  "command": [
+    "--app",
+    "/home/parallels/opencode-app-run5/squashfs-root/usr/bin/opencode",
+    "--plugin",
+    "/home/parallels/t0142-src",
+    "--artifacts",
+    "/home/parallels/t0142-artifacts/71832f2de2b814850e5872d0372512cedce8c7e5/layer-b",
+    "--widths",
+    "768,1128",
+    "--height",
+    "900"
+  ],
+  "startedAt": "2026-12-21T20:03:41.056Z",
+  "finishedAt": "2026-12-21T20:08:52.954Z",
+  "widths": [
+    768,
+    1128
+  ],
+  "realHostWidths": [
+    768,
+    1128
+  ],
+  "layerAOnlyWidths": [
+    320,
+    480
+  ],
+  "hostLimitation": "tests/visual/artifacts/e0ca142996185620d04399b3acd24fa0bbe4fe0e/layer-b/narrow-limitation/REPORT.md",
+  "amendedAcceptance": "Real-host screenshots cover 768/1128; 320/480 are covered by Layer A only.",
+  "sessions": {
+    "primary": {
+      "id": "ses_d65cc1761ffeMz6R3GNOPrvhBD",
+      "title": "DCP primary e2e 33848",
+      "location": "/tmp/dcp-e2e-home-33848/Documents/Default Project",
+      "agent": "build"
+    },
+    "agentless": {
+      "id": "ses_d65cb3df9ffeLb6BdNEQq5VU8F",
+      "title": "DCP agentless e2e 33848"
+    },
+    "agentAppears": {
+      "id": "ses_d65cb32e5ffeqA2njdq4rE29Tn",
+      "title": "DCP agent appears e2e 33848"
+    },
+    "agentAppears768": {
+      "id": "ses_d65ca9ff6ffeIkNVVLBN97Xlmc",
+      "title": "DCP agent appears 768 e2e 33848",
+      "location": "/tmp/dcp-e2e-home-33848/Documents/Default Project"
+    },
+    "agentAppears1128": {
+      "id": "ses_d65c8af6affe138bX2TTkIT73Z",
+      "title": "DCP agent appears 1128 e2e 33848",
+      "location": "/tmp/dcp-e2e-home-33848/Documents/Default Project"
+    }
+  },
+  "steps": [
+    {
+      "journey": "ready-connected",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "loading",
+      "states": [
+        "stats-loading"
+      ],
+      "description": "Status and snapshot RPCs are deferred while the panel loads.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "ready-connected/768/loading.png",
+      "tree": "ready-connected/768/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 211,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 6574
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "context-card"
+        ]
+      },
+      "assertions": {
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "ready-connected",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "ready",
+      "states": [
+        "ready/connected",
+        "manual-off",
+        "oob-off",
+        "all-time-closed"
+      ],
+      "description": "Status and snapshot settle into the ready panel.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "ready-connected/768/ready.png",
+      "tree": "ready-connected/768/ready.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 216,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52645
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP",
+          "DCP available",
+          "v4.0.0 · 8c2fff1",
+          "Context",
+          "~31,500 tokens · current estimate",
+          "This session"
+        ],
+        "requiredKeys": [
+          "context-card",
+          "session-stats-card"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": [
+          "panel-loading",
+          "empty-data"
+        ]
+      },
+      "assertions": {
+        "ready": true,
+        "manualOff": true,
+        "oobOff": true,
+        "allTimeClosed": true
+      }
+    },
+    {
+      "journey": "no-session",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "idle",
+      "states": [
+        "idle"
+      ],
+      "description": "Panel renders before any session is selected.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "no-session/768/idle.png",
+      "tree": "no-session/768/idle.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 289,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 7462
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP",
+          "Select a session to see DCP stats.",
+          "Refresh"
+        ],
+        "requiredKeys": [
+          "panel-message"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": [
+          "context-card",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "phase": "idle",
+        "refreshDisabled": true,
+        "noSessionRPC": true
+      }
+    },
+    {
+      "journey": "no-session",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "no-session",
+      "states": [
+        "no-session"
+      ],
+      "description": "Routing clears to no session.",
+      "capture": "viewport-absent",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "no-session/768/no-session.png",
+      "tree": "no-session/768/no-session.tree.json",
+      "panel": null,
+      "snap": {
+        "frame": 295,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 768,
+        "height": 900,
+        "scale": 1,
+        "bytes": 34284
+      },
+      "geometry": {
+        "ok": true,
+        "reason": "no panel expected",
+        "panel": null,
+        "failures": [],
+        "absent": true
+      },
+      "tokens": {
+        "requiredTexts": [
+          "New session"
+        ],
+        "requiredKeys": [
+          "home-page"
+        ],
+        "forbiddenTexts": [
+          "Select a session to see DCP stats.",
+          "OpenCode server is offline.",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "phase": "no-session",
+        "noPanelMounted": true
+      }
+    },
+    {
+      "journey": "no-agent",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "loading",
+      "states": [
+        "stats-loading",
+        "no-agent"
+      ],
+      "description": "Agentless session is still loading its status and snapshot.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "no-agent/768/loading.png",
+      "tree": "no-agent/768/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cb3df9ffeLb6BdNEQq5VU8F/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 330,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 15458
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cb3df9ffeLb6BdNEQq5VU8F/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "No agent selected for this session.",
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading",
+          "agent-warning"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "context-card"
+        ]
+      },
+      "assertions": {
+        "agentWarning": true,
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "no-agent",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "ready",
+      "states": [
+        "ready/connected",
+        "no-agent"
+      ],
+      "description": "Agentless session is ready with the missing-agent warning.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "no-agent/768/ready.png",
+      "tree": "no-agent/768/ready.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cb3df9ffeLb6BdNEQq5VU8F/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 334,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 53899
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cb3df9ffeLb6BdNEQq5VU8F/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "No agent selected for this session.",
+          "DCP available"
+        ],
+        "requiredKeys": [
+          "context-card",
+          "agent-warning"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "agentWarning": true,
+        "controlsDisabled": true,
+        "refreshEnabled": true
+      }
+    },
+    {
+      "journey": "chat-switch",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "before",
+      "states": [
+        "ready/connected"
+      ],
+      "description": "First chat is ready with its agent.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "chat-switch/768/before.png",
+      "tree": "chat-switch/768/before.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 364,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52645
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "No agent selected for this session."
+        ],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "ready": true
+      }
+    },
+    {
+      "journey": "chat-switch",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "action",
+      "states": [
+        "chat-switch",
+        "stats-loading"
+      ],
+      "description": "Switch routes to an agentless chat while its fresh refresh is pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "chat-switch/768/action.png",
+      "tree": "chat-switch/768/action.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65ca9ff6ffeIkNVVLBN97Xlmc/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 415,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 15458
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65ca9ff6ffeIkNVVLBN97Xlmc/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "No agent selected for this session.",
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading",
+          "agent-warning"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "context-card"
+        ]
+      },
+      "assertions": {
+        "chatSwitch": true,
+        "loading": true,
+        "agentWarning": true
+      }
+    },
+    {
+      "journey": "chat-switch",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "after",
+      "states": [
+        "chat-switch",
+        "ready/connected",
+        "no-agent"
+      ],
+      "description": "Second chat is ready without an agent.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "chat-switch/768/after.png",
+      "tree": "chat-switch/768/after.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65ca9ff6ffeIkNVVLBN97Xlmc/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 420,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 53899
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65ca9ff6ffeIkNVVLBN97Xlmc/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "No agent selected for this session.",
+          "DCP available"
+        ],
+        "requiredKeys": [
+          "context-card",
+          "agent-warning"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "chatSwitch": true,
+        "agentWarning": true,
+        "ready": true
+      }
+    },
+    {
+      "journey": "chat-switch",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "agent-appears",
+      "states": [
+        "chat-switch",
+        "ready/connected"
+      ],
+      "description": "Re-render recovers the route once the second chat gains an agent.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "chat-switch/768/agent-appears.png",
+      "tree": "chat-switch/768/agent-appears.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65ca9ff6ffeIkNVVLBN97Xlmc/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 436,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52645
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65ca9ff6ffeIkNVVLBN97Xlmc/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65ca9ff6ffeIkNVVLBN97Xlmc:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "No agent selected for this session.",
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "agent-warning",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "chatSwitch": true,
+        "agentAppears": true,
+        "controlsEnabled": true
+      }
+    },
+    {
+      "journey": "disabled",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "loading",
+      "states": [
+        "stats-loading"
+      ],
+      "description": "Status RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "disabled/768/loading.png",
+      "tree": "disabled/768/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 476,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 6574
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "disabled",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "disabled",
+      "states": [
+        "disabled"
+      ],
+      "description": "Disabled status settles without a snapshot.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "disabled/768/disabled.png",
+      "tree": "disabled/768/disabled.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 479,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 10717
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Controls disabled",
+          "v4.0.0 · 8c2fff1",
+          "DCP controls are disabled.",
+          "Refresh"
+        ],
+        "requiredKeys": [
+          "panel-message"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": [
+          "context-card",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "phase": "disabled",
+        "snapshotSkipped": true,
+        "refreshEnabled": true
+      }
+    },
+    {
+      "journey": "connection-lost",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "connected",
+      "states": [
+        "ready/connected"
+      ],
+      "description": "Connected panel is ready.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "connection-lost/768/connected.png",
+      "tree": "connection-lost/768/connected.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 532,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52645
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "OpenCode server is offline."
+        ],
+        "forbiddenKeys": [
+          "panel-notice"
+        ]
+      },
+      "assertions": {
+        "connected": true
+      }
+    },
+    {
+      "journey": "connection-lost",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "offline",
+      "states": [
+        "connection-lost"
+      ],
+      "description": "Connection drops offline while retaining stale snapshot data.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "connection-lost/768/offline.png",
+      "tree": "connection-lost/768/offline.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 536,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52943
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP unavailable",
+          "v4.0.0 · 8c2fff1",
+          "OpenCode server is offline.",
+          "Context"
+        ],
+        "requiredKeys": [
+          "panel-notice",
+          "context-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "connectionLost": true,
+        "staleDataRetained": true
+      }
+    },
+    {
+      "journey": "connection-lost",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "reconnecting",
+      "states": [
+        "connection-lost",
+        "stats-loading"
+      ],
+      "description": "Connection returns and the refresh RPCs are pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "connection-lost/768/reconnecting.png",
+      "tree": "connection-lost/768/reconnecting.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 572,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 6574
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "connectionLost": true,
+        "reconnecting": true,
+        "loading": true
+      }
+    },
+    {
+      "journey": "connection-lost",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "reconnected",
+      "states": [
+        "connection-lost",
+        "ready/connected"
+      ],
+      "description": "Refresh settles back into a fresh ready panel.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "connection-lost/768/reconnected.png",
+      "tree": "connection-lost/768/reconnected.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 578,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52645
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context",
+          "~31,500 tokens · current estimate"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "OpenCode server is offline.",
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "panel-notice",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "reconnected": true,
+        "ready": true
+      }
+    },
+    {
+      "journey": "status-error",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "loading",
+      "states": [
+        "stats-loading"
+      ],
+      "description": "Initial status RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "status-error/768/loading.png",
+      "tree": "status-error/768/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 625,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 6574
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "status-error",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "error",
+      "states": [
+        "status/error"
+      ],
+      "description": "Status RPC fails with a server error.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "status-error/768/error.png",
+      "tree": "status-error/768/error.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 629,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 10073
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP unavailable",
+          "DCP request failed (HTTP 500).",
+          "Refresh"
+        ],
+        "requiredKeys": [
+          "panel-message"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": [
+          "context-card",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "phase": "error",
+        "statusError": true,
+        "message": "DCP request failed (HTTP 500)."
+      }
+    },
+    {
+      "journey": "status-error",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "recovered",
+      "states": [
+        "status/error",
+        "ready/connected"
+      ],
+      "description": "Refresh succeeds and restores the ready panel.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "status-error/768/recovered.png",
+      "tree": "status-error/768/recovered.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 642,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52645
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "v4.0.0 · 8c2fff1",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "DCP request failed",
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "panel-message",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "phase": "ready",
+        "recovered": true
+      }
+    },
+    {
+      "journey": "refresh",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "before",
+      "states": [
+        "ready/connected"
+      ],
+      "description": "Ready panel before Refresh is pressed.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "refresh/768/before.png",
+      "tree": "refresh/768/before.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 697,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52645
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "ready": true
+      }
+    },
+    {
+      "journey": "refresh",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "loading",
+      "states": [
+        "refresh",
+        "stats-loading"
+      ],
+      "description": "Refresh status RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "refresh/768/loading.png",
+      "tree": "refresh/768/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 720,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52903
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Refreshing DCP stats…",
+          "Compress out of band",
+          "Preview"
+        ],
+        "requiredKeys": [
+          "oob-card",
+          "oob-preview"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "refresh": true,
+        "loadingVisible": true,
+        "refreshDisabled": true
+      }
+    },
+    {
+      "journey": "refresh",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "after",
+      "states": [
+        "refresh",
+        "ready/connected"
+      ],
+      "description": "Refresh settles with the new snapshot.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "refresh/768/after.png",
+      "tree": "refresh/768/after.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 727,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52645
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context",
+          "~31,500 tokens · current estimate"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "Refreshing DCP stats…",
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "refresh": true,
+        "completed": true
+      }
+    },
+    {
+      "journey": "stats-empty",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "loading",
+      "states": [
+        "stats-loading"
+      ],
+      "description": "Status RPC is pending for an empty stats session.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "stats-empty/768/loading.png",
+      "tree": "stats-empty/768/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 777,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 6574
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "stats-empty",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "empty",
+      "states": [
+        "stats-empty"
+      ],
+      "description": "Empty snapshot renders the empty-data message.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "stats-empty/768/empty.png",
+      "tree": "stats-empty/768/empty.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 783,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 46054
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "No DCP data for this session yet.",
+          "~0 tokens · current estimate"
+        ],
+        "requiredKeys": [
+          "empty-data",
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "emptySnapshot": true,
+        "zeroTotals": true
+      }
+    },
+    {
+      "journey": "manual-mode",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "off",
+      "states": [
+        "manual-off",
+        "ready/connected"
+      ],
+      "description": "Manual mode starts off.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "manual-mode/768/off.png",
+      "tree": "manual-mode/768/off.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 843,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52645
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Manual mode",
+          "Off",
+          "Pauses automatic compression nudges for this session. Other automatic pruning may still run."
+        ],
+        "requiredKeys": [
+          "manual-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "manualState": "Off",
+        "pending": false
+      }
+    },
+    {
+      "journey": "manual-mode",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "saving",
+      "states": [
+        "manual-off",
+        "manual-pending"
+      ],
+      "description": "Manual RPC is pending with the switch disabled.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "manual-mode/768/saving.png",
+      "tree": "manual-mode/768/saving.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 866,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 50544
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Manual mode",
+          "Off",
+          "Saving…"
+        ],
+        "requiredKeys": [
+          "manual-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "manualState": "Off",
+        "pending": true,
+        "manualRpcPending": true
+      }
+    },
+    {
+      "journey": "manual-mode",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "verifying",
+      "states": [
+        "manual-pending"
+      ],
+      "description": "Manual RPC succeeded and the verification snapshot is pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "manual-mode/768/verifying.png",
+      "tree": "manual-mode/768/verifying.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 871,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 50544
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Manual mode",
+          "Off",
+          "Saving…"
+        ],
+        "requiredKeys": [
+          "manual-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "manualState": "Off",
+        "pending": true,
+        "verifyingSnapshot": true
+      }
+    },
+    {
+      "journey": "manual-mode",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "on",
+      "states": [
+        "manual-on",
+        "ready/connected"
+      ],
+      "description": "Verification snapshot reports manual mode on.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "manual-mode/768/on.png",
+      "tree": "manual-mode/768/on.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 876,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52904
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Manual mode",
+          "On",
+          "Pauses automatic compression nudges for this session. Other automatic pruning may still run."
+        ],
+        "requiredKeys": [
+          "manual-card"
+        ],
+        "forbiddenTexts": [
+          "Saving…"
+        ],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "manualState": "On",
+        "pending": false
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "off",
+      "states": [
+        "oob-off",
+        "ready/connected"
+      ],
+      "description": "Out-of-band card is idle and enabled.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-preview-cancel/768/off.png",
+      "tree": "oob-preview-cancel/768/off.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 929,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52249
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Compress out of band",
+          "Preview",
+          "Run compression"
+        ],
+        "requiredKeys": [
+          "oob-card",
+          "oob-preview",
+          "oob-run"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "oobOff": true,
+        "previewEnabled": true,
+        "runDisabled": true
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "preview-pending",
+      "states": [
+        "oob-preview"
+      ],
+      "description": "Dry-run preview RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-preview-cancel/768/preview-pending.png",
+      "tree": "oob-preview-cancel/768/preview-pending.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 951,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 52341
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Resolving the compression plan…",
+          "Compress out of band"
+        ],
+        "requiredKeys": [
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-preview-details"
+        ]
+      },
+      "assertions": {
+        "previewPending": true
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "preview",
+      "states": [
+        "oob-preview"
+      ],
+      "description": "Dry-run plan is rendered without running compression.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-preview-cancel/768/preview.png",
+      "tree": "oob-preview-cancel/768/preview.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 956,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 54261
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Preview only — nothing has run yet.",
+          "Resolved instruction:",
+          "Timeout:",
+          "Projected context before:"
+        ],
+        "requiredKeys": [
+          "oob-preview-details",
+          "oob-run"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "previewResolved": true
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "confirm",
+      "states": [
+        "oob-confirm"
+      ],
+      "description": "Run action asks for explicit confirmation.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-preview-cancel/768/confirm.png",
+      "tree": "oob-preview-cancel/768/confirm.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 981,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 54409
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Confirm run",
+          "Back",
+          "Preview only — nothing has run yet."
+        ],
+        "requiredKeys": [
+          "oob-confirm",
+          "oob-confirm-back"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "confirmPending": true
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "cancel",
+      "states": [
+        "oob-cancel"
+      ],
+      "description": "Back cancels confirmation without sending a run RPC.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-preview-cancel/768/cancel.png",
+      "tree": "oob-preview-cancel/768/cancel.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1006,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 54194
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Preview only — nothing has run yet.",
+          "Run compression"
+        ],
+        "requiredKeys": [
+          "oob-run",
+          "oob-preview-details"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-confirm",
+          "oob-confirm-back",
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "confirmCancelled": true,
+        "runNotStarted": true
+      }
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "confirm",
+      "states": [
+        "oob-confirm"
+      ],
+      "description": "Preview is awaiting confirmation before running.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-run-success/768/confirm.png",
+      "tree": "oob-run-success/768/confirm.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1085,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 54407
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Confirm run",
+          "Back",
+          "Preview only — nothing has run yet."
+        ],
+        "requiredKeys": [
+          "oob-confirm",
+          "oob-confirm-back"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress"
+        ]
+      },
+      "assertions": {
+        "confirmPending": true
+      }
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "running",
+      "states": [
+        "oob-running"
+      ],
+      "description": "Confirmed compression RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-run-success/768/running.png",
+      "tree": "oob-run-success/768/running.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1109,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 54069
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run."
+        ],
+        "requiredKeys": [
+          "oob-progress",
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "runPending": true
+      }
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "success",
+      "states": [
+        "oob-success"
+      ],
+      "description": "Completed run result renders after the refresh settles.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-run-success/768/success.png",
+      "tree": "oob-run-success/768/success.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1115,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 53733
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Last out-of-band result",
+          "Completed",
+          "Context before",
+          "Context after",
+          "Token delta",
+          "Rounds",
+          "Chunks"
+        ],
+        "requiredKeys": [
+          "oob-result",
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress"
+        ]
+      },
+      "assertions": {
+        "stopped": "completed",
+        "resultVisible": true
+      }
+    },
+    {
+      "journey": "oob-run-error",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "running",
+      "states": [
+        "oob-running"
+      ],
+      "description": "Confirmed compression RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-run-error/768/running.png",
+      "tree": "oob-run-error/768/running.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1216,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 54068
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run."
+        ],
+        "requiredKeys": [
+          "oob-progress",
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "runPending": true
+      }
+    },
+    {
+      "journey": "oob-run-error",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "error",
+      "states": [
+        "oob-error"
+      ],
+      "description": "Run failure is rendered after the refresh settles.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-run-error/768/error.png",
+      "tree": "oob-run-error/768/error.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1222,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 54285
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "The out-of-band compression run failed. Check the refreshed snapshot before trying again; the panel will not retry.",
+          "Compress out of band"
+        ],
+        "requiredKeys": [
+          "oob-card"
+        ],
+        "forbiddenTexts": [
+          "Last out-of-band result"
+        ],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "failureKind": "run-failed",
+        "refreshedAfterFailure": true
+      }
+    },
+    {
+      "journey": "oob-outcome-unknown",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "running",
+      "states": [
+        "oob-running"
+      ],
+      "description": "Confirmed compression RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-outcome-unknown/768/running.png",
+      "tree": "oob-outcome-unknown/768/running.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1325,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 54069
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run."
+        ],
+        "requiredKeys": [
+          "oob-progress",
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "runPending": true
+      }
+    },
+    {
+      "journey": "oob-outcome-unknown",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "outcome-unknown",
+      "states": [
+        "oob-outcome-unknown"
+      ],
+      "description": "Transport failure renders the unknown-outcome state.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "oob-outcome-unknown/768/outcome-unknown.png",
+      "tree": "oob-outcome-unknown/768/outcome-unknown.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1331,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 56108
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Outcome unknown: the response was lost before it arrived. The run may still be active; check the session before trying again. The panel will not retry or resubmit.",
+          "Compress out of band"
+        ],
+        "requiredKeys": [
+          "oob-card"
+        ],
+        "forbiddenTexts": [
+          "Last out-of-band result"
+        ],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "failureKind": "unknown-outcome",
+        "refreshedAfterFailure": true
+      }
+    },
+    {
+      "journey": "all-time",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "closed",
+      "states": [
+        "all-time-closed",
+        "ready/connected"
+      ],
+      "description": "All-time stats collapsible is closed.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "all-time/768/closed.png",
+      "tree": "all-time/768/closed.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1379,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 51655
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "All-time DCP stats"
+        ],
+        "requiredKeys": [
+          "all-time",
+          "all-time-trigger"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "panel-loading",
+          "panel-message",
+          "empty-data"
+        ]
+      },
+      "assertions": {
+        "allTimeOpen": false,
+        "collapsed": true,
+        "triggerExpanded": false
+      }
+    },
+    {
+      "journey": "all-time",
+      "width": 768,
+      "requestedWidth": 768,
+      "viewportWidth": 768,
+      "step": "open",
+      "states": [
+        "all-time-open"
+      ],
+      "description": "All-time stats collapsible is open.",
+      "capture": "panel",
+      "viewport": [
+        768,
+        900
+      ],
+      "png": "all-time/768/open.png",
+      "tree": "all-time/768/open.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          450.81,
+          93,
+          309.19,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1402,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 310,
+        "height": 799,
+        "scale": 1,
+        "bytes": 53762
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            450.81,
+            93,
+            309.19,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "All-time DCP stats",
+          "Estimated tokens pruned",
+          "Tools pruned",
+          "Messages pruned",
+          "Sessions with recorded pruning"
+        ],
+        "requiredKeys": [
+          "all-time",
+          "all-time-trigger"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "allTimeOpen": true,
+        "expanded": true
+      }
+    },
+    {
+      "journey": "ready-connected",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "loading",
+      "states": [
+        "stats-loading"
+      ],
+      "description": "Status and snapshot RPCs are deferred while the panel loads.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "ready-connected/1128/loading.png",
+      "tree": "ready-connected/1128/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1448,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 8102
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "context-card"
+        ]
+      },
+      "assertions": {
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "ready-connected",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "ready",
+      "states": [
+        "ready/connected",
+        "manual-off",
+        "oob-off",
+        "all-time-closed"
+      ],
+      "description": "Status and snapshot settle into the ready panel.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "ready-connected/1128/ready.png",
+      "tree": "ready-connected/1128/ready.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1453,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65952
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP",
+          "DCP available",
+          "v4.0.0 · 8c2fff1",
+          "Context",
+          "~31,500 tokens · current estimate",
+          "This session"
+        ],
+        "requiredKeys": [
+          "context-card",
+          "session-stats-card"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": [
+          "panel-loading",
+          "empty-data"
+        ]
+      },
+      "assertions": {
+        "ready": true,
+        "manualOff": true,
+        "oobOff": true,
+        "allTimeClosed": true
+      }
+    },
+    {
+      "journey": "no-session",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "idle",
+      "states": [
+        "idle"
+      ],
+      "description": "Panel renders before any session is selected.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "no-session/1128/idle.png",
+      "tree": "no-session/1128/idle.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1513,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 9043
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP",
+          "Select a session to see DCP stats.",
+          "Refresh"
+        ],
+        "requiredKeys": [
+          "panel-message"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": [
+          "context-card",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "phase": "idle",
+        "refreshDisabled": true,
+        "noSessionRPC": true
+      }
+    },
+    {
+      "journey": "no-session",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "no-session",
+      "states": [
+        "no-session"
+      ],
+      "description": "Routing clears to no session.",
+      "capture": "viewport-absent",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "no-session/1128/no-session.png",
+      "tree": "no-session/1128/no-session.tree.json",
+      "panel": null,
+      "snap": {
+        "frame": 1516,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 1128,
+        "height": 900,
+        "scale": 1,
+        "bytes": 41238
+      },
+      "geometry": {
+        "ok": true,
+        "reason": "no panel expected",
+        "panel": null,
+        "failures": [],
+        "absent": true
+      },
+      "tokens": {
+        "requiredTexts": [
+          "New session"
+        ],
+        "requiredKeys": [
+          "home-page"
+        ],
+        "forbiddenTexts": [
+          "Select a session to see DCP stats.",
+          "OpenCode server is offline.",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "phase": "no-session",
+        "noPanelMounted": true
+      }
+    },
+    {
+      "journey": "no-agent",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "loading",
+      "states": [
+        "stats-loading",
+        "no-agent"
+      ],
+      "description": "Agentless session is still loading its status and snapshot.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "no-agent/1128/loading.png",
+      "tree": "no-agent/1128/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cb3df9ffeLb6BdNEQq5VU8F/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1558,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 17774
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cb3df9ffeLb6BdNEQq5VU8F/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "No agent selected for this session.",
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading",
+          "agent-warning"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "context-card"
+        ]
+      },
+      "assertions": {
+        "agentWarning": true,
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "no-agent",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "ready",
+      "states": [
+        "ready/connected",
+        "no-agent"
+      ],
+      "description": "Agentless session is ready with the missing-agent warning.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "no-agent/1128/ready.png",
+      "tree": "no-agent/1128/ready.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cb3df9ffeLb6BdNEQq5VU8F/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1563,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 72424
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cb3df9ffeLb6BdNEQq5VU8F/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cb3df9ffeLb6BdNEQq5VU8F:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "No agent selected for this session.",
+          "DCP available"
+        ],
+        "requiredKeys": [
+          "context-card",
+          "agent-warning"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "agentWarning": true,
+        "controlsDisabled": true,
+        "refreshEnabled": true
+      }
+    },
+    {
+      "journey": "chat-switch",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "before",
+      "states": [
+        "ready/connected"
+      ],
+      "description": "First chat is ready with its agent.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "chat-switch/1128/before.png",
+      "tree": "chat-switch/1128/before.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1592,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65952
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "No agent selected for this session."
+        ],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "ready": true
+      }
+    },
+    {
+      "journey": "chat-switch",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "action",
+      "states": [
+        "chat-switch",
+        "stats-loading"
+      ],
+      "description": "Switch routes to an agentless chat while its fresh refresh is pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "chat-switch/1128/action.png",
+      "tree": "chat-switch/1128/action.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65c8af6affe138bX2TTkIT73Z/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1638,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 17774
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65c8af6affe138bX2TTkIT73Z/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "No agent selected for this session.",
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading",
+          "agent-warning"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "context-card"
+        ]
+      },
+      "assertions": {
+        "chatSwitch": true,
+        "loading": true,
+        "agentWarning": true
+      }
+    },
+    {
+      "journey": "chat-switch",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "after",
+      "states": [
+        "chat-switch",
+        "ready/connected",
+        "no-agent"
+      ],
+      "description": "Second chat is ready without an agent.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "chat-switch/1128/after.png",
+      "tree": "chat-switch/1128/after.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65c8af6affe138bX2TTkIT73Z/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1644,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 72424
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65c8af6affe138bX2TTkIT73Z/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "No agent selected for this session.",
+          "DCP available"
+        ],
+        "requiredKeys": [
+          "context-card",
+          "agent-warning"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "chatSwitch": true,
+        "agentWarning": true,
+        "ready": true
+      }
+    },
+    {
+      "journey": "chat-switch",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "agent-appears",
+      "states": [
+        "chat-switch",
+        "ready/connected"
+      ],
+      "description": "Re-render recovers the route once the second chat gains an agent.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "chat-switch/1128/agent-appears.png",
+      "tree": "chat-switch/1128/agent-appears.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65c8af6affe138bX2TTkIT73Z/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1660,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65952
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65c8af6affe138bX2TTkIT73Z/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65c8af6affe138bX2TTkIT73Z:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "No agent selected for this session.",
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "agent-warning",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "chatSwitch": true,
+        "agentAppears": true,
+        "controlsEnabled": true
+      }
+    },
+    {
+      "journey": "disabled",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "loading",
+      "states": [
+        "stats-loading"
+      ],
+      "description": "Status RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "disabled/1128/loading.png",
+      "tree": "disabled/1128/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1696,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 8102
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "disabled",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "disabled",
+      "states": [
+        "disabled"
+      ],
+      "description": "Disabled status settles without a snapshot.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "disabled/1128/disabled.png",
+      "tree": "disabled/1128/disabled.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1699,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 12345
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Controls disabled",
+          "v4.0.0 · 8c2fff1",
+          "DCP controls are disabled.",
+          "Refresh"
+        ],
+        "requiredKeys": [
+          "panel-message"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": [
+          "context-card",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "phase": "disabled",
+        "snapshotSkipped": true,
+        "refreshEnabled": true
+      }
+    },
+    {
+      "journey": "connection-lost",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "connected",
+      "states": [
+        "ready/connected"
+      ],
+      "description": "Connected panel is ready.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "connection-lost/1128/connected.png",
+      "tree": "connection-lost/1128/connected.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1752,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65952
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "OpenCode server is offline."
+        ],
+        "forbiddenKeys": [
+          "panel-notice"
+        ]
+      },
+      "assertions": {
+        "connected": true
+      }
+    },
+    {
+      "journey": "connection-lost",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "offline",
+      "states": [
+        "connection-lost"
+      ],
+      "description": "Connection drops offline while retaining stale snapshot data.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "connection-lost/1128/offline.png",
+      "tree": "connection-lost/1128/offline.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1756,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 68985
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP unavailable",
+          "v4.0.0 · 8c2fff1",
+          "OpenCode server is offline.",
+          "Context"
+        ],
+        "requiredKeys": [
+          "panel-notice",
+          "context-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "connectionLost": true,
+        "staleDataRetained": true
+      }
+    },
+    {
+      "journey": "connection-lost",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "reconnecting",
+      "states": [
+        "connection-lost",
+        "stats-loading"
+      ],
+      "description": "Connection returns and the refresh RPCs are pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "connection-lost/1128/reconnecting.png",
+      "tree": "connection-lost/1128/reconnecting.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1788,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 8102
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "connectionLost": true,
+        "reconnecting": true,
+        "loading": true
+      }
+    },
+    {
+      "journey": "connection-lost",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "reconnected",
+      "states": [
+        "connection-lost",
+        "ready/connected"
+      ],
+      "description": "Refresh settles back into a fresh ready panel.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "connection-lost/1128/reconnected.png",
+      "tree": "connection-lost/1128/reconnected.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1794,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65952
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context",
+          "~31,500 tokens · current estimate"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "OpenCode server is offline.",
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "panel-notice",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "reconnected": true,
+        "ready": true
+      }
+    },
+    {
+      "journey": "status-error",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "loading",
+      "states": [
+        "stats-loading"
+      ],
+      "description": "Initial status RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "status-error/1128/loading.png",
+      "tree": "status-error/1128/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1844,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 8102
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "status-error",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "error",
+      "states": [
+        "status/error"
+      ],
+      "description": "Status RPC fails with a server error.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "status-error/1128/error.png",
+      "tree": "status-error/1128/error.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1848,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 11727
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP unavailable",
+          "DCP request failed (HTTP 500).",
+          "Refresh"
+        ],
+        "requiredKeys": [
+          "panel-message"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…",
+          "No DCP data for this session yet."
+        ],
+        "forbiddenKeys": [
+          "context-card",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "phase": "error",
+        "statusError": true,
+        "message": "DCP request failed (HTTP 500)."
+      }
+    },
+    {
+      "journey": "status-error",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "recovered",
+      "states": [
+        "status/error",
+        "ready/connected"
+      ],
+      "description": "Refresh succeeds and restores the ready panel.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "status-error/1128/recovered.png",
+      "tree": "status-error/1128/recovered.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1861,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65952
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "v4.0.0 · 8c2fff1",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "DCP request failed",
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "panel-message",
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "phase": "ready",
+        "recovered": true
+      }
+    },
+    {
+      "journey": "refresh",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "before",
+      "states": [
+        "ready/connected"
+      ],
+      "description": "Ready panel before Refresh is pressed.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "refresh/1128/before.png",
+      "tree": "refresh/1128/before.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1908,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65952
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "ready": true
+      }
+    },
+    {
+      "journey": "refresh",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "loading",
+      "states": [
+        "refresh",
+        "stats-loading"
+      ],
+      "description": "Refresh status RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "refresh/1128/loading.png",
+      "tree": "refresh/1128/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1931,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65755
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Refreshing DCP stats…",
+          "Compress out of band",
+          "Preview"
+        ],
+        "requiredKeys": [
+          "oob-card",
+          "oob-preview"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "refresh": true,
+        "loadingVisible": true,
+        "refreshDisabled": true
+      }
+    },
+    {
+      "journey": "refresh",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "after",
+      "states": [
+        "refresh",
+        "ready/connected"
+      ],
+      "description": "Refresh settles with the new snapshot.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "refresh/1128/after.png",
+      "tree": "refresh/1128/after.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1939,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65952
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "Context",
+          "~31,500 tokens · current estimate"
+        ],
+        "requiredKeys": [
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "Refreshing DCP stats…",
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "refresh": true,
+        "completed": true
+      }
+    },
+    {
+      "journey": "stats-empty",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "loading",
+      "states": [
+        "stats-loading"
+      ],
+      "description": "Status RPC is pending for an empty stats session.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "stats-empty/1128/loading.png",
+      "tree": "stats-empty/1128/loading.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1988,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 8102
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Loading DCP stats…"
+        ],
+        "requiredKeys": [
+          "panel-loading"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "phase": "loading"
+      }
+    },
+    {
+      "journey": "stats-empty",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "empty",
+      "states": [
+        "stats-empty"
+      ],
+      "description": "Empty snapshot renders the empty-data message.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "stats-empty/1128/empty.png",
+      "tree": "stats-empty/1128/empty.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 1995,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 57404
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "DCP available",
+          "No DCP data for this session yet.",
+          "~0 tokens · current estimate"
+        ],
+        "requiredKeys": [
+          "empty-data",
+          "context-card"
+        ],
+        "forbiddenTexts": [
+          "Loading DCP stats…"
+        ],
+        "forbiddenKeys": [
+          "panel-loading"
+        ]
+      },
+      "assertions": {
+        "emptySnapshot": true,
+        "zeroTotals": true
+      }
+    },
+    {
+      "journey": "manual-mode",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "off",
+      "states": [
+        "manual-off",
+        "ready/connected"
+      ],
+      "description": "Manual mode starts off.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "manual-mode/1128/off.png",
+      "tree": "manual-mode/1128/off.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2047,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65952
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Manual mode",
+          "Off",
+          "Pauses automatic compression nudges for this session. Other automatic pruning may still run."
+        ],
+        "requiredKeys": [
+          "manual-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "manualState": "Off",
+        "pending": false
+      }
+    },
+    {
+      "journey": "manual-mode",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "saving",
+      "states": [
+        "manual-off",
+        "manual-pending"
+      ],
+      "description": "Manual RPC is pending with the switch disabled.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "manual-mode/1128/saving.png",
+      "tree": "manual-mode/1128/saving.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2069,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 64123
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Manual mode",
+          "Off",
+          "Saving…"
+        ],
+        "requiredKeys": [
+          "manual-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "manualState": "Off",
+        "pending": true,
+        "manualRpcPending": true
+      }
+    },
+    {
+      "journey": "manual-mode",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "verifying",
+      "states": [
+        "manual-pending"
+      ],
+      "description": "Manual RPC succeeded and the verification snapshot is pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "manual-mode/1128/verifying.png",
+      "tree": "manual-mode/1128/verifying.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2074,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 64123
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Manual mode",
+          "Off",
+          "Saving…"
+        ],
+        "requiredKeys": [
+          "manual-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "manualState": "Off",
+        "pending": true,
+        "verifyingSnapshot": true
+      }
+    },
+    {
+      "journey": "manual-mode",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "on",
+      "states": [
+        "manual-on",
+        "ready/connected"
+      ],
+      "description": "Verification snapshot reports manual mode on.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "manual-mode/1128/on.png",
+      "tree": "manual-mode/1128/on.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2080,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 66152
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Manual mode",
+          "On",
+          "Pauses automatic compression nudges for this session. Other automatic pruning may still run."
+        ],
+        "requiredKeys": [
+          "manual-card"
+        ],
+        "forbiddenTexts": [
+          "Saving…"
+        ],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "manualState": "On",
+        "pending": false
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "off",
+      "states": [
+        "oob-off",
+        "ready/connected"
+      ],
+      "description": "Out-of-band card is idle and enabled.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-preview-cancel/1128/off.png",
+      "tree": "oob-preview-cancel/1128/off.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2133,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 66040
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Compress out of band",
+          "Preview",
+          "Run compression"
+        ],
+        "requiredKeys": [
+          "oob-card",
+          "oob-preview",
+          "oob-run"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "oobOff": true,
+        "previewEnabled": true,
+        "runDisabled": true
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "preview-pending",
+      "states": [
+        "oob-preview"
+      ],
+      "description": "Dry-run preview RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-preview-cancel/1128/preview-pending.png",
+      "tree": "oob-preview-cancel/1128/preview-pending.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2155,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 65609
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Resolving the compression plan…",
+          "Compress out of band"
+        ],
+        "requiredKeys": [
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-preview-details"
+        ]
+      },
+      "assertions": {
+        "previewPending": true
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "preview",
+      "states": [
+        "oob-preview"
+      ],
+      "description": "Dry-run plan is rendered without running compression.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-preview-cancel/1128/preview.png",
+      "tree": "oob-preview-cancel/1128/preview.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2160,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 69959
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Preview only — nothing has run yet.",
+          "Resolved instruction:",
+          "Timeout:",
+          "Projected context before:"
+        ],
+        "requiredKeys": [
+          "oob-preview-details",
+          "oob-run"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "previewResolved": true
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "confirm",
+      "states": [
+        "oob-confirm"
+      ],
+      "description": "Run action asks for explicit confirmation.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-preview-cancel/1128/confirm.png",
+      "tree": "oob-preview-cancel/1128/confirm.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2185,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 69976
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Confirm run",
+          "Back",
+          "Preview only — nothing has run yet."
+        ],
+        "requiredKeys": [
+          "oob-confirm",
+          "oob-confirm-back"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "confirmPending": true
+      }
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "cancel",
+      "states": [
+        "oob-cancel"
+      ],
+      "description": "Back cancels confirmation without sending a run RPC.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-preview-cancel/1128/cancel.png",
+      "tree": "oob-preview-cancel/1128/cancel.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2210,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 69885
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Preview only — nothing has run yet.",
+          "Run compression"
+        ],
+        "requiredKeys": [
+          "oob-run",
+          "oob-preview-details"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-confirm",
+          "oob-confirm-back",
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "confirmCancelled": true,
+        "runNotStarted": true
+      }
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "confirm",
+      "states": [
+        "oob-confirm"
+      ],
+      "description": "Preview is awaiting confirmation before running.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-run-success/1128/confirm.png",
+      "tree": "oob-run-success/1128/confirm.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2291,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 69982
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Confirm run",
+          "Back",
+          "Preview only — nothing has run yet."
+        ],
+        "requiredKeys": [
+          "oob-confirm",
+          "oob-confirm-back"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress"
+        ]
+      },
+      "assertions": {
+        "confirmPending": true
+      }
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "running",
+      "states": [
+        "oob-running"
+      ],
+      "description": "Confirmed compression RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-run-success/1128/running.png",
+      "tree": "oob-run-success/1128/running.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2314,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 68937
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run."
+        ],
+        "requiredKeys": [
+          "oob-progress",
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "runPending": true
+      }
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "success",
+      "states": [
+        "oob-success"
+      ],
+      "description": "Completed run result renders after the refresh settles.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-run-success/1128/success.png",
+      "tree": "oob-run-success/1128/success.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2320,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 69673
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Last out-of-band result",
+          "Completed",
+          "Context before",
+          "Context after",
+          "Token delta",
+          "Rounds",
+          "Chunks"
+        ],
+        "requiredKeys": [
+          "oob-result",
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-progress"
+        ]
+      },
+      "assertions": {
+        "stopped": "completed",
+        "resultVisible": true
+      }
+    },
+    {
+      "journey": "oob-run-error",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "running",
+      "states": [
+        "oob-running"
+      ],
+      "description": "Confirmed compression RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-run-error/1128/running.png",
+      "tree": "oob-run-error/1128/running.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2419,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 68945
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run."
+        ],
+        "requiredKeys": [
+          "oob-progress",
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "runPending": true
+      }
+    },
+    {
+      "journey": "oob-run-error",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "error",
+      "states": [
+        "oob-error"
+      ],
+      "description": "Run failure is rendered after the refresh settles.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-run-error/1128/error.png",
+      "tree": "oob-run-error/1128/error.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2425,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 68178
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "The out-of-band compression run failed. Check the refreshed snapshot before trying again; the panel will not retry.",
+          "Compress out of band"
+        ],
+        "requiredKeys": [
+          "oob-card"
+        ],
+        "forbiddenTexts": [
+          "Last out-of-band result"
+        ],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "failureKind": "run-failed",
+        "refreshedAfterFailure": true
+      }
+    },
+    {
+      "journey": "oob-outcome-unknown",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "running",
+      "states": [
+        "oob-running"
+      ],
+      "description": "Confirmed compression RPC is pending.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-outcome-unknown/1128/running.png",
+      "tree": "oob-outcome-unknown/1128/running.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2524,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 68938
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Compression is running. No phase or round detail is streamed, and this panel cannot cancel the run."
+        ],
+        "requiredKeys": [
+          "oob-progress",
+          "oob-card"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "runPending": true
+      }
+    },
+    {
+      "journey": "oob-outcome-unknown",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "outcome-unknown",
+      "states": [
+        "oob-outcome-unknown"
+      ],
+      "description": "Transport failure renders the unknown-outcome state.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "oob-outcome-unknown/1128/outcome-unknown.png",
+      "tree": "oob-outcome-unknown/1128/outcome-unknown.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2530,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 70228
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "Outcome unknown: the response was lost before it arrived. The run may still be active; check the session before trying again. The panel will not retry or resubmit.",
+          "Compress out of band"
+        ],
+        "requiredKeys": [
+          "oob-card"
+        ],
+        "forbiddenTexts": [
+          "Last out-of-band result"
+        ],
+        "forbiddenKeys": [
+          "oob-progress",
+          "oob-result"
+        ]
+      },
+      "assertions": {
+        "failureKind": "unknown-outcome",
+        "refreshedAfterFailure": true
+      }
+    },
+    {
+      "journey": "all-time",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "closed",
+      "states": [
+        "all-time-closed",
+        "ready/connected"
+      ],
+      "description": "All-time stats collapsible is closed.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "all-time/1128/closed.png",
+      "tree": "all-time/1128/closed.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2583,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 64426
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "All-time DCP stats"
+        ],
+        "requiredKeys": [
+          "all-time",
+          "all-time-trigger"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": [
+          "panel-loading",
+          "panel-message",
+          "empty-data"
+        ]
+      },
+      "assertions": {
+        "allTimeOpen": false,
+        "collapsed": true,
+        "triggerExpanded": false
+      }
+    },
+    {
+      "journey": "all-time",
+      "width": 1128,
+      "requestedWidth": 1128,
+      "viewportWidth": 1128,
+      "step": "open",
+      "states": [
+        "all-time-open"
+      ],
+      "description": "All-time stats collapsible is open.",
+      "capture": "panel",
+      "viewport": [
+        1128,
+        900
+      ],
+      "png": "all-time/1128/open.png",
+      "tree": "all-time/1128/open.tree.json",
+      "panel": {
+        "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+        "rect": [
+          466,
+          93,
+          654,
+          799
+        ]
+      },
+      "snap": {
+        "frame": 2605,
+        "window": "window-d65cc1e61ffee1WHyJWWx7ghh3",
+        "width": 654,
+        "height": 799,
+        "scale": 1,
+        "bytes": 67379
+      },
+      "geometry": {
+        "ok": true,
+        "reason": null,
+        "panel": {
+          "key": "js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "path": "zoom/#0/zoomed/window-column/window-body/window-main/window/side-region-wrap/side-region/side-region-clip/side-column-area/side-column/side-panel/side-body-clip/side-body-ses_d65cc1761ffeMz6R3GNOPrvhBD/side-body/pane-side/pane-panel-side/panel-dcp:main/plugin-dcp-main/panel-body/js:dcp:panel:main:ses_d65cc1761ffeMz6R3GNOPrvhBD:",
+          "rect": [
+            466,
+            93,
+            654,
+            799
+          ]
+        },
+        "failures": []
+      },
+      "tokens": {
+        "requiredTexts": [
+          "All-time DCP stats",
+          "Estimated tokens pruned",
+          "Tools pruned",
+          "Messages pruned",
+          "Sessions with recorded pruning"
+        ],
+        "requiredKeys": [
+          "all-time",
+          "all-time-trigger"
+        ],
+        "forbiddenTexts": [],
+        "forbiddenKeys": []
+      },
+      "assertions": {
+        "allTimeOpen": true,
+        "expanded": true
+      }
+    }
+  ]
+}

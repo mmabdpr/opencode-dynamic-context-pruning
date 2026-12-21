@@ -1,0 +1,6 @@
+
+> @mmabdpr/opencode-dcp@4.0.0 verify:package
+> node scripts/verify-package.mjs
+
+package verification passed for @mmabdpr/opencode-dcp@4.0.0
+tarball entries: 30

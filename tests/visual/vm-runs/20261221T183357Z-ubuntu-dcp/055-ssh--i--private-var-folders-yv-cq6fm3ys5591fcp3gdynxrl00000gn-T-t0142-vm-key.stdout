@@ -1,0 +1,25 @@
+[dcp-e2e] connected to rune-inspect v2 (window-d65eafee7ffe5dFOlOJTeZzP9O)
+[dcp-e2e] sessions primary=ses_d65eaf8e1ffexVhsWN6Ba7tu8z agentless=ses_d65ea9af8fferUOpdmhK2X1qrd agentAppears=ses_d65ea901effekUAkVXF5TvPdle
+[dcp-e2e] ready-connected 768 loading: ready-connected/768/loading.png
+[dcp-e2e] ready-connected 768 ready: ready-connected/768/ready.png
+[dcp-e2e] killed managed Desktop service pid(s) 19290
+[dcp-e2e] no-session 768 idle: no-session/768/idle.png
+[dcp-e2e] no-session 768 no-session: no-session/768/no-session.png (viewport absence)
+[dcp-e2e] no-agent 768 loading: no-agent/768/loading.png
+[dcp-e2e] no-agent 768 ready: no-agent/768/ready.png
+[dcp-e2e] chat-switch 768 before: chat-switch/768/before.png
+[dcp-e2e] chat-switch 768 action: chat-switch/768/action.png
+[dcp-e2e] chat-switch 768 after: chat-switch/768/after.png
+[dcp-e2e] chat-switch 768 agent-appears: chat-switch/768/agent-appears.png
+[dcp-e2e] disabled 768 loading: disabled/768/loading.png
+[dcp-e2e] disabled 768 disabled: disabled/768/disabled.png
+[dcp-e2e] connection-lost 768 connected: connection-lost/768/connected.png
+[dcp-e2e] killed managed Desktop service pid(s) 19588
+[dcp-e2e] connection-lost 768 offline: connection-lost/768/offline.png
+[dcp-e2e] connection-lost 768 reconnecting: connection-lost/768/reconnecting.png
+[dcp-e2e] connection-lost 768 reconnected: connection-lost/768/reconnected.png
+[dcp-e2e] status-error 768 loading: status-error/768/loading.png
+[dcp-e2e] status-error 768 error: status-error/768/error.png
+[dcp-e2e] status-error 768 recovered: status-error/768/recovered.png
+[dcp-e2e] refresh 768 before: refresh/768/before.png
+RUN_RC=1

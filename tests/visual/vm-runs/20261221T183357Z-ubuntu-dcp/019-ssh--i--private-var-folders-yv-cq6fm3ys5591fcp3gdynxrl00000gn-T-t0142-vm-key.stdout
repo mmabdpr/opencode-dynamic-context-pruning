@@ -1,0 +1,2 @@
+5197 bash -c pkill -f "[o]pencode-cli serve --service" 2>/dev/null || true; sleep 0.5; pgrep -af "[o]pencode|rune" || true; rm -rf /tmp/dcp-e2e-home-* /tmp/dcp-e2e-fixture-* /tmp/dcp-e2e-[0-9]*; echo cleaned
+cleaned

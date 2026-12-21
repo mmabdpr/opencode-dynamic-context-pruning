@@ -1,0 +1,54 @@
+ubuntu-26-04
+uid=1000(parallels) gid=1000(parallels) groups=1000(parallels),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),100(users),101(lxd)
+Linux ubuntu-26-04 7.0.0-29-generic #29-Ubuntu SMP PREEMPT_DYNAMIC Sat Jul 18 01:12:25 UTC 2026 aarch64 GNU/Linux
+total 60880
+drwxr-xr-x 29 parallels parallels     4096 Dec 21 11:21 .
+drwxr-xr-x  3 root      root          4096 Aug 12 07:59 ..
+-rwxr-xr-x  1 parallels parallels      163 Dec 21 09:53 ._.
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._.c8rc.json
+-rwxr-xr-x  1 parallels parallels      163 Dec 19 03:04 ._.github
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._.gitignore
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._.npmignore
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._.prettierignore
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._.prettierrc
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._.repomixignore
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._CHANGELOG.md
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._CONTRIBUTING.md
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._LICENSE
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._README.md
+-rwxr-xr-x  1 parallels parallels      163 Dec 19 03:04 ._assets
+-rwxr-xr-x  1 parallels parallels      163 Dec 19 03:04 ._cli
+-rwxr-xr-x  1 parallels parallels      163 Dec 21 09:54 ._coverage
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._dcp.schema.json
+-rwxr-xr-x  1 parallels parallels      163 Dec 19 03:04 ._docs
+-rwxr-xr-x  1 parallels parallels      163 Dec 19 03:04 ._gui
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._index.ts
+-rwxr-xr-x  1 parallels parallels      163 Dec 19 03:04 ._lib
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._package-lock.json
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._package.json
+-rwxr-xr-x  1 parallels parallels      163 Dec 19 03:04 ._scripts
+-rwxr-xr-x  1 parallels parallels      163 Dec 19 03:04 ._tests
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._tsconfig.json
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._tsconfig.test.json
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._tsup.config.ts
+-rw-r--r--  1 parallels parallels      163 Dec 19 03:04 ._tui.tsx
+-rw-r--r--  1 parallels parallels      220 Feb 13  2026 .bash_logout
+-rw-r--r--  1 parallels parallels     3771 Feb 13  2026 .bashrc
+drwx------ 13 parallels parallels     4096 Dec 21 09:46 .cache
+drwx------ 11 parallels parallels     4096 Dec 19 03:26 .config
+drwx------  2 parallels parallels     4096 Dec 19 03:26 .gnupg
+drwx------  4 parallels parallels     4096 Dec 19 03:24 .local
+drwxrwx---  4 parallels parallels     4096 Dec 21 09:45 .npm
+drwxr-xr-x  2 parallels parallels     4096 Dec 19 03:25 .parallels
+-rw-r--r--  1 parallels parallels        6 Aug 12 08:03 .prlctl_version
+total 36
+drwxr-xr-x 2 parallels parallels  4096 Dec 21 11:20 .
+drwxr-xr-x 6 parallels parallels 12288 Dec 21 11:20 ..
+-rw-r--r-- 1 parallels parallels   163 Dec 19 03:04 ._.gitignore
+-rw-r--r-- 1 parallels parallels   163 Dec 21 11:12 ._README.md
+-rw-r--r-- 1 parallels parallels    11 Dec 19 03:04 .gitignore
+-rw-r--r-- 1 parallels parallels  5672 Dec 21 11:12 README.md
+-rwxr-xr-x 1 parallels parallels 197767992 Dec 18 05:59 /home/parallels/opencode-app-run5/squashfs-root/usr/bin/opencode
+/usr/bin/node
+v22.22.1
+/usr/bin/Xvfb

@@ -1,0 +1,63 @@
+   4261       1    4259 S    Xvfb :99 -screen 0 1920x1200x24 -nolisten tcp -ac
+   4461       1    4461 Ssl  /tmp/dcp-e2e-home-4308/.local/share/rune-opencode.stable/cli/2.6.4-arm64-a1cff60557f9/opencode-cli serve --service
+===
+/tmp/dcp-e2e-home-4628
+/tmp/dcp-e2e-home-4308
+===
+HOME=/tmp/dcp-e2e-home-4628
+      at U (/$bunfs/root/chunk-tsdem19v.js:2:16726)
+      at applyHandlers (node:events:64:20)
+      at emitError (node:events:44:27)
+      at emitListenErrorNextTick (node:_http_server:166:12)
+      at processTicksAndRejections (native:7:39) {
+    [cause]: Error: Failed to start server. Is port 49374 in use?
+        at serve (unknown)
+        at <anonymous> (node:_http_server:438:35)
+        at <anonymous> (node:_http_server:410:33)
+        at <anonymous> (/$bunfs/root/chunk-tsdem19v.js:2:16764)
+  }
+}
+opencode-rune: starting local OpenCode background service (pid 5022)
+opencode-rune: retrying local OpenCode background service start (attempt #2, pid 5047)
+opencode-rune: background service contender (pid 5022) failed: Server process exited with code 1
+Error: Managed service port 49374 on 127.0.0.1 is already in use by PID 4461 (/tmp/dcp-e2e-home-4308/.local/share/rune-opencode.stable/cli/2.6.4-arm64-a1cff60557f9/opencode-cli serve --service). Configure another port with `opencode service set port <port>` and start the service again.
+    at <anonymous> (/$bunfs/root/chunk-fg5yvwfd.js:3:9418) {
+  [cause]: ServeError: 
+      at U (/$bunfs/root/chunk-tsdem19v.js:2:16726)
+      at applyHandlers (node:events:64:20)
+      at emitError (node:events:44:27)
+      at emitListenErrorNextTick (node:_http_server:166:12)
+      at processTicksAndRejections (native:7:39) {
+    [cause]: Error: Failed to start server. Is port 49374 in use?
+        at serve (unknown)
+        at <anonymous> (node:_http_server:438:35)
+        at <anonymous> (node:_http_server:410:33)
+        at <anonymous> (/$bunfs/root/chunk-tsdem19v.js:2:16764)
+  }
+}
+HOME=/tmp/dcp-e2e-home-4308
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)
+plugins: browser sleeps again (recorded at boot)
+plugins: btw sleeps again (recorded at boot)
+plugins: context sleeps again (recorded at boot)
+plugins: debug sleeps again (recorded at boot)
+plugins: details sleeps again (recorded at boot)
+plugins: file sleeps again (recorded at boot)
+plugins: goal sleeps again (recorded at boot)
+plugins: media sleeps again (recorded at boot)
+plugins: microsoft-office sleeps again (recorded at boot)
+plugins: pairing sleeps again (recorded at boot)
+plugins: review sleeps again (recorded at boot)
+plugins: rune-ui sleeps again (recorded at boot)
+plugins: sources sleeps again (recorded at boot)
+plugins: ssh sleeps again (recorded at boot)
+plugins: terminal sleeps again (recorded at boot)
+plugins: updater sleeps again (recorded at boot)
+plugins: usage sleeps again (recorded at boot)
+plugins: sidecar GUI plugin sync failed: GET /api/plugin?location%5Bdirectory%5D=%2Ftmp%2Fdcp-e2e-home-4308: connection failed: Connection refused (os error 111)
+opencode-rune: starting local OpenCode background service (pid 4461)
+plugins: sidecar GUI plugin sync failed: GET /api/plugin?location%5Bdirectory%5D=%2Ftmp%2Fdcp-e2e-home-4308: connection failed: Connection refused (os error 111)
+net-trust: read 122 roots from the system store in 142213 us (126 total unique roots)
+browser engine: downloading 158.0.7.67 in the background
+browser engine: needs 531 MB, 1499 MB free
+browser engine: the background download stops for this run

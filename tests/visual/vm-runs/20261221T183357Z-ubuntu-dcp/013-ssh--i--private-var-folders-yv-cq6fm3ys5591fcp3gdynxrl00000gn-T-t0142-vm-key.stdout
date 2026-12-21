@@ -1,0 +1,1 @@
+4200 bash -c if ! pgrep -f "[X]vfb :99" >/dev/null; then nohup Xvfb :99 -screen 0 1920x1200x24 -nolisten tcp -ac >/tmp/t0142-xvfb.log 2>&1 & sleep 1.5; fi; pgrep -af "[X]vfb :99"; DISPLAY=:99 xdpyinfo >/dev/null && echo display-ready

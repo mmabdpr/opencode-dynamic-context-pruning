@@ -1,0 +1,18 @@
+total 16
+drwxr-xr-x 4 parallels parallels 4096 Dec 21 11:21 .
+drwxr-xr-x 3 parallels parallels 4096 Dec 21 11:21 ..
+drwxr-xr-x 2 parallels parallels 4096 Dec 21 11:21 bin
+drwxr-xr-x 6 parallels parallels 4096 Dec 21 11:21 share
+total 24
+drwxr-xr-x 6 parallels parallels 4096 Dec 21 11:21 .
+drwxr-xr-x 4 parallels parallels 4096 Dec 21 11:21 ..
+drwxr-xr-x 2 parallels parallels 4096 Dec 21 11:21 applications
+drwxr-xr-x 3 parallels parallels 4096 Dec 21 11:21 doc
+drwxr-xr-x 3 parallels parallels 4096 Dec 21 11:21 icons
+drwxr-xr-x 2 parallels parallels 4096 Dec 21 11:21 opencode
+/home/parallels/opencode-app-run5/squashfs-root/usr/share/applications/ai.opencode.desktop.desktop
+/home/parallels/opencode-app-run5/squashfs-root/usr/share/applications/opencode-desktop.desktop
+/home/parallels/opencode-app-run5/squashfs-root/usr/share/opencode/apparmor-profile
+/home/parallels/opencode-app-run5/squashfs-root/usr/share/opencode/opencode-cli.version
+/home/parallels/opencode-app-run5/squashfs-root/usr/share/opencode/opencode-cli
+/home/parallels/opencode-app-run5/squashfs-root/usr/bin/opencode
