@@ -114,6 +114,37 @@ against the submitted head. The generated `artifacts/` directory is ignored by
 git; each reviewed run is retained by force-adding the reviewed head directory
 to the task commit so garbage collection cannot erase the R-0013 evidence.
 
+## Layer A canonical journey matrix (supporting only)
+
+`tests/visual/matrix.ts` is the sole canonical journey/state matrix for the
+Desktop GUI: ready/connected, no-session, no-agent, chat-switch, disabled,
+connection-lost, status/error, stats loading/empty, manual on/off, out-of-band
+off/preview/confirm/running/success/error/outcome-unknown/cancel, refresh, and
+all-time open/closed at 320, 480, 768, and 1128 logical pixels.
+
+`tests/layer-a-matrix.test.ts` drives real `gui/init.ts`, controller, and
+renderer wiring through an injected `LayerAHost` (`tests/visual/layer-a/host.ts`)
+with a fixed clock and deferred fake RPCs. Each step captures the full view and
+tree at `tests/visual/artifacts/<head>/layer-a-matrix/<journey>/<width>/<step>.{
+view,tree}.json` and records geometry, semantic-token, skip, and SHA-256 checks
+in `manifest.json` (explicit `layer: "A"`, `satisfiesVisualGate: false`,
+`supportingOnly: true`, `evidenceScope: "supporting-only"`).
+
+These deterministic in-process captures are supporting-only and are **not**
+R-0013/R-0014 evidence: they do not replace real-host VM screenshots, visual
+review, or the head-scoped review gate. No PNG or screenshot is fabricated.
+The canonical gate derives the head from the current checkout and runs in PR
+Checks:
+
+```sh
+npm run test:visual:layer-a
+npm run validate:visual:layer-a
+```
+
+The generated `artifacts/` directory is ignored by git. The canonical output is
+isolated under `layer-a-matrix/` because legacy journey tests may write partial
+`layer-a/` artifact directories.
+
 ## Geometry checks
 
 Every captured step is rejected when:
