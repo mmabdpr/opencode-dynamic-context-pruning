@@ -4,8 +4,12 @@ import { readFileSync } from "node:fs"
 import path from "node:path"
 import ts from "typescript"
 import {
+    assertAgentlessRefreshIdleState,
+    assertAgentlessRefreshState,
     assertVisibleRefreshState,
+    agentlessRefreshState,
     isAgentlessRefreshIdle,
+    isAgentlessRefreshLoading,
     isRefreshComplete,
     isRefreshLoading,
     isVisibleRefreshLoading,
@@ -935,9 +939,15 @@ test("visual harness captures the visible Refresh loading state before scrolling
     )
 })
 
-test("agentless refresh wait requires the warning, enabled Refresh, and no loading indicator", () => {
+test("agentless refresh states require a visible warning and the real Refresh transition", () => {
     const agentlessTree = (
-        options: { warning?: boolean; loading?: boolean; refreshDisabled?: boolean } = {},
+        options: {
+            warning?: boolean
+            loading?: boolean
+            refreshDisabled?: boolean
+            warningRect?: [number, number, number, number]
+            refreshRect?: [number, number, number, number]
+        } = {},
     ) => {
         const elements: HarnessElement[] = [
             {
@@ -956,7 +966,7 @@ test("agentless refresh wait requires the warning, enabled Refresh, and no loadi
                 label: "Refresh",
                 text: "Refresh",
                 disabled: options.refreshDisabled ?? false,
-                rect: [350, 115, 80, 24],
+                rect: options.refreshRect ?? [350, 115, 80, 24],
             },
         ]
         if (options.warning ?? true) {
@@ -967,7 +977,7 @@ test("agentless refresh wait requires the warning, enabled Refresh, and no loadi
                 label: null,
                 text: "No agent selected for this session.",
                 disabled: false,
-                rect: [120, 130, 200, 60],
+                rect: options.warningRect ?? [120, 130, 200, 60],
             })
         }
         if (options.loading) {
@@ -993,9 +1003,93 @@ test("agentless refresh wait requires the warning, enabled Refresh, and no loadi
     )
     assert.equal(isAgentlessRefreshIdle(agentlessTree(), "ses_other"), false)
 
+    assert.equal(
+        isAgentlessRefreshLoading(agentlessTree({ refreshDisabled: true }), REFRESH_SESSION),
+        true,
+    )
+    assert.equal(isAgentlessRefreshLoading(agentlessTree(), REFRESH_SESSION), false)
+    assert.equal(
+        isAgentlessRefreshLoading(
+            agentlessTree({ warning: false, refreshDisabled: true }),
+            REFRESH_SESSION,
+        ),
+        false,
+    )
+    assert.equal(
+        agentlessRefreshState(agentlessTree({ refreshDisabled: true }), REFRESH_SESSION)
+            .refreshDisabled,
+        true,
+    )
+    assert.deepEqual(
+        assertAgentlessRefreshState(agentlessTree({ refreshDisabled: true }), REFRESH_SESSION),
+        { agentWarningVisible: true, refreshDisabled: true },
+    )
+    assert.deepEqual(assertAgentlessRefreshIdleState(agentlessTree(), REFRESH_SESSION), {
+        agentWarningVisible: true,
+        refreshEnabled: true,
+    })
+    assert.throws(
+        () => assertAgentlessRefreshState(agentlessTree(), REFRESH_SESSION),
+        /Refresh button must be disabled/,
+    )
+    assert.throws(
+        () =>
+            assertAgentlessRefreshState(
+                agentlessTree({ refreshDisabled: true, warning: false }),
+                REFRESH_SESSION,
+            ),
+        /no missing-agent warning/,
+    )
+    assert.throws(
+        () =>
+            assertAgentlessRefreshState(
+                agentlessTree({
+                    refreshDisabled: true,
+                    warningRect: [120, 390, 200, 60],
+                }),
+                REFRESH_SESSION,
+            ),
+        /warning is clipped outside the panel/,
+    )
+    assert.throws(
+        () =>
+            assertAgentlessRefreshState(
+                agentlessTree({
+                    refreshDisabled: true,
+                    refreshRect: [600, 115, 80, 24],
+                }),
+                REFRESH_SESSION,
+            ),
+        /Refresh button is clipped outside the panel/,
+    )
+    assert.throws(
+        () =>
+            assertAgentlessRefreshIdleState(
+                agentlessTree({ refreshDisabled: true }),
+                REFRESH_SESSION,
+            ),
+        /Refresh must be enabled/,
+    )
+    assert.throws(
+        () => assertAgentlessRefreshIdleState(agentlessTree({ loading: true }), REFRESH_SESSION),
+        /still shows the refresh loading indicator/,
+    )
+
     const source = read("scripts/visual/desktop-dcp.e2e.mjs")
     assert.match(source, /isAgentlessRefreshIdle\(tree,\s*agentless\.id\)/)
-    assert.doesNotMatch(source, /isRefreshLoading\(tree,\s*agentless\.id\)/)
+    assert.match(source, /isAgentlessRefreshLoading\(tree,\s*agentless\.id\)/)
+    assert.match(
+        source,
+        /click\(inspector,\s*warnedCapture\.tree\.elements,\s*\{\s*text:\s*"Refresh"\s*\}\)[\s\S]*?isAgentlessRefreshLoading\(tree,\s*agentless\.id\)[\s\S]*?"refresh-loading"[\s\S]*?assertAgentlessRefreshState\(tree,\s*agentless\.id\)[\s\S]*?isAgentlessRefreshIdle\(tree,\s*agentless\.id\)[\s\S]*?"refocus"[\s\S]*?assertAgentlessRefreshIdleState\(tree,\s*agentless\.id\)/,
+    )
+    assert.match(
+        source,
+        /readFileSync\(loadingCapture\.png\)\.equals\(readFileSync\(warnedCapture\.png\)\)/,
+    )
+    assert.match(
+        source,
+        /readFileSync\(loadingCapture\.png\)\.equals\(readFileSync\(refocusCapture\.png\)\)/,
+    )
 })
 
 test("visual harness README pins the assigned Ubuntu VM and rules out QEMU and host captures", () => {
@@ -1008,6 +1102,8 @@ test("visual harness README pins the assigned Ubuntu VM and rules out QEMU and h
         "historical `e0ca142`",
         "tests/visual/artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/",
         "Refreshing DCP stats…",
+        "remains present in the tree",
+        "visibly captured in that extra `oob-banner` frame",
     ]) {
         assert.ok(readme.includes(expected), `tests/visual/README.md missing ${expected}`)
     }

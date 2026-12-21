@@ -418,13 +418,77 @@ export function isRefreshComplete(tree, sessionID) {
 }
 
 export function isAgentlessRefreshIdle(tree, sessionID) {
+    const state = agentlessRefreshState(tree, sessionID)
+    if (!state.panel || !state.warning || !state.refresh || state.refreshDisabled) return false
+    const elements = tree?.elements ?? []
+    return !findInPanel(elements, state.panel, { text: REFRESH_LOADING_TEXT })
+}
+
+export function agentlessRefreshState(tree, sessionID) {
     const elements = tree?.elements ?? []
     const panel = panelForSession(elements, tree?.viewport, sessionID)
-    if (!panel) return false
-    const warning = findInPanel(elements, panel, { key: "agent-warning" })
-    const indicator = findInPanel(elements, panel, { text: REFRESH_LOADING_TEXT })
-    const refresh = findInPanel(elements, panel, { role: "button", label: "Refresh" })
-    return Boolean(warning && refresh && refresh.disabled !== true && !indicator)
+    if (!panel) {
+        return {
+            panel: null,
+            warning: null,
+            warningVisible: false,
+            refresh: null,
+            refreshVisible: false,
+            refreshDisabled: false,
+        }
+    }
+    const warning = findInPanel(elements, panel, { key: "agent-warning" }) ?? null
+    const refresh = findInPanel(elements, panel, { role: "button", label: "Refresh" }) ?? null
+    const visible = (element) =>
+        Boolean(
+            element &&
+            element.rect[2] > 0 &&
+            element.rect[3] > 0 &&
+            rectInside(element.rect, panel.rect),
+        )
+    return {
+        panel,
+        warning,
+        warningVisible: visible(warning),
+        refresh,
+        refreshVisible: visible(refresh),
+        refreshDisabled: refresh?.disabled === true,
+    }
+}
+
+export function isAgentlessRefreshLoading(tree, sessionID) {
+    const state = agentlessRefreshState(tree, sessionID)
+    return Boolean(state.warning) && state.refreshDisabled
+}
+
+export function assertAgentlessRefreshState(tree, sessionID) {
+    const state = agentlessRefreshState(tree, sessionID)
+    assert(state.panel, "agentless refresh loading state has no visible panel")
+    assert(state.warning, "agentless refresh loading state has no missing-agent warning")
+    assert(state.warningVisible, "missing-agent warning is clipped outside the panel")
+    assert(state.refresh, "agentless refresh loading state has no Refresh button")
+    assert(state.refreshVisible, "Refresh button is clipped outside the panel")
+    assert(
+        state.refreshDisabled,
+        "Refresh button must be disabled after the agentless refresh action",
+    )
+    return { agentWarningVisible: true, refreshDisabled: true }
+}
+
+export function assertAgentlessRefreshIdleState(tree, sessionID) {
+    const state = agentlessRefreshState(tree, sessionID)
+    assert(state.panel, "agentless idle state has no visible panel")
+    assert(state.warning, "agentless idle state has no missing-agent warning")
+    assert(state.warningVisible, "missing-agent warning is clipped outside the panel")
+    assert(state.refresh, "agentless idle state has no Refresh button")
+    assert(state.refreshVisible, "Refresh button is clipped outside the panel")
+    assert(
+        state.refreshDisabled !== true,
+        "Refresh must be enabled after the agentless refresh completes",
+    )
+    const indicator = findInPanel(tree?.elements ?? [], state.panel, { text: REFRESH_LOADING_TEXT })
+    assert(!indicator, "agentless idle state still shows the refresh loading indicator")
+    return { agentWarningVisible: true, refreshEnabled: true }
 }
 
 export function assertVisibleRefreshState(tree, sessionID) {
@@ -1575,8 +1639,29 @@ async function journeyChatSwitch(context, width) {
     assert(warnedPanel, "the missing-agent warning belongs to the agentless session")
     const refresh = requireElement(warned.elements, { text: "Refresh" })
     assert(refresh.disabled !== true, "Refresh stays enabled for an agentless session")
-    const warnedCapture = await captureStep(context, "chat-switch-no-agent", "after", warned, width)
+    const warnedCapture = await captureStep(
+        context,
+        "chat-switch-no-agent",
+        "after",
+        warned,
+        width,
+        (tree) => assertAgentlessRefreshIdleState(tree, agentless.id),
+    )
     await click(inspector, warnedCapture.tree.elements, { text: "Refresh" })
+    const loading = await waitForTreeWithTrust(
+        context,
+        (_elements, tree) => isAgentlessRefreshLoading(tree, agentless.id),
+        "the agentless refresh loading state",
+        5_000,
+    )
+    const loadingCapture = await captureStep(
+        context,
+        "chat-switch-no-agent",
+        "refresh-loading",
+        loading,
+        width,
+        (tree) => assertAgentlessRefreshState(tree, agentless.id),
+    )
     const refocus = await waitForTreeWithTrust(
         context,
         (_elements, tree) => isAgentlessRefreshIdle(tree, agentless.id),
@@ -1587,7 +1672,22 @@ async function journeyChatSwitch(context, width) {
         Boolean(findElement(refocus.elements, { key: "agent-warning" })),
         "the warning survives a refresh of the agentless session",
     )
-    await captureStep(context, "chat-switch-no-agent", "refocus", refocus, width)
+    const refocusCapture = await captureStep(
+        context,
+        "chat-switch-no-agent",
+        "refocus",
+        refocus,
+        width,
+        (tree) => assertAgentlessRefreshIdleState(tree, agentless.id),
+    )
+    assert(
+        !readFileSync(loadingCapture.png).equals(readFileSync(warnedCapture.png)),
+        "the agentless refresh loading frame must differ visibly from the ready warning frame",
+    )
+    assert(
+        !readFileSync(loadingCapture.png).equals(readFileSync(refocusCapture.png)),
+        "the agentless refresh loading frame must differ visibly from the settled warning frame",
+    )
     if (width === 768) {
         await captureOobStep(context, "chat-switch-no-agent", agentless, width, true)
         await captureOobStep(context, "chat-switch-no-agent", agentless, width, true, {

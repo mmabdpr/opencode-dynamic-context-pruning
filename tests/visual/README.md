@@ -39,13 +39,15 @@ The driver creates a temporary fixture package that:
   step is observable),
 - opens an isolated workspace and profile.
 
-Then it drives 16 retained steps across these journeys at 768 and 1128 logical
-pixels (7 `wide-ready-panel` and 9 `chat-switch-no-agent`):
+Then it drives 18 retained steps across these journeys at 768 and 1128 logical
+pixels (7 `wide-ready-panel` and 11 `chat-switch-no-agent`):
 
 1. `wide-ready-panel` – before / action (Refresh) / after at 768 and 1128, plus
    OOB at 768.
-2. `chat-switch-no-agent` – before / action / after / refocus at 768 and 1128,
-   plus OOB at 768, then the extra `oob-banner` frame at 768x1200.
+2. `chat-switch-no-agent` – before / action / after / refresh-loading (disabled
+   Refresh after clicking Refresh) / refocus (settled warning with Refresh
+   enabled) at 768 and 1128, plus OOB at 768, then the extra `oob-banner` frame
+   at 768x1200.
 
 Every `before` step drives the panel scroll back to the top with a real wheel
 gesture and asserts that the DCP header and Context title are visible, so a
@@ -54,12 +56,14 @@ capture never inherits the scroll offset of a previous journey.
 The `oob` step scrolls the out-of-band card fully into view at 768 and asserts
 that the entire OOB and Manual cards are visible. For the ready panel it proves
 Manual mode and out-of-band compression are enabled; for the agentless panel it
-proves both are disabled and the missing-agent warning remains visible. The
-agentless 768x800 frame scrolls the top banner out of view, so the adjacent
+proves both are disabled and the missing-agent warning remains present in the
+tree. The agentless 768x800 frame scrolls the top `No agent selected` banner out
+of view while the warning stays in the tree. The adjacent
 `chat-switch-no-agent/768/oob-banner.png` capture uses a 768x1200 window and
 asserts that the top `No agent selected` banner, the Manual card, and the OOB
-card all share one frame with the same disabled controls. It is an extra frame,
-not a replacement, crop, or fabricated composite.
+card all share one frame with the same disabled controls; the warning is
+visibly captured in that extra `oob-banner` frame. It is an extra frame, not a
+replacement, crop, or fabricated composite.
 
 ## Current and historical evidence sets
 
