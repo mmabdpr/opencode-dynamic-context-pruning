@@ -67,12 +67,14 @@ replacement, crop, or fabricated composite.
 
 ## Current and historical evidence sets
 
-The current retained set is the 17-capture 768/1128 matrix above (the 16-step
+The current retained set is the 19-capture 768/1128 matrix above (the 18-step
 matrix plus the labeled `oob-banner` frame), captured in the assigned
 `TestVM-Ubuntu26Arm-Clone-dcp` VM at
-`tests/visual/artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/`.
-The committed action frame at each width shows the visible
-`Refreshing DCP stats…` loading state. A retained head directory is immutable
+`tests/visual/artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/`.
+The committed ready-panel action frame at each width shows the visible
+`Refreshing DCP stats…` loading state; the chat-switch `refresh-loading` frames
+at each width show the disabled Refresh control after the agentless Refresh
+click before the settled warning frame. A retained head directory is immutable
 once reviewed; a newer head directory supersedes older ones.
 
 The historical `555b076` set under

@@ -1,0 +1,36 @@
+    PID CMD
+   3294 Xvfb :99 -screen 0 1920x1200x24 -nolisten tcp -ac
+name of display:    :99
+version number:    11.0
+vendor string:    The X.Org Foundation
+vendor release number:    12101022
+X.Org version: 21.1.22
+total 0
+drwxrwxrwt  2 root        root      100 Dec 21 11:16 .
+drwxrwxrwt 17 root        root      440 Dec 21 11:16 ..
+srwxr-xr-x  1 gdm-greeter gdm         0 Dec 21 11:14 X1024
+srwxr-xr-x  1 gdm-greeter gdm         0 Dec 21 11:14 X1025
+srwxrwxrwx  1 parallels   parallels   0 Dec 21 11:16 X99
+name of display:    :99
+version number:    11.0
+DISPLAY=:99
+--- xvfb out ---
+--- xvfb err ---
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+

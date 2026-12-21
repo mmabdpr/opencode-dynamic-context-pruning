@@ -1100,10 +1100,12 @@ test("visual harness README pins the assigned Ubuntu VM and rules out QEMU and h
         "host screenshots or host-window captures",
         "historical `555b076`",
         "historical `e0ca142`",
-        "tests/visual/artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/",
+        "19-capture 768/1128 matrix",
+        "tests/visual/artifacts/7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4/layer-b/",
         "Refreshing DCP stats…",
         "remains present in the tree",
         "visibly captured in that extra `oob-banner` frame",
+        "chat-switch `refresh-loading` frames",
     ]) {
         assert.ok(readme.includes(expected), `tests/visual/README.md missing ${expected}`)
     }

@@ -1,0 +1,45 @@
+=== runner start UTC 2026-12-21T16:15:48Z ===
+=== runner source: /home/parallels/t0140-runner-20261221T161337Z-ubuntu-dcp.sh sha256 b2e5c39b68645006d41b14bc7c4e55f5c2c163df584e8b0b8b2adb130e0482f4 ===
+=== guest cwd: /home/parallels/t0140-src-7db4ce9 ===
+=== source HEAD: 7db4ce9caf00e48b3eaa6b8625d1d66dabce90f4 ===
+=== harness exit status: 1 ===
+=== profile: /tmp/dcp-e2e-home-2913 ===
+=== full stream: /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/opencode.log (357 bytes) ===
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)
+event loop: OS windowing error: failed to connect to Wayland (OS windowing error: Wayland connect failed: no Wayland compositor socket available) and X11 (OS windowing error: X11 XcbConn::connect failed: xcb_connect failed (error 1))
+=== end stream: /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/opencode.log ===
+=== full stream: /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stdout.log (0 bytes) ===
+=== end stream: /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stdout.log ===
+=== full stream: /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stderr.log (990 bytes) ===
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+libEGL warning: failed to open /dev/dri/card1: Permission denied
+
+=== end stream: /home/parallels/t0140-vm-logs-20261221T161337Z-ubuntu-dcp/xvfb.stderr.log ===
+=== runner finish UTC 2026-12-21T16:16:21Z status 1 ===

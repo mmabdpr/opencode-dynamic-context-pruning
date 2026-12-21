@@ -1,0 +1,7 @@
+drwxrwxr-x 2 parallels parallels  40 Dec 21 11:15 /tmp/dcp-e2e-2913
+drwxrwxr-x 3 parallels parallels 120 Dec 21 11:15 /tmp/dcp-e2e-fixture-2913
+drwxrwxr-x 5 parallels parallels 120 Dec 21 11:15 /tmp/dcp-e2e-home-2913
+-rw-rw-r-- 1 parallels parallels 594 Dec 21 11:16 /tmp/t0140-diag-xvfb.err
+-rw-rw-r-- 1 parallels parallels   0 Dec 21 11:16 /tmp/t0140-diag-xvfb.out
+-rw-rw-r-- 1 parallels parallels 396 Dec 21 11:17 /tmp/t0140-diag2-xvfb.err
+-rw-rw-r-- 1 parallels parallels   0 Dec 21 11:17 /tmp/t0140-diag2-xvfb.out
