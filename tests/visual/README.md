@@ -225,6 +225,74 @@ verification and independent visual review must be recorded at the submitted
 delivery commit that retains the artifact directory (fresh verifier and visual
 verdicts are required whenever the head changes).
 
+## Head-scoped Layer B review gate
+
+`scripts/visual/layer-b-review-check.mjs` exports the pure
+`checkLayerBReview(io, matrix)` checker and the CLI composition root. The
+composition root wires `node:fs` and the PNG header/dimension reader into
+`ReviewIO` (`readJson`, `readBytes`, `listHeads`, `listFiles`); there is no git
+port and commit SHAs are recorded, never resolved. Squash merges and deleted
+delivery branches erase ancestry, so staleness is decided by content digests
+instead.
+
+```sh
+npm run test:visual:layer-b
+npm run validate:visual:layer-b
+```
+
+Both commands run in PR Checks after the Layer A steps, and they are the
+guardrail. The unit tests in `tests/visual/layer-b-review.test.ts` use injected
+memory I/O with fake artifacts and cover every failure mode, a passing review,
+unresolvable 40-hex SHAs, CLI exit codes, and a structural smoke check of the
+real 84-step retained set; none of them fabricate a committed verdict or PNG.
+CI needs no git history for the checker.
+
+The reviewed set is the newest artifact head directory that contains
+`layer-b/manifest.json` and no root-level `SUPERSEDED`/`SUPERSEDED.md` or
+`INCOMPLETE`/`INCOMPLETE.md` marker. Newest is ordered by the manifest
+`finishedAt` timestamp, with invalid timestamps failing closed as newest. The
+head directory name, `manifest.head`, and `verdict.captureHead` must match. The
+checker validates the manifest with the canonical matrix and committed
+PNG/tree bytes through `validateRunManifest`, then verifies the independent
+visual verdict at `tests/visual/artifacts/<head>/layer-b/review/verdict.json`:
+
+```json
+{
+    "reviewer": "independent visual reviewer",
+    "reviewedAt": "2026-12-21T23:30:00.000Z",
+    "captureHead": "<40-hex manifest.head and head directory>",
+    "reviewedHead": "<40-hex informational delivery commit; never resolved>",
+    "matrixDigest": "<canonical tests/visual/matrix.ts digest>",
+    "evidenceDigest": "<sha256 of sorted path:sha256 lines>",
+    "pngSha256": {
+        "ready-connected/768/loading.png": "<64-hex sha256>"
+    },
+    "steps": [{ "journey": "ready-connected", "step": "loading", "width": 768, "verdict": "pass" }]
+}
+```
+
+`evidenceDigest` is the SHA-256 of the newline-joined sorted
+`<path>:<sha256>` lines for every file under `layer-b/` except `review/`, where
+`path` is relative to `layer-b/` with `/` separators and no trailing newline is
+added. The checker fails on a missing journey or step versus `matrix.ts`, a
+missing PNG or tree, a missing or malformed verdict, a missing or non-`pass`
+step verdict, a PNG without a recorded verdict (R-0013), any PNG hash drift,
+`matrixDigest` or `evidenceDigest` mismatch, or a head mismatch. `reviewedHead`
+is only checked as 40-hex provenance; changing `matrix.ts` or any evidence file
+forces a fresh review.
+
+The retained real-host set at
+`tests/visual/artifacts/4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f/layer-b/`
+requires the independent reviewer's `review/verdict.json` for
+`npm run validate:visual:layer-b` and the PR Checks gate to pass. Because
+`artifacts/` is ignored by git, force-add the verdict file when committing it:
+
+```sh
+git add -f tests/visual/artifacts/<head>/layer-b/review/verdict.json
+```
+
+Never fabricate a verdict or screenshot to make the gate green.
+
 ## Layer A canonical journey matrix (supporting only)
 
 `tests/visual/matrix.ts` is the sole canonical journey/state matrix for the

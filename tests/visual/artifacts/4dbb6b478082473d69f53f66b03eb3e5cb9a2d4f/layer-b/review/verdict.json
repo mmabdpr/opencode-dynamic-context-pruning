@@ -1,0 +1,600 @@
+{
+  "reviewer": "claude-sonnet-5-5 (independent visual reviewer, read-only)",
+  "reviewedAt": "2026-12-21T23:26:21Z",
+  "captureHead": "4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f",
+  "reviewedHead": "41a755ce74acb324af9dfc649ba5bd2e5506dfe0",
+  "matrixDigest": "70e4317479a16ace507818e2706179c1fb29e175c10cdd117b895d50c1009e23",
+  "evidenceDigest": "bf0c46367f40a4dffcd176018ab0e470628a45efa789211468d50612d93c1777",
+  "pngSha256": {
+    "ready-connected/768/loading.png": "be9987bfe81095f1fef5d870d66d050078deeacba16693dc5f8e318bb301bbaa",
+    "ready-connected/768/ready.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "no-session/768/idle.png": "f33f455bb516dbc1a1b9198dab9941d6ca75be33209e697c4169fe6e8fcda3bc",
+    "no-session/768/no-session.png": "6a9d2e5898583fdd9d91be22a3a3ade1fc946d771f5ed2fdf3b7ee1dbf4cc857",
+    "no-agent/768/loading.png": "9a5e228bcd3aad6ab2cc56712af70c68aefdc0cb88e21f953e5cc256cabe77c2",
+    "no-agent/768/ready.png": "61e6e5f4980770ed32601f733779b936cd12b75ba44333cfc0020e1ee1d8c7a2",
+    "chat-switch/768/before.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "chat-switch/768/action.png": "9a5e228bcd3aad6ab2cc56712af70c68aefdc0cb88e21f953e5cc256cabe77c2",
+    "chat-switch/768/after.png": "61e6e5f4980770ed32601f733779b936cd12b75ba44333cfc0020e1ee1d8c7a2",
+    "chat-switch/768/agent-appears.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "disabled/768/loading.png": "be9987bfe81095f1fef5d870d66d050078deeacba16693dc5f8e318bb301bbaa",
+    "disabled/768/disabled.png": "4481f0c1221c39b6f2729591d9f63084b40eb77caa676e1c0efc8a6c7c763f76",
+    "connection-lost/768/connected.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "connection-lost/768/offline.png": "c88781533df4773f3eb509850105a6f3fdd28ba2c1270f2d2a1ae4860f984361",
+    "connection-lost/768/reconnecting.png": "be9987bfe81095f1fef5d870d66d050078deeacba16693dc5f8e318bb301bbaa",
+    "connection-lost/768/reconnected.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "status-error/768/loading.png": "be9987bfe81095f1fef5d870d66d050078deeacba16693dc5f8e318bb301bbaa",
+    "status-error/768/error.png": "d9caf3a58566bb222b6e47f7e201d1f08113e20c36374b86d24dd89c90dc41c1",
+    "status-error/768/recovered.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "refresh/768/before.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "refresh/768/loading.png": "b3e701800bf35d5f93e4ab1946e0089d80ff78fccf66c16e6a4d90072f760a9e",
+    "refresh/768/after.png": "3d674047490a8720181c39505cab9d81d964f26627ca806e8b6aa6f88927a232",
+    "stats-empty/768/loading.png": "be9987bfe81095f1fef5d870d66d050078deeacba16693dc5f8e318bb301bbaa",
+    "stats-empty/768/empty.png": "27c56e1d958f81f249bd711a205af76a276c1ac8d4a87e801684f8397109a61d",
+    "manual-mode/768/off.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "manual-mode/768/saving.png": "e1087cb20454d059aa2b37d5eb527aeaae615ae84d6de7f8ed9aaed2e0d671f7",
+    "manual-mode/768/verifying.png": "e1087cb20454d059aa2b37d5eb527aeaae615ae84d6de7f8ed9aaed2e0d671f7",
+    "manual-mode/768/on.png": "ebaf3f613f335bf4bfb089d4dae2c92ddc5078013a7b6386c6501f72e828b1f0",
+    "oob-preview-cancel/768/off.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "oob-preview-cancel/768/preview-pending.png": "0d18cbe3982b03d0f10b613504be15648031f00c0760ef2f6df5bbb8c06eb2fc",
+    "oob-preview-cancel/768/preview.png": "cfed2cbf27c9f3a174b19972c92bc7f88f933f0355fd842c3af4b98e7f8b6cf1",
+    "oob-preview-cancel/768/confirm.png": "c9d1f8fe782c15ae9936721a52d7db63e9374f7a5a6db28b4b530d31dd98f2e9",
+    "oob-preview-cancel/768/cancel.png": "b752a00f1ce037d7c1bd32f322d86f493de8a44eece41141ebe738ea72b901ea",
+    "oob-run-success/768/confirm.png": "36970b01a5dd61d94758ae42838c8433df891537c5616ffb88da4183cb7a768d",
+    "oob-run-success/768/running.png": "b07814d47001e4c73dfe0b0f98d13e81859bf6ebf4e3268d966dfcdb70ae751b",
+    "oob-run-success/768/success.png": "d3bc5d46366dacd8d554b31cbf7aab4426eb9108e8b4c89c8d9bd01d41675792",
+    "oob-run-error/768/running.png": "b6dcf40ad6302add26c627118da0b5932f22cfc66b4a9e3ad2a19ff4275ed5b9",
+    "oob-run-error/768/error.png": "1193e9f57eeb4276479e42e0d2c1d7b6b80ec5d48b0d4c1d890f6c6724bc6c13",
+    "oob-outcome-unknown/768/running.png": "b0c002c5b3e5bcb36edad9f3f89e65f7557cd25a7015ccbbf211715d0b7f76e0",
+    "oob-outcome-unknown/768/outcome-unknown.png": "8575b1d3c421c0c7fffd56a88f9491ca45be2228197bbb66dcbe2e8ad59b717c",
+    "all-time/768/closed.png": "0b7ed8bb8f84d65a883f7556ff937b485f6c350e3481eec0913a1f814ed6974e",
+    "all-time/768/open.png": "103a2a7d6c0298c27bf0a969c8b13b1306d997290ae2a2710a02a2f434cb830c",
+    "ready-connected/1128/loading.png": "04b524ce0750491739532523d1eedf3f93901b1b0a26cadfc0980694461d8e17",
+    "ready-connected/1128/ready.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "no-session/1128/idle.png": "dd201372f86ec4c9b79bbbe27eb7b0e32c5d9191383202dbcf9ea1bdefcf8c6e",
+    "no-session/1128/no-session.png": "0ce52c846abb95c023844c709a4a2313b12067c55068bf8500abf31aca240781",
+    "no-agent/1128/loading.png": "e4c2dc4f56d33acbb1f0e8bd207c2dc7e6c863c7a8fa983992a2c969b120f0df",
+    "no-agent/1128/ready.png": "77252b0b395c03b9929cdd0e39fc510770dc4f5d685306eeff4b671123edce21",
+    "chat-switch/1128/before.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "chat-switch/1128/action.png": "e4c2dc4f56d33acbb1f0e8bd207c2dc7e6c863c7a8fa983992a2c969b120f0df",
+    "chat-switch/1128/after.png": "77252b0b395c03b9929cdd0e39fc510770dc4f5d685306eeff4b671123edce21",
+    "chat-switch/1128/agent-appears.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "disabled/1128/loading.png": "04b524ce0750491739532523d1eedf3f93901b1b0a26cadfc0980694461d8e17",
+    "disabled/1128/disabled.png": "dec69a64e4d4de53815b2c175f140d6e5a6573878a535f426e76011bee9602ea",
+    "connection-lost/1128/connected.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "connection-lost/1128/offline.png": "2893098e112161b3ebec6279257dd1b28cb17ec7356e0577aada29921b78a350",
+    "connection-lost/1128/reconnecting.png": "04b524ce0750491739532523d1eedf3f93901b1b0a26cadfc0980694461d8e17",
+    "connection-lost/1128/reconnected.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "status-error/1128/loading.png": "04b524ce0750491739532523d1eedf3f93901b1b0a26cadfc0980694461d8e17",
+    "status-error/1128/error.png": "b7b4ce47a39056bdc804125b6a325c8aeedfdb6502243643eb47d7ac25de2b8b",
+    "status-error/1128/recovered.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "refresh/1128/before.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "refresh/1128/loading.png": "4d7dd12921f3ff7aac3113878b86155de349c32adfcb5cd1e92dd63cbb8982ea",
+    "refresh/1128/after.png": "3f3170880acae06ed09565380b94c9c05e7262cd49a36d233eb84f8999f22cc8",
+    "stats-empty/1128/loading.png": "04b524ce0750491739532523d1eedf3f93901b1b0a26cadfc0980694461d8e17",
+    "stats-empty/1128/empty.png": "c015040f8fb5d7e3be153a94d28d5678a2cc889f6dd81e2a03ac4c41621d5b91",
+    "manual-mode/1128/off.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "manual-mode/1128/saving.png": "240e4212f41ed71a7cd2c5fb6fcd0e27b0ca617ddc12b5679fb814e9c6db1fd0",
+    "manual-mode/1128/verifying.png": "240e4212f41ed71a7cd2c5fb6fcd0e27b0ca617ddc12b5679fb814e9c6db1fd0",
+    "manual-mode/1128/on.png": "b1000d4d4cd94af8da597377b1423a1d87c47a68de5aae96e776e86603c56dfe",
+    "oob-preview-cancel/1128/off.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "oob-preview-cancel/1128/preview-pending.png": "cb47c940647056a916ef32b633b84066101a08e4d14b754c7321f97b51130da5",
+    "oob-preview-cancel/1128/preview.png": "ba2ca1dc1273100ed044cf1fd2921954c23a48b641ff8e30c70371b6e602751e",
+    "oob-preview-cancel/1128/confirm.png": "15f0953301ccd9ac9488716bad7c7c0a3ef9a1cdee13235c615440323da5c247",
+    "oob-preview-cancel/1128/cancel.png": "8c4aae5225ff0f246da0277b1ac1460886e888cbbf248c7bc474261a5cdd0e2c",
+    "oob-run-success/1128/confirm.png": "2cbdcb68b036fccc439e75de263f1649ff605055c51edd782dcf57521a1454b9",
+    "oob-run-success/1128/running.png": "9e673f081fbbc17dffba3dd2a00f0b8ecf1329c7c6ee98514ffac59178964bbd",
+    "oob-run-success/1128/success.png": "3c7a2a3662287b9716b067cb0b1857057672441f2aa816c2666c924a4f936f81",
+    "oob-run-error/1128/running.png": "6ab0c18a0275aaa1c9ae879f7b6829e9d9d30e925eeb7a84377c3f7c16a4d049",
+    "oob-run-error/1128/error.png": "776b664f55e8caf8b9dd03099d25f2c3fc969a12b644165420bc1ffa7cfbf89c",
+    "oob-outcome-unknown/1128/running.png": "fa108893f4875be4c233429f7754501e1c6b619f1e8c915c2ae388534a4a8772",
+    "oob-outcome-unknown/1128/outcome-unknown.png": "08a6781514218ec1c69d78e32e71768b9087189baf534ad20ae8ed60494aade2",
+    "all-time/1128/closed.png": "f593cf98412d97e2ac87be2690cfc6a90b7682c506112a4ea6d45d6d376f8143",
+    "all-time/1128/open.png": "132881eca5e4ae173035fc03d961092b25580bb98562e63b71b931b9e288c4ab"
+  },
+  "steps": [
+    {
+      "journey": "ready-connected",
+      "width": 768,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "ready-connected",
+      "width": 768,
+      "step": "ready",
+      "verdict": "pass"
+    },
+    {
+      "journey": "no-session",
+      "width": 768,
+      "step": "idle",
+      "verdict": "pass"
+    },
+    {
+      "journey": "no-session",
+      "width": 768,
+      "step": "no-session",
+      "verdict": "pass"
+    },
+    {
+      "journey": "no-agent",
+      "width": 768,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "no-agent",
+      "width": 768,
+      "step": "ready",
+      "verdict": "pass"
+    },
+    {
+      "journey": "chat-switch",
+      "width": 768,
+      "step": "before",
+      "verdict": "pass"
+    },
+    {
+      "journey": "chat-switch",
+      "width": 768,
+      "step": "action",
+      "verdict": "pass"
+    },
+    {
+      "journey": "chat-switch",
+      "width": 768,
+      "step": "after",
+      "verdict": "pass"
+    },
+    {
+      "journey": "chat-switch",
+      "width": 768,
+      "step": "agent-appears",
+      "verdict": "pass"
+    },
+    {
+      "journey": "disabled",
+      "width": 768,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "disabled",
+      "width": 768,
+      "step": "disabled",
+      "verdict": "pass"
+    },
+    {
+      "journey": "connection-lost",
+      "width": 768,
+      "step": "connected",
+      "verdict": "pass"
+    },
+    {
+      "journey": "connection-lost",
+      "width": 768,
+      "step": "offline",
+      "verdict": "pass"
+    },
+    {
+      "journey": "connection-lost",
+      "width": 768,
+      "step": "reconnecting",
+      "verdict": "pass"
+    },
+    {
+      "journey": "connection-lost",
+      "width": 768,
+      "step": "reconnected",
+      "verdict": "pass"
+    },
+    {
+      "journey": "status-error",
+      "width": 768,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "status-error",
+      "width": 768,
+      "step": "error",
+      "verdict": "pass"
+    },
+    {
+      "journey": "status-error",
+      "width": 768,
+      "step": "recovered",
+      "verdict": "pass"
+    },
+    {
+      "journey": "refresh",
+      "width": 768,
+      "step": "before",
+      "verdict": "pass"
+    },
+    {
+      "journey": "refresh",
+      "width": 768,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "refresh",
+      "width": 768,
+      "step": "after",
+      "verdict": "pass"
+    },
+    {
+      "journey": "stats-empty",
+      "width": 768,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "stats-empty",
+      "width": 768,
+      "step": "empty",
+      "verdict": "pass"
+    },
+    {
+      "journey": "manual-mode",
+      "width": 768,
+      "step": "off",
+      "verdict": "pass"
+    },
+    {
+      "journey": "manual-mode",
+      "width": 768,
+      "step": "saving",
+      "verdict": "pass"
+    },
+    {
+      "journey": "manual-mode",
+      "width": 768,
+      "step": "verifying",
+      "verdict": "pass"
+    },
+    {
+      "journey": "manual-mode",
+      "width": 768,
+      "step": "on",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "step": "off",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "step": "preview-pending",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "step": "preview",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "step": "confirm",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 768,
+      "step": "cancel",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 768,
+      "step": "confirm",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 768,
+      "step": "running",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 768,
+      "step": "success",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-error",
+      "width": 768,
+      "step": "running",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-error",
+      "width": 768,
+      "step": "error",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-outcome-unknown",
+      "width": 768,
+      "step": "running",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-outcome-unknown",
+      "width": 768,
+      "step": "outcome-unknown",
+      "verdict": "pass"
+    },
+    {
+      "journey": "all-time",
+      "width": 768,
+      "step": "closed",
+      "verdict": "pass"
+    },
+    {
+      "journey": "all-time",
+      "width": 768,
+      "step": "open",
+      "verdict": "pass"
+    },
+    {
+      "journey": "ready-connected",
+      "width": 1128,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "ready-connected",
+      "width": 1128,
+      "step": "ready",
+      "verdict": "pass"
+    },
+    {
+      "journey": "no-session",
+      "width": 1128,
+      "step": "idle",
+      "verdict": "pass"
+    },
+    {
+      "journey": "no-session",
+      "width": 1128,
+      "step": "no-session",
+      "verdict": "pass"
+    },
+    {
+      "journey": "no-agent",
+      "width": 1128,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "no-agent",
+      "width": 1128,
+      "step": "ready",
+      "verdict": "pass"
+    },
+    {
+      "journey": "chat-switch",
+      "width": 1128,
+      "step": "before",
+      "verdict": "pass"
+    },
+    {
+      "journey": "chat-switch",
+      "width": 1128,
+      "step": "action",
+      "verdict": "pass"
+    },
+    {
+      "journey": "chat-switch",
+      "width": 1128,
+      "step": "after",
+      "verdict": "pass"
+    },
+    {
+      "journey": "chat-switch",
+      "width": 1128,
+      "step": "agent-appears",
+      "verdict": "pass"
+    },
+    {
+      "journey": "disabled",
+      "width": 1128,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "disabled",
+      "width": 1128,
+      "step": "disabled",
+      "verdict": "pass"
+    },
+    {
+      "journey": "connection-lost",
+      "width": 1128,
+      "step": "connected",
+      "verdict": "pass"
+    },
+    {
+      "journey": "connection-lost",
+      "width": 1128,
+      "step": "offline",
+      "verdict": "pass"
+    },
+    {
+      "journey": "connection-lost",
+      "width": 1128,
+      "step": "reconnecting",
+      "verdict": "pass"
+    },
+    {
+      "journey": "connection-lost",
+      "width": 1128,
+      "step": "reconnected",
+      "verdict": "pass"
+    },
+    {
+      "journey": "status-error",
+      "width": 1128,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "status-error",
+      "width": 1128,
+      "step": "error",
+      "verdict": "pass"
+    },
+    {
+      "journey": "status-error",
+      "width": 1128,
+      "step": "recovered",
+      "verdict": "pass"
+    },
+    {
+      "journey": "refresh",
+      "width": 1128,
+      "step": "before",
+      "verdict": "pass"
+    },
+    {
+      "journey": "refresh",
+      "width": 1128,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "refresh",
+      "width": 1128,
+      "step": "after",
+      "verdict": "pass"
+    },
+    {
+      "journey": "stats-empty",
+      "width": 1128,
+      "step": "loading",
+      "verdict": "pass"
+    },
+    {
+      "journey": "stats-empty",
+      "width": 1128,
+      "step": "empty",
+      "verdict": "pass"
+    },
+    {
+      "journey": "manual-mode",
+      "width": 1128,
+      "step": "off",
+      "verdict": "pass"
+    },
+    {
+      "journey": "manual-mode",
+      "width": 1128,
+      "step": "saving",
+      "verdict": "pass"
+    },
+    {
+      "journey": "manual-mode",
+      "width": 1128,
+      "step": "verifying",
+      "verdict": "pass"
+    },
+    {
+      "journey": "manual-mode",
+      "width": 1128,
+      "step": "on",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "step": "off",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "step": "preview-pending",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "step": "preview",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "step": "confirm",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-preview-cancel",
+      "width": 1128,
+      "step": "cancel",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 1128,
+      "step": "confirm",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 1128,
+      "step": "running",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-success",
+      "width": 1128,
+      "step": "success",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-error",
+      "width": 1128,
+      "step": "running",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-run-error",
+      "width": 1128,
+      "step": "error",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-outcome-unknown",
+      "width": 1128,
+      "step": "running",
+      "verdict": "pass"
+    },
+    {
+      "journey": "oob-outcome-unknown",
+      "width": 1128,
+      "step": "outcome-unknown",
+      "verdict": "pass"
+    },
+    {
+      "journey": "all-time",
+      "width": 1128,
+      "step": "closed",
+      "verdict": "pass"
+    },
+    {
+      "journey": "all-time",
+      "width": 1128,
+      "step": "open",
+      "verdict": "pass"
+    }
+  ]
+}

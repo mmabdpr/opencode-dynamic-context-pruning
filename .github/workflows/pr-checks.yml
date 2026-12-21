@@ -51,6 +51,12 @@ jobs:
             - name: Validate Layer A GUI matrix artifacts
               run: npm run validate:visual:layer-a
 
+            - name: Layer B review unit tests and real-host smoke check
+              run: npm run test:visual:layer-b
+
+            - name: Validate Layer B reviewed artifacts
+              run: npm run validate:visual:layer-b
+
             - name: Upload Layer A GUI matrix artifacts
               uses: actions/upload-artifact@v4
               with:
