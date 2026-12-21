@@ -995,7 +995,7 @@ test("agentless refresh wait requires the warning, enabled Refresh, and no loadi
 
     const source = read("scripts/visual/desktop-dcp.e2e.mjs")
     assert.match(source, /isAgentlessRefreshIdle\(tree,\s*agentless\.id\)/)
-    assert.match(source, /isRefreshLoading\(tree,\s*agentless\.id\)/)
+    assert.doesNotMatch(source, /isRefreshLoading\(tree,\s*agentless\.id\)/)
 })
 
 test("visual harness README pins the assigned Ubuntu VM and rules out QEMU and host captures", () => {

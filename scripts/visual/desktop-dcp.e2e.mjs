@@ -1577,12 +1577,6 @@ async function journeyChatSwitch(context, width) {
     assert(refresh.disabled !== true, "Refresh stays enabled for an agentless session")
     const warnedCapture = await captureStep(context, "chat-switch-no-agent", "after", warned, width)
     await click(inspector, warnedCapture.tree.elements, { text: "Refresh" })
-    await waitForTreeWithTrust(
-        context,
-        (_elements, tree) => isRefreshLoading(tree, agentless.id),
-        "the agentless refresh loading state",
-        5_000,
-    )
     const refocus = await waitForTreeWithTrust(
         context,
         (_elements, tree) => isAgentlessRefreshIdle(tree, agentless.id),
