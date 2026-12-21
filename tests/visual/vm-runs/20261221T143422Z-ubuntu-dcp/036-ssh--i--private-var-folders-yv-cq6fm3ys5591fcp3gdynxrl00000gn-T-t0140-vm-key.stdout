@@ -1,0 +1,10 @@
+DISPLAY=:99
+XAUTHORITY=/tmp/xvfb-run.MnbJ0g/Xauthority
+-rw------- 1 parallels parallels 58 Dec 21 09:49 /tmp/xvfb-run.MnbJ0g/Xauthority
+total 0
+srwxr-xr-x 1 gdm-greeter gdm       0 Dec 21 09:35 X1024
+srwxr-xr-x 1 gdm-greeter gdm       0 Dec 21 09:35 X1025
+srwxrwxrwx 1 parallels   parallels 0 Dec 21 09:49 X99
+paralle+   24927   24917 10 09:49 ?        00:00:00 Xvfb :99 -screen 0 1920x1200x24 -nolisten tcp -auth /tmp/xvfb-run.MnbJ0g/Xauthority
+/usr/bin/xauth
+/usr/bin/xdpyinfo

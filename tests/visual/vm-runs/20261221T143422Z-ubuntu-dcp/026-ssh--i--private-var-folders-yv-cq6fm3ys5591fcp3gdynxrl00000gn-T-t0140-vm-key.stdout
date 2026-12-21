@@ -1,0 +1,10 @@
+extract_exit=0
+AppRun
+ai.opencode.desktop.desktop
+opencode.png
+usr
+total 193144
+drwxr-xr-x 2 parallels parallels      4096 Dec 21 09:44 .
+drwxr-xr-x 4 parallels parallels      4096 Dec 21 09:44 ..
+-rwxr-xr-x 1 parallels parallels 197767992 Dec 18 05:59 opencode
+squashfs-root/usr/bin/opencode: ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, for GNU/Linux 2.0.0, stripped

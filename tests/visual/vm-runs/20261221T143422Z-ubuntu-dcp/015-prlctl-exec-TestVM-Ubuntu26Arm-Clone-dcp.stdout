@@ -1,0 +1,61 @@
+===home===
+total 80
+drwxr-x--- 16 parallels parallels 4096 Dec 19 03:26 .
+drwxr-xr-x  3 root      root      4096 Aug 12 07:59 ..
+-rw-r--r--  1 parallels parallels  220 Feb 13  2026 .bash_logout
+-rw-r--r--  1 parallels parallels 3771 Feb 13  2026 .bashrc
+drwx------ 12 parallels parallels 4096 Dec 19 03:25 .cache
+drwx------ 11 parallels parallels 4096 Dec 19 03:26 .config
+drwx------  2 parallels parallels 4096 Dec 19 03:26 .gnupg
+drwx------  4 parallels parallels 4096 Dec 19 03:24 .local
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:25 .parallels
+-rw-r--r--  1 parallels parallels    6 Aug 12 08:03 .prlctl_version
+-rw-r--r--  1 parallels parallels  807 Feb 13  2026 .profile
+drwx------  3 parallels parallels 4096 Dec 21 09:35 .ssh
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:25 Desktop
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:24 Documents
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:24 Downloads
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:24 Music
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:24 Pictures
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:24 Public
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:24 Templates
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:24 Videos
+===desktop===
+total 8
+drwxr-xr-x  2 parallels parallels 4096 Dec 19 03:25 .
+drwxr-x--- 16 parallels parallels 4096 Dec 19 03:26 ..
+lrwxrwxrwx  1 root      root        10 Dec 19 03:25 Parallels Shared Folders -> /media/psf
+===opt===
+total 8
+drwxr-xr-x  2 root root 4096 Apr 22  2026 .
+drwxr-xr-x 21 root root 4096 Aug 12 08:29 ..
+===tools===
+node: npm: npx: python3: /usr/bin/python3
+git: curl: /usr/bin/curl
+wget: /usr/bin/wget
+python3: /usr/bin/python3
+tar: /usr/bin/tar
+base64: /usr/bin/base64
+xvfb-run: Xvfb: gnome-screenshot: grim: gnome-shell: /usr/bin/gnome-shell
+dbus-run-session: /usr/bin/dbus-run-session
+sudo: /usr/bin/sudo
+xdotool: wmctrl: gdbus: /usr/bin/gdbus
+busctl: /usr/bin/busctl
+===node version===
+bash: line 1: node: command not found
+bash: line 1: npm: command not found
+===session===
+DISPLAY= WAYLAND= XDG_RUNTIME_DIR=/run/user/1000 XDG_SESSION_TYPE=unspecified
+SESSION   UID USER        SEAT  LEADER CLASS         TTY  IDLE SINCE
+      2 60578 gdm-greeter -     1547   manager-early -    no   -
+      4  1000 parallels   -     3332   manager       -    no   -
+     c1 60578 gdm-greeter seat0 1463   greeter       tty1 no   -
+     c4  1000 parallels   -     3328   background    -    no   -
+
+4 sessions listed.
+===appimage search===
+===mem/cpu===
+               total        used        free      shared  buff/cache   available
+Mem:           3.3Gi       1.1Gi       1.7Gi        24Mi       671Mi       2.2Gi
+Swap:          3.8Gi          0B       3.8Gi
+2

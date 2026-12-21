@@ -1,0 +1,1 @@
+paralle+   25573   25572  0 09:49 ?        00:00:00 bash -c pkill -f '[o]pencode-app/squashfs-root/usr/bin/opencode' 2>/dev/null || true; pkill -f '[X]vfb :99' 2>/dev/null || true; rm -f /tmp/.X99-lock; rm -rf /tmp/xvfb-run.*; sleep 1; ps -ef | grep -E '[X]vfb|[o]pencode' || true

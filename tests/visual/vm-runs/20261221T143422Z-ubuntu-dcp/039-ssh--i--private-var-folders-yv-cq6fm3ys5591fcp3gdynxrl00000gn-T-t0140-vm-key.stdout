@@ -1,0 +1,54 @@
+---17625---
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)
+event loop: OS windowing error: failed to connect to Wayland (OS windowing error: Wayland connect failed: no Wayland compositor socket available) and X11 (OS windowing error: libxkbcommon-x11.so.0 could not be loaded; X11 needs it (Debian and Ubuntu: the libxkbcommon-x11-0 package))
+---24694---
+TU: error: ../src/freedreno/vulkan/tu_knl.cc:369: failed to open device /dev/dri/renderD128 (VK_ERROR_INCOMPATIBLE_DRIVER)
+event loop: OS windowing error: failed to connect to Wayland (OS windowing error: Wayland connect failed: no Wayland compositor socket available) and X11 (OS windowing error: X11 XcbConn::connect failed: xcb_connect failed (error 1))
+---tmp---
+/tmp/dcp-e2e-17625:
+total 0
+drwxrwxr-x  2 parallels parallels  40 Dec 21 09:47 .
+drwxrwxrwt 23 root      root      560 Dec 21 09:49 ..
+
+/tmp/dcp-e2e-24694:
+total 0
+drwxrwxr-x  2 parallels parallels  40 Dec 21 09:48 .
+drwxrwxrwt 23 root      root      560 Dec 21 09:49 ..
+
+/tmp/dcp-e2e-fixture-17625:
+total 12
+drwxrwxr-x  3 parallels parallels  120 Dec 21 09:47 .
+drwxrwxrwt 23 root      root       560 Dec 21 09:49 ..
+drwxrwxr-x  2 parallels parallels  440 Dec 21 09:47 gui
+lrwxrwxrwx  1 parallels parallels   38 Dec 21 09:47 node_modules -> /home/parallels/t0140-src/node_modules
+-rw-rw-r--  1 parallels parallels  208 Dec 21 09:47 package.json
+-rw-rw-r--  1 parallels parallels 5834 Dec 21 09:47 server.mjs
+
+/tmp/dcp-e2e-fixture-24694:
+total 12
+drwxrwxr-x  3 parallels parallels  120 Dec 21 09:48 .
+drwxrwxrwt 23 root      root       560 Dec 21 09:49 ..
+drwxrwxr-x  2 parallels parallels  440 Dec 21 09:48 gui
+lrwxrwxrwx  1 parallels parallels   38 Dec 21 09:48 node_modules -> /home/parallels/t0140-src/node_modules
+-rw-rw-r--  1 parallels parallels  208 Dec 21 09:48 package.json
+-rw-rw-r--  1 parallels parallels 5834 Dec 21 09:48 server.mjs
+
+/tmp/dcp-e2e-home-17625:
+total 4
+drwxrwxr-x  5 parallels parallels 120 Dec 21 09:47 .
+drwxrwxrwt 23 root      root      560 Dec 21 09:49 ..
+drwxrwxr-x  3 parallels parallels  60 Dec 21 09:47 .config
+drwxrwxr-x  3 parallels parallels  60 Dec 21 09:47 .local
+-rw-rw-r--  1 parallels parallels 407 Dec 21 09:47 opencode.log
+drwxrwxr-x  2 parallels parallels  40 Dec 21 09:47 workspace
+
+/tmp/dcp-e2e-home-24694:
+total 4
+drwxrwxr-x  5 parallels parallels 120 Dec 21 09:48 .
+drwxrwxrwt 23 root      root      560 Dec 21 09:49 ..
+drwxrwxr-x  3 parallels parallels  60 Dec 21 09:48 .config
+drwxrwxr-x  3 parallels parallels  60 Dec 21 09:48 .local
+-rw-rw-r--  1 parallels parallels 357 Dec 21 09:48 opencode.log
+drwxrwxr-x  2 parallels parallels  40 Dec 21 09:48 workspace
+---procs---
+paralle+   25249       1  0 09:49 ?        00:00:00 Xvfb :99 -screen 0 1920x1200x24 -nolisten tcp -auth /tmp/xvfb-run.9w8jDP/Xauthority
