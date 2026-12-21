@@ -1006,6 +1006,8 @@ test("visual harness README pins the assigned Ubuntu VM and rules out QEMU and h
         "host screenshots or host-window captures",
         "historical `555b076`",
         "historical `e0ca142`",
+        "tests/visual/artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/",
+        "Refreshing DCP stats…",
     ]) {
         assert.ok(readme.includes(expected), `tests/visual/README.md missing ${expected}`)
     }

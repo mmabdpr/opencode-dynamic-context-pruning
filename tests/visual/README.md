@@ -65,8 +65,11 @@ not a replacement, crop, or fabricated composite.
 
 The current retained set is the 17-capture 768/1128 matrix above (the 16-step
 matrix plus the labeled `oob-banner` frame), captured in the assigned
-`TestVM-Ubuntu26Arm-Clone-dcp` VM. A retained head directory is immutable once
-reviewed; a newer head directory supersedes older ones.
+`TestVM-Ubuntu26Arm-Clone-dcp` VM at
+`tests/visual/artifacts/3ee36011a984eafb4f2fcf376b6c460c70552d82/layer-b/`.
+The committed action frame at each width shows the visible
+`Refreshing DCP stats…` loading state. A retained head directory is immutable
+once reviewed; a newer head directory supersedes older ones.
 
 The historical `555b076` set under
 `tests/visual/artifacts/555b0769980e9f9fdc9617b9de638f75f866c3ba/` is the
