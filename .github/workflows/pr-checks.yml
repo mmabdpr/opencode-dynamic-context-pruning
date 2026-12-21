@@ -45,6 +45,19 @@ jobs:
             - name: Strict coverage (100% required)
               run: npm run test:coverage:strict
 
+            - name: Layer A GUI matrix tests and canonical artifacts
+              run: npm run test:visual:layer-a
+
+            - name: Validate Layer A GUI matrix artifacts
+              run: npm run validate:visual:layer-a
+
+            - name: Upload Layer A GUI matrix artifacts
+              uses: actions/upload-artifact@v4
+              with:
+                  name: layer-a-matrix
+                  path: tests/visual/artifacts/*/layer-a-matrix/
+                  if-no-files-found: error
+
             - name: Security audit
               run: npm audit --audit-level=high
               continue-on-error: false
