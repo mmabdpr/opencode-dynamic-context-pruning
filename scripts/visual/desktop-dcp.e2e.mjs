@@ -417,6 +417,16 @@ export function isRefreshComplete(tree, sessionID) {
     return Boolean(contextCard && refresh && refresh.disabled !== true && !indicator)
 }
 
+export function isAgentlessRefreshIdle(tree, sessionID) {
+    const elements = tree?.elements ?? []
+    const panel = panelForSession(elements, tree?.viewport, sessionID)
+    if (!panel) return false
+    const warning = findInPanel(elements, panel, { key: "agent-warning" })
+    const indicator = findInPanel(elements, panel, { text: REFRESH_LOADING_TEXT })
+    const refresh = findInPanel(elements, panel, { role: "button", label: "Refresh" })
+    return Boolean(warning && refresh && refresh.disabled !== true && !indicator)
+}
+
 export function assertVisibleRefreshState(tree, sessionID) {
     const state = refreshLoadingState(tree, sessionID)
     assert(state.panel, "refresh loading state has no visible panel")
@@ -1553,8 +1563,8 @@ async function journeyChatSwitch(context, width) {
     await captureStep(context, "chat-switch-no-agent", "action", action, width)
     const warned = await waitForTreeWithTrust(
         context,
-        (elements) => Boolean(findElement(elements, { key: "agent-warning" })),
-        "the missing-agent warning",
+        (_elements, tree) => isAgentlessRefreshIdle(tree, agentless.id),
+        "the agentless refresh completion",
         60_000,
     )
     assert(
@@ -1567,13 +1577,16 @@ async function journeyChatSwitch(context, width) {
     assert(refresh.disabled !== true, "Refresh stays enabled for an agentless session")
     const warnedCapture = await captureStep(context, "chat-switch-no-agent", "after", warned, width)
     await click(inspector, warnedCapture.tree.elements, { text: "Refresh" })
+    await waitForTreeWithTrust(
+        context,
+        (_elements, tree) => isRefreshLoading(tree, agentless.id),
+        "the agentless refresh loading state",
+        5_000,
+    )
     const refocus = await waitForTreeWithTrust(
         context,
-        (elements, tree) => {
-            const panel = panelForSession(elements, tree.viewport, agentless.id)
-            return Boolean(panel && findElement(elements, { key: "context-card" }))
-        },
-        "agentless session data",
+        (_elements, tree) => isAgentlessRefreshIdle(tree, agentless.id),
+        "the agentless refresh completion",
         30_000,
     )
     assert(

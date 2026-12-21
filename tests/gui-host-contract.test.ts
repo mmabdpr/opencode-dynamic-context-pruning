@@ -5,6 +5,7 @@ import path from "node:path"
 import ts from "typescript"
 import {
     assertVisibleRefreshState,
+    isAgentlessRefreshIdle,
     isRefreshComplete,
     isRefreshLoading,
     isVisibleRefreshLoading,
@@ -932,6 +933,69 @@ test("visual harness captures the visible Refresh loading state before scrolling
         source,
         /scrollCardIntoView\(context,\s*session\.id,\s*"oob-card"\)[\s\S]*?assertVisibleRefreshState\(tree,\s*session\.id\)/,
     )
+})
+
+test("agentless refresh wait requires the warning, enabled Refresh, and no loading indicator", () => {
+    const agentlessTree = (
+        options: { warning?: boolean; loading?: boolean; refreshDisabled?: boolean } = {},
+    ) => {
+        const elements: HarnessElement[] = [
+            {
+                path: REFRESH_PANEL_PATH,
+                key: "dcp-panel",
+                role: "panel",
+                label: null,
+                text: null,
+                disabled: false,
+                rect: [100, 100, 400, 300],
+            },
+            {
+                path: `${REFRESH_PANEL_PATH}/refresh`,
+                key: "label",
+                role: "button",
+                label: "Refresh",
+                text: "Refresh",
+                disabled: options.refreshDisabled ?? false,
+                rect: [350, 115, 80, 24],
+            },
+        ]
+        if (options.warning ?? true) {
+            elements.push({
+                path: `${REFRESH_PANEL_PATH}/agent-warning`,
+                key: "agent-warning",
+                role: "group",
+                label: null,
+                text: "No agent selected for this session.",
+                disabled: false,
+                rect: [120, 130, 200, 60],
+            })
+        }
+        if (options.loading) {
+            elements.push({
+                path: `${REFRESH_PANEL_PATH}/oob-card/#2`,
+                key: null,
+                role: "text",
+                label: null,
+                text: "Refreshing DCP stats…",
+                disabled: false,
+                rect: [130, 200, 200, 14],
+            })
+        }
+        return { elements, revision: 1, viewport: [1000, 800] }
+    }
+
+    assert.equal(isAgentlessRefreshIdle(agentlessTree(), REFRESH_SESSION), true)
+    assert.equal(isAgentlessRefreshIdle(agentlessTree({ warning: false }), REFRESH_SESSION), false)
+    assert.equal(isAgentlessRefreshIdle(agentlessTree({ loading: true }), REFRESH_SESSION), false)
+    assert.equal(
+        isAgentlessRefreshIdle(agentlessTree({ refreshDisabled: true }), REFRESH_SESSION),
+        false,
+    )
+    assert.equal(isAgentlessRefreshIdle(agentlessTree(), "ses_other"), false)
+
+    const source = read("scripts/visual/desktop-dcp.e2e.mjs")
+    assert.match(source, /isAgentlessRefreshIdle\(tree,\s*agentless\.id\)/)
+    assert.match(source, /isRefreshLoading\(tree,\s*agentless\.id\)/)
 })
 
 test("visual harness README pins the assigned Ubuntu VM and rules out QEMU and host captures", () => {
