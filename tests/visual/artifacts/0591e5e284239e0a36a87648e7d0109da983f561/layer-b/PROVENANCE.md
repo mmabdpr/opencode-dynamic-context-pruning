@@ -1,8 +1,8 @@
 # Layer B real-host capture provenance
 
 - Capture commit: `0591e5e284239e0a36a87648e7d0109da983f561`
-  (`manifest.json` `head`; parent of the submitted delivery commit that adds
-  this retained artifact directory).
+  (`manifest.json` `head`; an ancestor of the submitted delivery commit that
+  retains this artifact directory).
 - VM: `Parallels Desktop TestVM-Ubuntu26Arm-Clone-dcp`, Ubuntu 26.04 LTS
   aarch64 kernel 7.0.0-29-generic, OpenCode Desktop 2.6.4 (`opencode-rune`
   2.6.4 stable) Linux ARM64 AppImage.

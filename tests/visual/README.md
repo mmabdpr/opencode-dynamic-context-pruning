@@ -76,7 +76,7 @@ at
 `tests/visual/vm-runs/20261221T203745Z-ubuntu-dcp/`, including the uploaded
 guest script and guest command trace. The `manifest.json` `head` names the
 capture commit; the submitted delivery HEAD is the commit that retains that
-artifact directory (a child of the capture commit). Full gates and the
+artifact directory (a descendant of the capture commit). Full gates and the
 independent visual verdict are recorded at the submitted delivery HEAD, not at
 the capture commit alone. A retained head directory is immutable once reviewed;
 a newer valid head directory supersedes older ones.
