@@ -1244,7 +1244,12 @@ function nextDesktopTraceStem(trace, harness = nodeDesktopHarness) {
     }
 }
 
-function retainDesktopProcess(launched, artifactRoot, harness = nodeDesktopHarness) {
+function retainDesktopProcess(
+    launched,
+    artifactRoot,
+    harness = nodeDesktopHarness,
+    cleanupError = null,
+) {
     if (!launched || !artifactRoot) return null
     const fs = harness.fs
     const processDir = path.join(artifactRoot, "process")
@@ -1290,6 +1295,7 @@ function retainDesktopProcess(launched, artifactRoot, harness = nodeDesktopHarne
         error: launched.spawnError
             ? String(launched.spawnError.message ?? launched.spawnError)
             : null,
+        cleanupError: cleanupError ? String(cleanupError.message ?? cleanupError) : null,
     }
     const record = {
         ...baseRecord,
@@ -1354,7 +1360,7 @@ async function finishDesktopRun({
         }
     }
     try {
-        retainDesktopProcess(launched, artifactRoot, harness)
+        retainDesktopProcess(launched, artifactRoot, harness, cleanupError)
     } catch (error) {
         if (!cleanupError) cleanupError = error
     }
