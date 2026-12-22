@@ -615,10 +615,17 @@ test("syncCompressionBlocks deactivates blocks with missing origins and user dea
         deactivatedAt: 11,
         createdAt: 2,
     })
+    const alreadyInactive = buildBlock({
+        blockId: 5,
+        active: false,
+        compressMessageId: "gone",
+        createdAt: 3,
+    })
     state.prune.messages.blocksById.set(1, missing)
     state.prune.messages.blocksById.set(2, missingUnknown)
     state.prune.messages.blocksById.set(3, userOff)
     state.prune.messages.blocksById.set(4, userOffStamp)
+    state.prune.messages.blocksById.set(5, alreadyInactive)
     state.prune.messages.activeBlockIds.add(1)
 
     syncCompressionBlocks(state, logger(), messages)
@@ -630,6 +637,7 @@ test("syncCompressionBlocks deactivates blocks with missing origins and user dea
     assert.equal(userOff.active, false)
     assert.equal(typeof userOff.deactivatedAt, "number")
     assert.equal(userOffStamp.deactivatedAt, 11)
+    assert.equal(alreadyInactive.active, false)
     assert.equal(state.prune.messages.activeBlockIds.size, 0)
 })
 
@@ -1192,6 +1200,151 @@ test("prune warns when no user message is available for a summary", () => {
     prune(state, capture, buildConfig(), messages)
 
     assert.equal(warnings.includes("No user message found for compress summary"), true)
+})
+
+test("prune injects summaries at multiple anchors with the latest eligible user", () => {
+    const state = createSessionState()
+    const fixedText = (messageID: string, text: string): WithParts["parts"][number] =>
+        ({
+            id: `${messageID}-text`,
+            sessionID: SESSION,
+            messageID,
+            type: "text",
+            text,
+        }) as WithParts["parts"][number]
+
+    state.prune.messages.blocksById.set(
+        1,
+        buildBlock({ blockId: 1, anchorMessageId: "anchor-1", summary: "summary-one" }),
+    )
+    state.prune.messages.blocksById.set(
+        2,
+        buildBlock({ blockId: 2, anchorMessageId: "anchor-2", summary: "summary-two" }),
+    )
+    state.prune.messages.activeByAnchorMessageId.set("anchor-1", 1)
+    state.prune.messages.activeByAnchorMessageId.set("anchor-2", 2)
+
+    const messages: WithParts[] = [
+        userMessage("user-1", [fixedText("user-1", "first request")], {
+            agent: "agent-one",
+            model: { providerID: "lab", modelID: "model-one" },
+            time: { created: 1 },
+        }),
+        assistantMessage("anchor-1", [fixedText("anchor-1", "first answer")], {
+            time: { created: 2 },
+        }),
+        userMessage("ignored-user", []),
+        {
+            info: {
+                id: "malformed-user",
+                sessionID: SESSION,
+                role: "user",
+                time: { created: 3 },
+            },
+            parts: null,
+        } as unknown as WithParts,
+        userMessage("user-2", [fixedText("user-2", "second request")], {
+            agent: "agent-two",
+            model: { providerID: "lab", modelID: "model-two" },
+            time: { created: 4 },
+        }),
+        assistantMessage("anchor-2", [fixedText("anchor-2", "second answer")], {
+            time: { created: 5 },
+        }),
+    ]
+
+    prune(
+        state,
+        logger(),
+        buildConfig({ compress: { ...buildConfig().compress, mode: "range" } }),
+        messages,
+    )
+
+    assert.deepEqual(
+        messages.map((message) => message.info.id),
+        [
+            "user-1",
+            messages[1]!.info.id,
+            "anchor-1",
+            "ignored-user",
+            "malformed-user",
+            "user-2",
+            messages[6]!.info.id,
+            "anchor-2",
+        ],
+    )
+    assert.match(messages[1]!.info.id, /^msg_dcp_summary_/)
+    assert.match(messages[6]!.info.id, /^msg_dcp_summary_/)
+    assert.notEqual(messages[1]!.info.id, messages[6]!.info.id)
+    assert.equal((messages[1]!.parts[0] as { text: string }).text, "summary-one")
+    assert.equal((messages[6]!.parts[0] as { text: string }).text, "summary-two")
+    assert.equal((messages[1]!.info as { model?: { modelID: string } }).model?.modelID, "model-one")
+    assert.equal((messages[6]!.info as { model?: { modelID: string } }).model?.modelID, "model-two")
+    assert.equal((messages[1]!.info as { agent?: string }).agent, "agent-one")
+    assert.equal((messages[6]!.info as { agent?: string }).agent, "agent-two")
+})
+
+test("prune uses summaryBase for ignored-only histories and warns without one", () => {
+    const fixedPart = {
+        id: "ignored-text",
+        sessionID: SESSION,
+        messageID: "ignored",
+        type: "text",
+        text: "ignored content",
+        ignored: true,
+    } as WithParts["parts"][number]
+
+    const withBase = createSessionState()
+    withBase.prune.messages.blocksById.set(
+        1,
+        buildBlock({ blockId: 1, anchorMessageId: "anchor", summary: "fallback summary" }),
+    )
+    withBase.prune.messages.activeByAnchorMessageId.set("anchor", 1)
+    const base = userMessage("base", [
+        {
+            id: "base-text",
+            sessionID: SESSION,
+            messageID: "base",
+            type: "text",
+            text: "base content",
+        } as WithParts["parts"][number],
+    ])
+    const messagesWithBase = [userMessage("ignored", [fixedPart]), assistantMessage("anchor", [])]
+
+    prune(withBase, logger(), buildConfig(), messagesWithBase, base)
+
+    assert.equal(messagesWithBase.length, 3)
+    assert.equal(messagesWithBase[0]?.info.id, "ignored")
+    assert.match(messagesWithBase[1]?.info.id ?? "", /^msg_dcp_summary_/)
+    assert.equal((messagesWithBase[1]?.parts[0] as { text: string }).text, "fallback summary")
+    assert.equal(messagesWithBase[2]?.info.id, "anchor")
+
+    const warnings: string[] = []
+    const withoutBase = createSessionState()
+    withoutBase.prune.messages.blocksById.set(
+        1,
+        buildBlock({ blockId: 1, anchorMessageId: "anchor", summary: "fallback summary" }),
+    )
+    withoutBase.prune.messages.activeByAnchorMessageId.set("anchor", 1)
+    const messagesWithoutBase = [
+        userMessage("ignored", [fixedPart]),
+        assistantMessage("anchor", []),
+    ]
+    prune(
+        withoutBase,
+        {
+            warn: (message: string) => warnings.push(message),
+            info: () => {},
+        } as unknown as Logger,
+        buildConfig(),
+        messagesWithoutBase,
+    )
+
+    assert.equal(warnings.includes("No user message found for compress summary"), true)
+    assert.deepEqual(
+        messagesWithoutBase.map((message) => message.info.id),
+        ["ignored", "anchor"],
+    )
 })
 
 // ---------------------------------------------------------------------------

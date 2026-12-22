@@ -40,3 +40,36 @@ test("isIgnoredUserMessage only ignores user messages", () => {
     assert.equal(isIgnoredUserMessage(ignoredUserMessage), true)
     assert.equal(isIgnoredUserMessage(assistantMessage), false)
 })
+
+test("isIgnoredUserMessage classifies empty, all-ignored, and mixed user parts deterministically", () => {
+    const textPart = (id: string, ignored?: boolean): WithParts["parts"][number] =>
+        ({
+            id,
+            sessionID: "ses_message_utils",
+            messageID: "msg-user",
+            type: "text",
+            text: id,
+            ...(ignored === undefined ? {} : { ignored }),
+        }) as WithParts["parts"][number]
+
+    assert.equal(isIgnoredUserMessage(buildMessage("user", [textPart("empty-text")])), false)
+    assert.equal(
+        isIgnoredUserMessage(
+            buildMessage("user", [textPart("ignored-a", true), textPart("ignored-b", true)]),
+        ),
+        true,
+    )
+    assert.equal(
+        isIgnoredUserMessage(
+            buildMessage("user", [textPart("visible"), textPart("ignored", true)]),
+        ),
+        false,
+    )
+    assert.equal(
+        isIgnoredUserMessage({
+            info: buildMessage("user", []).info,
+            parts: null,
+        } as unknown as WithParts),
+        false,
+    )
+})

@@ -1,4 +1,4 @@
-import { analyzeContextTokens } from "../commands/context"
+import { getReportedContextTotal } from "../commands/context"
 import type { SessionState, WithParts } from "../state"
 import { isMessageCompacted } from "../state/utils"
 import { countAllMessageTokens } from "../token-utils"
@@ -27,8 +27,8 @@ export function scopeCompressionMessages(
 }
 
 export function recentContextMessages(state: SessionState, messages: WithParts[]): WithParts[] {
-    const breakdown = analyzeContextTokens(state, messages)
-    const budget = breakdown.total > 0 ? breakdown.total : (state.modelContextLimit ?? 0)
+    const reportedTotal = getReportedContextTotal(messages)
+    const budget = reportedTotal > 0 ? reportedTotal : (state.modelContextLimit ?? 0)
     if (budget <= 0) {
         return messages
     }

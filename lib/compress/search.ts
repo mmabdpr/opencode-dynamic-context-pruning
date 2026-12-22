@@ -16,12 +16,11 @@ export async function fetchSessionMessages(client: any, sessionId: string): Prom
 export function buildSearchContext(state: SessionState, rawMessages: WithParts[]): SearchContext {
     const rawMessagesById = new Map<string, WithParts>()
     const rawIndexById = new Map<string, number>()
-    for (const msg of rawMessages) {
-        rawMessagesById.set(msg.info.id, msg)
-    }
     for (let index = 0; index < rawMessages.length; index++) {
         const message = rawMessages[index]
-        rawIndexById.set(message.info.id, index)
+        const messageId = message.info.id
+        rawMessagesById.set(messageId, message)
+        rawIndexById.set(messageId, index)
     }
 
     const summaryByBlockId = new Map()
@@ -45,8 +44,8 @@ export function resolveBoundaryIds(
     state: SessionState,
     startId: string,
     endId: string,
+    lookup: Map<string, BoundaryReference> = buildBoundaryLookup(context, state),
 ): { startReference: BoundaryReference; endReference: BoundaryReference } {
-    const lookup = buildBoundaryLookup(context, state)
     const issues: string[] = []
     const parsedStartId = parseBoundaryId(startId, state.idFormat)
     const parsedEndId = parseBoundaryId(endId, state.idFormat)
@@ -202,7 +201,7 @@ export function resolveAnchorMessageId(startReference: BoundaryReference): strin
     return startReference.messageId
 }
 
-function buildBoundaryLookup(
+export function buildBoundaryLookup(
     context: SearchContext,
     state: SessionState,
 ): Map<string, BoundaryReference> {

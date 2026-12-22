@@ -1,5 +1,10 @@
 import type { CompressionBlock, SessionState } from "../state"
-import { resolveAnchorMessageId, resolveBoundaryIds, resolveSelection } from "./search"
+import {
+    buildBoundaryLookup,
+    resolveAnchorMessageId,
+    resolveBoundaryIds,
+    resolveSelection,
+} from "./search"
 import type { IdFormat } from "../message-ids"
 import type {
     BoundaryReference,
@@ -44,6 +49,7 @@ export function resolveRanges(
     searchContext: SearchContext,
     state: SessionState,
 ): ResolvedRangeCompression[] {
+    const boundaryLookup = buildBoundaryLookup(searchContext, state)
     return args.content.map((entry, index) => {
         const normalizedEntry = {
             startId: entry.startId.trim(),
@@ -56,6 +62,7 @@ export function resolveRanges(
             state,
             normalizedEntry.startId,
             normalizedEntry.endId,
+            boundaryLookup,
         )
         const selection = resolveSelection(searchContext, startReference, endReference)
 

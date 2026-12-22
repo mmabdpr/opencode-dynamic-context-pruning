@@ -3,7 +3,8 @@ import type { Logger } from "../logger"
 import type { PluginConfig } from "../config"
 import { isMessageCompacted } from "../state/utils"
 import { createSyntheticUserMessage, replaceBlockIdsWithBlocked } from "./utils"
-import { getLastUserMessage } from "./query"
+import { isMessageWithInfo } from "./shape"
+import { isIgnoredUserMessage } from "./query"
 import { formatBlockRef } from "../message-ids"
 
 export const PRUNED_TOOL_OUTPUT_REPLACEMENT =
@@ -126,14 +127,20 @@ const filterCompressedRanges = (
     }
 
     const result: WithParts[] = []
+    const pruneMessages = state.prune.messages
+    let lastUserMessage: WithParts | null = null
 
-    for (const msg of messages) {
+    for (let index = 0; index < messages.length; index++) {
+        const msg = messages[index]
         const msgId = msg.info.id
 
+        if (msg.info.role === "user" && isMessageWithInfo(msg) && !isIgnoredUserMessage(msg)) {
+            lastUserMessage = msg
+        }
+
         // Check if there's a summary to inject at this anchor point
-        const blockId = state.prune.messages.activeByAnchorMessageId.get(msgId)
-        const summary =
-            blockId !== undefined ? state.prune.messages.blocksById.get(blockId) : undefined
+        const blockId = pruneMessages.activeByAnchorMessageId.get(msgId)
+        const summary = blockId !== undefined ? pruneMessages.blocksById.get(blockId) : undefined
         if (summary) {
             const rawSummaryContent = (summary as { summary?: unknown }).summary
             if (
@@ -147,8 +154,7 @@ const filterCompressedRanges = (
                 })
             } else {
                 // Find user message for variant and as base for synthetic message
-                const msgIndex = messages.indexOf(msg)
-                const userMessage = getLastUserMessage(messages, msgIndex) ?? summaryBase
+                const userMessage = lastUserMessage ?? summaryBase
 
                 if (userMessage) {
                     const userInfo = userMessage.info as UserMessageDto
@@ -182,7 +188,7 @@ const filterCompressedRanges = (
         }
 
         // Skip messages that are in the prune list
-        const pruneEntry = state.prune.messages.byMessageId.get(msgId)
+        const pruneEntry = pruneMessages.byMessageId.get(msgId)
         if (pruneEntry && pruneEntry.activeBlockIds.length > 0) {
             continue
         }

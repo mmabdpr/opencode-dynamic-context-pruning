@@ -22,12 +22,16 @@ export const syncCompressionBlocks = (
         return
     }
 
-    const messageIds = new Set(messages.map((msg) => msg.info.id))
-    const previousActiveBlockIds = new Set<number>(
-        Array.from(messagesState.blocksById.values())
-            .filter((block) => block.active)
-            .map((block) => block.blockId),
-    )
+    const messageIds = new Set<string>()
+    for (const message of messages) {
+        messageIds.add(message.info.id)
+    }
+    const previousActiveBlockIds = new Set<number>()
+    for (const block of messagesState.blocksById.values()) {
+        if (block.active) {
+            previousActiveBlockIds.add(block.blockId)
+        }
+    }
 
     messagesState.activeBlockIds.clear()
     messagesState.activeByAnchorMessageId.clear()
@@ -91,12 +95,25 @@ export const syncCompressionBlocks = (
     }
 
     for (const entry of messagesState.byMessageId.values()) {
-        const allBlockIds = Array.isArray(entry.allBlockIds)
-            ? [...new Set(entry.allBlockIds.filter((id) => Number.isInteger(id) && id > 0))]
-            : []
+        const allBlockIds: number[] = []
+        if (Array.isArray(entry.allBlockIds)) {
+            const seen = new Set<number>()
+            for (const id of entry.allBlockIds) {
+                if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
+                    seen.add(id)
+                    allBlockIds.push(id)
+                }
+            }
+        }
 
+        const activeBlockIds: number[] = []
+        for (const id of allBlockIds) {
+            if (messagesState.activeBlockIds.has(id)) {
+                activeBlockIds.push(id)
+            }
+        }
         entry.allBlockIds = allBlockIds
-        entry.activeBlockIds = allBlockIds.filter((id) => messagesState.activeBlockIds.has(id))
+        entry.activeBlockIds = activeBlockIds
     }
 
     const nextActiveBlockIds = messagesState.activeBlockIds

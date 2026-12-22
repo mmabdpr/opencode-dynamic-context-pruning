@@ -129,33 +129,38 @@ function effectiveToolOutput(state: SessionState, part: ToolPartDto): string | u
     return undefined
 }
 
-export function analyzeContextTokens(state: SessionState, messages: WithParts[]): TokenBreakdown {
-    let lastAssistant: AssistantMessageDto | undefined
-    let lastAssistantMessage: WithParts | undefined
+interface ReportedUsage {
+    reportedTotal: number
+    lastAssistantMessage?: WithParts
+}
+
+function scanReportedUsage(messages: WithParts[]): ReportedUsage {
     for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i]
-        if (msg.info.role === "assistant") {
-            const assistantInfo = msg.info as AssistantMessageDto
-            const tokens = assistantInfo.tokens
-            if (
-                (tokens?.input ?? 0) > 0 ||
-                (tokens?.output ?? 0) > 0 ||
-                (tokens?.cache?.read ?? 0) > 0 ||
-                (tokens?.cache?.write ?? 0) > 0
-            ) {
-                lastAssistant = assistantInfo
-                lastAssistantMessage = msg
-                break
+        if (msg.info.role !== "assistant") {
+            continue
+        }
+        const tokens = (msg.info as AssistantMessageDto).tokens
+        const input = tokens?.input || 0
+        const output = tokens?.output || 0
+        const cacheRead = tokens?.cache?.read || 0
+        const cacheWrite = tokens?.cache?.write || 0
+        if (input > 0 || output > 0 || cacheRead > 0 || cacheWrite > 0) {
+            return {
+                reportedTotal: input + output + (tokens?.reasoning || 0) + cacheRead + cacheWrite,
+                lastAssistantMessage: msg,
             }
         }
     }
+    return { reportedTotal: 0 }
+}
 
-    const apiInput = lastAssistant?.tokens?.input || 0
-    const apiOutput = lastAssistant?.tokens?.output || 0
-    const apiReasoning = lastAssistant?.tokens?.reasoning || 0
-    const apiCacheRead = lastAssistant?.tokens?.cache?.read || 0
-    const apiCacheWrite = lastAssistant?.tokens?.cache?.write || 0
-    const reportedTotal = apiInput + apiOutput + apiReasoning + apiCacheRead + apiCacheWrite
+export function getReportedContextTotal(messages: WithParts[]): number {
+    return scanReportedUsage(messages).reportedTotal
+}
+
+export function analyzeContextTokens(state: SessionState, messages: WithParts[]): TokenBreakdown {
+    const { reportedTotal, lastAssistantMessage } = scanReportedUsage(messages)
 
     const userTextParts: string[] = []
     const assistantTextParts: string[] = []
@@ -165,7 +170,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
     const activeToolIds = new Set<string>()
     const prunedByMessageToolIds = new Set<string>()
     const allMessageIds = new Set<string>()
-    const injectedSummaryIds: string[] = []
+    const injectedSummaryIds = new Set<string>()
 
     for (const msg of messages) {
         allMessageIds.add(msg.info.id)
@@ -177,7 +182,7 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
         const isInjectedSummary = msg.info.id.startsWith(DCP_SUMMARY_PREFIX)
 
         if (isInjectedSummary && !isCompacted) {
-            injectedSummaryIds.push(msg.info.id)
+            injectedSummaryIds.add(msg.info.id)
         }
 
         for (const part of parts) {
@@ -227,14 +232,20 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
     }
 
     const prunedByToolIds = new Set<string>()
+    const prunedToolIds = new Set<string>(prunedByMessageToolIds)
     for (const id of allToolIds) {
         if (state.prune.tools.has(id)) {
             prunedByToolIds.add(id)
+            prunedToolIds.add(id)
         }
     }
 
-    const prunedToolIds = new Set<string>([...prunedByToolIds, ...prunedByMessageToolIds])
-    const toolsInContextCount = [...activeToolIds].filter((id) => !prunedByToolIds.has(id)).length
+    let toolsInContextCount = activeToolIds.size
+    for (const id of prunedByToolIds) {
+        if (activeToolIds.has(id)) {
+            toolsInContextCount--
+        }
+    }
 
     let prunedMessageCount = 0
     for (const [id, entry] of state.prune.messages.byMessageId) {
@@ -244,14 +255,20 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
     }
 
     let summaries = 0
-    if (injectedSummaryIds.length > 0) {
-        const injectedText = messages
-            .filter((msg) => injectedSummaryIds.includes(msg.info.id))
-            .flatMap((msg) => (Array.isArray(msg.parts) ? msg.parts : []))
-            .filter((part) => part.type === "text")
-            .map((part) => (part as TextPartDto).text || "")
-            .join("\n")
-        summaries = countTokens(injectedText)
+    if (injectedSummaryIds.size > 0) {
+        const injectedTextParts: string[] = []
+        for (const msg of messages) {
+            if (!injectedSummaryIds.has(msg.info.id)) {
+                continue
+            }
+            const parts = Array.isArray(msg.parts) ? msg.parts : []
+            for (const part of parts) {
+                if (part.type === "text") {
+                    injectedTextParts.push((part as TextPartDto).text || "")
+                }
+            }
+        }
+        summaries = countTokens(injectedTextParts.join("\n"))
     } else {
         for (const blockId of state.prune.messages.activeBlockIds) {
             const block = state.prune.messages.blocksById.get(blockId)
@@ -261,9 +278,13 @@ export function analyzeContextTokens(state: SessionState, messages: WithParts[])
         }
     }
 
-    const activeBlockCreatedAt = [...state.prune.messages.activeBlockIds]
-        .map((blockId) => state.prune.messages.blocksById.get(blockId)?.createdAt ?? 0)
-        .reduce((max, value) => Math.max(max, value), 0)
+    let activeBlockCreatedAt = 0
+    for (const blockId of state.prune.messages.activeBlockIds) {
+        activeBlockCreatedAt = Math.max(
+            activeBlockCreatedAt,
+            state.prune.messages.blocksById.get(blockId)?.createdAt ?? 0,
+        )
+    }
     const reportedFresh =
         !!lastAssistantMessage &&
         (activeBlockCreatedAt === 0 ||
