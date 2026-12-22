@@ -35,6 +35,7 @@ import {
     findElementByKeyPrefix,
     findInPanel,
     findVisiblePanel,
+    finishDesktopRun,
     gitHead,
     isPanelElement,
     isRefreshComplete,
@@ -42,6 +43,7 @@ import {
     isVisibleRefreshLoading,
     launchApp,
     log,
+    nodeDesktopHarness,
     openSession,
     panelForSession,
     parseArgs,
@@ -50,12 +52,10 @@ import {
     rectInside,
     resetPanelToTop,
     resizeWindow,
-    retainDesktopProcess,
     runRecordedCommand,
     scrollCardIntoView,
     settleTrust,
     sleep,
-    stopLaunchedApp,
     viewportSize,
     waitForTreeWithTrust,
 } from "./desktop-dcp.e2e.mjs"
@@ -1792,10 +1792,11 @@ function writeLayerBManifest(context) {
     return manifest
 }
 
-export async function canonicalMain(argv = process.argv.slice(2)) {
-    const options = parseArgs(argv)
+export async function canonicalMain(argv = process.argv.slice(2), runtime = {}) {
+    const { harness = nodeDesktopHarness, head: headOverride = null } = runtime
+    const options = parseArgs(argv, harness.env())
     if (options.check) {
-        const tree = JSON.parse(readFileSync(options.check, "utf8"))
+        const tree = JSON.parse(harness.fs.readFileSync(options.check, "utf8"))
         const report = checkPanelGeometry(tree, { width: options.widths[0] })
         if (!report.ok) {
             process.stderr.write(`${report.failures.join("\n")}\n`)
@@ -1817,7 +1818,7 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
             `real-host matrix requires --widths ${REAL_HOST_WIDTHS.join(",")}; 320/480 are Layer A only`,
         )
     }
-    const head = gitHead()
+    const head = headOverride ?? gitHead()
     const artifactRoot =
         options.artifacts ??
         path.join(repoRootDefault(), "tests", "visual", "artifacts", head, "layer-b")
@@ -1832,7 +1833,7 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
         home: null,
         servicePassword: null,
         sessions: null,
-        startedAt: new Date().toISOString(),
+        startedAt: harness.now().toISOString(),
         manifest: { steps: [] },
         controlFile: null,
         controlReset: 0,
@@ -1841,15 +1842,22 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
     }
     let launched = null
     let inspector = null
+    let completed = false
+    let failure = null
     try {
-        mkdirSync(artifactRoot, { recursive: true })
+        harness.fs.mkdirSync(artifactRoot, { recursive: true })
         if (options.attach) {
             assert(options.socket, "--attach requires --socket")
             context.home = process.env.DCP_E2E_HOME ?? process.env.HOME
             context.controlFile =
                 process.env.DCP_E2E_CONTROL_FILE ?? path.join(context.home, "dcp-e2e-control.json")
         } else {
-            launched = await launchApp(options)
+            launched = await launchApp(options, {
+                harness,
+                onSpawn: (handle) => {
+                    launched = handle
+                },
+            })
             options.socket = launched.socketPath
             context.home = launched.home
             context.controlFile = launched.controlFile
@@ -1879,12 +1887,28 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
         }
         const manifest = writeLayerBManifest(context)
         log(`wrote and validated ${manifest.steps.length} canonical captures to ${artifactRoot}`)
+        completed = true
+    } catch (error) {
+        failure = error
+        throw error
     } finally {
-        inspector?.close()
-        if (launched) {
-            const exit = await stopLaunchedApp(launched, { terminate: !options.keep })
-            launched.exit = exit
-            retainDesktopProcess(launched, context.artifactRoot)
+        let closeError = null
+        try {
+            inspector?.close()
+        } catch (error) {
+            closeError = error
+        }
+        await finishDesktopRun({
+            launched,
+            artifactRoot: context.artifactRoot,
+            keep: options.keep,
+            completed,
+            failure,
+            harness,
+        })
+        if (closeError) {
+            if (!failure) throw closeError
+            log(`[dcp-e2e] inspector close after failure also failed: ${closeError.message}`)
         }
     }
 }
