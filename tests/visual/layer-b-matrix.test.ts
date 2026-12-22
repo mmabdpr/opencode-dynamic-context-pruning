@@ -1060,6 +1060,7 @@ interface FakeDesktopHarness {
     connectInspector(socketPath: string): Promise<FakeInspector>
     inspectorTimeoutMs: number
     killError: Error | null
+    killErrors: Error[]
     waitForExitError: Error | null
 }
 
@@ -1075,7 +1076,7 @@ interface FakeDesktopHarnessOptions {
     pluginRoot?: string
     connectError?: Error | null
     spawnError?: Error | null
-    groupMember?: { ignoresSIGTERM?: boolean } | null
+    groupMember?: { ignoresSIGTERM?: boolean; ignoresSIGKILL?: boolean } | null
     leaderExitsBeforeCleanup?: boolean
 }
 
@@ -1123,7 +1124,10 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
         ...(options.env ?? {}),
     }
     const children = new Map<number, FakeChild>()
-    const groupMembers = new Map<number, { alive: boolean; ignoresSIGTERM: boolean }>()
+    const groupMembers = new Map<
+        number,
+        { alive: boolean; ignoresSIGTERM: boolean; ignoresSIGKILL: boolean }
+    >()
     const spawns: Array<{
         command: string
         args: string[]
@@ -1163,7 +1167,9 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
         stopLeader(child, signal)
         const member = groupMembers.get(pgid)
         if (member?.alive) {
-            if (signal === "SIGKILL" || !(signal === "SIGTERM" && member.ignoresSIGTERM)) {
+            if (signal === "SIGKILL" && !member.ignoresSIGKILL) {
+                member.alive = false
+            } else if (signal === "SIGTERM" && !member.ignoresSIGTERM) {
                 member.alive = false
             }
         }
@@ -1212,6 +1218,7 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
                     groupMembers.set(pid, {
                         alive: true,
                         ignoresSIGTERM: options.groupMember.ignoresSIGTERM ?? false,
+                        ignoresSIGKILL: options.groupMember.ignoresSIGKILL ?? false,
                     })
                 }
             }
@@ -1243,6 +1250,10 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
                 const error = harness.killError
                 harness.killError = null
                 throw error
+            }
+            if (harness.killErrors.length > 0) {
+                const error = harness.killErrors.shift()
+                if (error) throw error
             }
             const targetPid = Math.abs(pid)
             if (!children.has(targetPid)) throw new Error(`ESRCH ${pid}`)
@@ -1277,6 +1288,7 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
         },
         inspectorTimeoutMs: options.inspectorTimeoutMs ?? 500,
         killError: null,
+        killErrors: [],
         waitForExitError: null,
     }
     return {
@@ -1496,6 +1508,129 @@ test("cleanup escalates to SIGKILL when a group member survives leader SIGTERM",
     ])
     assert.equal(spawned.exit.signal, "SIGTERM")
     assert.equal(spawned.exit.termination, "SIGKILL:process-group")
+})
+
+test("cleanup reports unconfirmed shutdown when the process group survives SIGKILL while retaining logs", async () => {
+    const traceDir = "/guest-trace-group-unconfirmed"
+    const artifactRoot = "/guest-artifacts/layer-b"
+    const fake = createFakeDesktopHarness({
+        traceDir,
+        ready: false,
+        groupMember: { ignoresSIGTERM: true, ignoresSIGKILL: true },
+    })
+    let spawned: any = null
+    let failure: unknown = null
+    try {
+        await launchApp(desktopLaunchOptions(fake, { keep: true }), {
+            harness: fake.harness,
+            onSpawn: (handle: any) => {
+                spawned = handle
+            },
+        })
+    } catch (error) {
+        failure = error
+    }
+    assert.ok(failure instanceof Error)
+    assert.ok(spawned)
+    assert.match(failure.message, /inspector socket .* did not become ready/)
+    const cleanupResult = await finishDesktopRun({
+        launched: spawned,
+        artifactRoot,
+        keep: true,
+        completed: false,
+        failure,
+        harness: fake.harness,
+    })
+    assert.ok(cleanupResult instanceof Error)
+    assert.match(
+        cleanupResult.message,
+        /Desktop process group 53865 did not shut down after SIGKILL/,
+    )
+    assert.equal(fake.harness.processGroupAlive(spawned.child.pid), true)
+    assert.deepEqual(fake.kills, [
+        { pid: -spawned.child.pid, signal: "SIGTERM" },
+        { pid: -spawned.child.pid, signal: "SIGKILL" },
+    ])
+    assert.match(failure.message, /inspector socket .* did not become ready/)
+    const fullStdout = "child-1-initial-stdout\nchild-1-final-stdout\n"
+    const fullStderr = "child-1-initial-stderr\nchild-1-final-stderr\n"
+    assert.equal(fake.fs.readFileSync(`${artifactRoot}/process/desktop.stdout.log`), fullStdout)
+    assert.equal(fake.fs.readFileSync(`${artifactRoot}/process/desktop.stderr.log`), fullStderr)
+    const artifactRecord = JSON.parse(
+        fake.fs.readFileSync(`${artifactRoot}/process/desktop-process.json`),
+    )
+    assert.equal(artifactRecord.signal, "SIGTERM")
+    assert.equal(artifactRecord.termination, null)
+    const traceRecord = JSON.parse(
+        fake.fs.readFileSync(`${traceDir}/commands.ndjson`, "utf8").trim(),
+    )
+    assert.equal(traceRecord.signal, "SIGTERM")
+    assert.equal(traceRecord.termination, null)
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stdoutFile)),
+        fullStdout,
+    )
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stderrFile)),
+        fullStderr,
+    )
+})
+
+test("cleanup reports unconfirmed shutdown when group signals fail after the leader exits", async () => {
+    const traceDir = "/guest-trace-group-signal-failure"
+    const artifactRoot = "/guest-artifacts/layer-b"
+    const fake = createFakeDesktopHarness({
+        traceDir,
+        ready: false,
+        leaderExitsBeforeCleanup: true,
+        groupMember: { ignoresSIGTERM: true, ignoresSIGKILL: true },
+    })
+    let spawned: any = null
+    let failure: unknown = null
+    try {
+        await launchApp(desktopLaunchOptions(fake, { keep: true }), {
+            harness: fake.harness,
+            onSpawn: (handle: any) => {
+                spawned = handle
+            },
+        })
+    } catch (error) {
+        failure = error
+    }
+    assert.ok(failure instanceof Error)
+    assert.ok(spawned)
+    assert.equal(spawned.child.exitCode, 1)
+    fake.harness.killErrors = [
+        new Error("kill group SIGTERM denied"),
+        new Error("kill group SIGKILL denied"),
+    ]
+    const cleanupResult = await finishDesktopRun({
+        launched: spawned,
+        artifactRoot,
+        keep: true,
+        completed: false,
+        failure,
+        harness: fake.harness,
+    })
+    assert.ok(cleanupResult instanceof Error)
+    assert.match(
+        cleanupResult.message,
+        /Desktop process group 53865 did not shut down after SIGKILL: kill group SIGKILL denied/,
+    )
+    assert.equal(fake.harness.processGroupAlive(spawned.child.pid), true)
+    assert.deepEqual(fake.kills, [
+        { pid: -spawned.child.pid, signal: "SIGTERM" },
+        { pid: -spawned.child.pid, signal: "SIGKILL" },
+    ])
+    assert.match(failure.message, /inspector socket .* did not become ready/)
+    assert.equal(
+        fake.fs.readFileSync(`${artifactRoot}/process/desktop.stdout.log`),
+        "child-1-initial-stdout\nchild-1-final-stdout\n",
+    )
+    assert.equal(
+        fake.fs.readFileSync(`${artifactRoot}/process/desktop.stderr.log`),
+        "child-1-initial-stderr\nchild-1-final-stderr\n",
+    )
 })
 
 test("asynchronous spawn error aborts readiness and records the failed launch without signaling or waiting on a missing pid", async () => {

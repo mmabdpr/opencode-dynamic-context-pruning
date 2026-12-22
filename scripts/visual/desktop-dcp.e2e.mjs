@@ -1156,6 +1156,7 @@ async function stopLaunchedApp(launched, options = {}) {
     }
     const leaderAlive = () => child.exitCode === null && child.signalCode === null
     let termination = null
+    let signalError = null
     if (options.terminate !== false) {
         const leaderWasAlive = leaderAlive()
         const groupWasAlive = harness.processGroupAlive(pid)
@@ -1165,14 +1166,17 @@ async function stopLaunchedApp(launched, options = {}) {
             try {
                 harness.kill(-pid, "SIGTERM")
                 termination = "SIGTERM:process-group"
-            } catch {
+            } catch (error) {
                 if (leaderAlive()) {
                     try {
                         child.kill("SIGTERM")
                         termination = "SIGTERM:process"
                     } catch {
                         termination = null
+                        signalError = error
                     }
+                } else {
+                    signalError = error
                 }
             }
             let leaderTimedOut = false
@@ -1190,18 +1194,34 @@ async function stopLaunchedApp(launched, options = {}) {
                 try {
                     harness.kill(-pid, "SIGKILL")
                     termination = "SIGKILL:process-group"
-                } catch {
+                    signalError = null
+                } catch (error) {
                     if (leaderAlive()) {
                         try {
                             child.kill("SIGKILL")
                             termination = "SIGKILL:process"
+                            signalError = null
                         } catch {
-                            // The process disappeared while terminating.
+                            signalError = error
                         }
+                    } else {
+                        signalError = error
                     }
                 }
-                await waitForProcessGroupExit(pid, 2_000, harness)
-                if (leaderAlive()) await harness.waitForExit(child, 2_000)
+                const finalGroup = await waitForProcessGroupExit(pid, 2_000, harness)
+                let finalLeaderTimedOut = false
+                if (leaderAlive()) {
+                    const finalLeader = await harness.waitForExit(child, 2_000)
+                    finalLeaderTimedOut = finalLeader.timedOut
+                }
+                if (finalGroup.timedOut || finalLeaderTimedOut) {
+                    const detail = signalError
+                        ? `: ${signalError.message ?? String(signalError)}`
+                        : ""
+                    throw new Error(
+                        `Desktop process group ${pid} did not shut down after SIGKILL${detail}`,
+                    )
+                }
             }
         }
     }
