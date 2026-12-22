@@ -245,7 +245,10 @@ guardrail. The unit tests in `tests/visual/layer-b-review.test.ts` use injected
 memory I/O with fake artifacts and cover every failure mode, a passing review,
 unresolvable 40-hex SHAs, CLI exit codes, and a structural smoke check of the
 real 84-step retained set; none of them fabricate a committed verdict or PNG.
-CI needs no git history for the checker.
+The structural smoke check derives the expected capture head from the newest
+unmarked artifacts directory via the checker selection and matches it against
+the manifest head, so new captures need no test edit. CI needs no git history
+for the checker.
 
 The reviewed set is the newest artifact head directory that contains
 `layer-b/manifest.json` and no root-level `SUPERSEDED`/`SUPERSEDED.md` or

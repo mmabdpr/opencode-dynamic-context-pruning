@@ -730,14 +730,15 @@ test("real retained 84-step artifact manifest is structurally valid without fabr
     const root = fileURLToPath(new URL("./artifacts", import.meta.url))
     const io = createNodeReviewIo(root)
     const report = checkLayerBReview(io, LAYER_A_MATRIX)
-    assert.equal(report.head, "4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f")
+    assert.match(report.head, /^[0-9a-f]{40}$/)
     assert.equal(report.steps, 84)
 
     const files = io.listFiles(report.head)
     assert.equal(files.filter((file: string) => file.endsWith(".png")).length, 84)
     assert.equal(files.filter((file: string) => file.endsWith(".tree.json")).length, 84)
 
-    const manifest = io.readJson(report.head, "manifest.json")
+    const manifest = io.readJson(report.head, "manifest.json") as TestManifest
+    assert.equal(report.head, manifest.head)
     const manifestIo = {
         readTree: (relative: string) => io.readJson(report.head, relative),
         readPng: (relative: string) => {
