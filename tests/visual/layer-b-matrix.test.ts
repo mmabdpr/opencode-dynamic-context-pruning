@@ -1563,11 +1563,15 @@ test("cleanup reports unconfirmed shutdown when the process group survives SIGKI
     )
     assert.equal(artifactRecord.signal, "SIGTERM")
     assert.equal(artifactRecord.termination, null)
+    assert.equal(artifactRecord.error, null)
+    assert.equal(artifactRecord.cleanupError, cleanupResult.message)
     const traceRecord = JSON.parse(
         fake.fs.readFileSync(`${traceDir}/commands.ndjson`, "utf8").trim(),
     )
     assert.equal(traceRecord.signal, "SIGTERM")
     assert.equal(traceRecord.termination, null)
+    assert.equal(traceRecord.error, null)
+    assert.equal(traceRecord.cleanupError, cleanupResult.message)
     assert.equal(
         fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stdoutFile)),
         fullStdout,
@@ -1706,12 +1710,14 @@ test("asynchronous spawn error aborts readiness and records the failed launch wi
     assert.equal(artifactRecord.signal, null)
     assert.equal(artifactRecord.termination, null)
     assert.equal(artifactRecord.error, "spawn /missing/opencode ENOENT")
+    assert.equal(artifactRecord.cleanupError, null)
     assert.equal(artifactRecord.stdoutFile, "process/desktop.stdout.log")
     assert.equal(artifactRecord.stderrFile, "process/desktop.stderr.log")
     const traceRecord = JSON.parse(
         fake.fs.readFileSync(`${traceDir}/commands.ndjson`, "utf8").trim(),
     )
     assert.equal(traceRecord.error, "spawn /missing/opencode ENOENT")
+    assert.equal(traceRecord.cleanupError, null)
     assert.equal(traceRecord.pid, null)
     assert.equal(traceRecord.exitCode, null)
     assert.equal(traceRecord.signal, null)
@@ -1751,11 +1757,18 @@ test("cleanup errors after readiness failure preserve the original error and sti
     assert.ok(cleanupResult instanceof Error)
     assert.equal(cleanupResult.message, "wait failed")
     assert.equal(spawned.child.signalCode, "SIGTERM")
+    const artifactRecord = JSON.parse(
+        fake.fs.readFileSync(`${artifactRoot}/process/desktop-process.json`),
+    )
+    assert.equal(artifactRecord.error, null)
+    assert.equal(artifactRecord.cleanupError, "wait failed")
     const traceRecord = JSON.parse(
         fake.fs.readFileSync(`${traceDir}/commands.ndjson`, "utf8").trim(),
     )
     assert.equal(traceRecord.signal, "SIGTERM")
     assert.equal(traceRecord.termination, null)
+    assert.equal(traceRecord.error, null)
+    assert.equal(traceRecord.cleanupError, "wait failed")
     assert.equal(
         fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stdoutFile)),
         "child-1-initial-stdout\nchild-1-final-stdout\n",
