@@ -62,6 +62,7 @@ const FIXED_NOW = 1_700_000_000_000
 const fixedNow = () => FIXED_NOW
 
 interface MemoryIoHooks {
+    beforeRead?: (path: string) => Promise<void> | void
     beforeWrite?: (path: string, content: string) => Promise<void> | void
     afterRead?: (path: string, content: string) => Promise<void> | void
     beforeRenameSync?: (from: string, to: string) => void
@@ -87,6 +88,7 @@ interface MemoryIo {
     }
     unreadable: Set<string>
     hooks: MemoryIoHooks
+    reads: string[]
     writes: string[]
     renames: Array<{ from: string; to: string }>
     unlinks: string[]
@@ -103,6 +105,7 @@ function memoryIo(): MemoryIo {
     const failures: MemoryIo["failures"] = {}
     const unreadable = new Set<string>()
     const hooks: MemoryIoHooks = {}
+    const reads: string[] = []
     const writes: string[] = []
     const renames: Array<{ from: string; to: string }> = []
     const unlinks: string[] = []
@@ -116,6 +119,7 @@ function memoryIo(): MemoryIo {
         failures,
         unreadable,
         hooks,
+        reads,
         writes,
         renames,
         unlinks,
@@ -131,6 +135,7 @@ function memoryIo(): MemoryIo {
                 dirs.add(path)
             },
             readFile: async (path) => {
+                reads.push(path)
                 if (failures.readFile) {
                     throw failures.readFile
                 }
@@ -141,6 +146,7 @@ function memoryIo(): MemoryIo {
                 if (content === undefined) {
                     throw new Error(`ENOENT: ${path}`)
                 }
+                await hooks.beforeRead?.(path)
                 await hooks.afterRead?.(path, content)
                 return content
             },
@@ -248,6 +254,20 @@ function sessionFile(baseDir: string, sessionId: string): string {
 /** Flush fire-and-forget saves before a test asserts their disk effect. */
 function flushAsync(): Promise<void> {
     return new Promise((resolve) => setImmediate(resolve))
+}
+
+/**
+ * Yield at most the given number of event-loop turns while waiting for a
+ * condition, returning whether it became true.
+ */
+async function waitForTurns(condition: () => boolean, maxTurns = 32): Promise<boolean> {
+    for (let turn = 0; turn < maxTurns; turn++) {
+        if (condition()) {
+            return true
+        }
+        await flushAsync()
+    }
+    return condition()
 }
 
 function validPersisted(overrides: Partial<PersistedSessionState> = {}): PersistedSessionState {
@@ -708,6 +728,258 @@ test("loadAllSessionStats aggregates valid files and ignores everything else", a
         totalMessages: 0,
         sessionCount: 0,
     })
+})
+
+test("loadAllSessionStats scans each top-level json entry once with legacy totals", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const dir = "/mem/dcp"
+    const zeros = { totalTokens: 0, totalTools: 0, totalMessages: 0, sessionCount: 0 }
+
+    // A missing directory returns zero totals without listing or reading.
+    assert.deepEqual(await loadAllSessionStats(logger, options), zeros)
+    assert.equal(memory.reads.length, 0)
+    assert.equal(memory.writes.length, 0)
+
+    memory.dirs.add(dir)
+    memory.files.set(
+        sessionFile(dir, "ses_full"),
+        JSON.stringify(
+            validPersisted({
+                prune: {
+                    tools: { a: 1, b: 2 },
+                    messages: {
+                        byMessageId: { m1: {}, m2: {}, m3: {} } as any,
+                        blocksById: {},
+                        activeBlockIds: [],
+                        activeByAnchorMessageId: {},
+                        nextBlockId: 1,
+                        nextRunId: 1,
+                    },
+                },
+                stats: { pruneTokenCounter: 1, totalPruneTokens: 7 },
+            }),
+        ),
+    )
+    memory.files.set(
+        sessionFile(dir, "ses_x.active"),
+        JSON.stringify(
+            validPersisted({
+                prune: { tools: { only: 1 } },
+                stats: { pruneTokenCounter: 1, totalPruneTokens: 5 },
+            }),
+        ),
+    )
+    memory.files.set(
+        sessionFile(dir, "ses_partial"),
+        JSON.stringify({ stats: { totalPruneTokens: 3 }, prune: {} }),
+    )
+    memory.files.set(
+        sessionFile(dir, "ses_no_tools"),
+        JSON.stringify({
+            stats: { totalPruneTokens: 2 },
+            prune: { messages: { byMessageId: { mm: {} } } },
+        }),
+    )
+    memory.files.set(
+        sessionFile(dir, "ses_no_messages"),
+        JSON.stringify({ stats: { totalPruneTokens: 1 }, prune: { tools: { t: 1 } } }),
+    )
+    memory.files.set(
+        sessionFile(dir, "ses_no_token"),
+        JSON.stringify({ stats: {}, prune: { tools: {} } }),
+    )
+    memory.files.set(
+        sessionFile(dir, "ses_zero"),
+        JSON.stringify(validPersisted({ stats: { pruneTokenCounter: 0, totalPruneTokens: 0 } })),
+    )
+    memory.files.set(
+        sessionFile(dir, "ses_no_prune"),
+        JSON.stringify({ stats: { totalPruneTokens: 9 } }),
+    )
+    memory.files.set(sessionFile(dir, "ses_null"), "null")
+    memory.files.set(sessionFile(dir, "ses_broken"), "{not json")
+    memory.files.set(
+        sessionFile(dir, "ses_unreadable"),
+        JSON.stringify({ stats: { totalPruneTokens: 77 } }),
+    )
+    memory.unreadable.add(sessionFile(dir, "ses_unreadable"))
+    memory.files.set(join(dir, "notes.txt"), "ignored")
+    memory.files.set(
+        join(dir, "locks", "registry.json"),
+        JSON.stringify(validPersisted({ stats: { pruneTokenCounter: 1, totalPruneTokens: 1000 } })),
+    )
+
+    const expectedJsonFiles = [
+        "ses_full.json",
+        "ses_x.active.json",
+        "ses_partial.json",
+        "ses_no_tools.json",
+        "ses_no_messages.json",
+        "ses_no_token.json",
+        "ses_zero.json",
+        "ses_no_prune.json",
+        "ses_null.json",
+        "ses_broken.json",
+        "ses_unreadable.json",
+    ].map((file) => join(dir, file))
+
+    assert.deepEqual(await loadAllSessionStats(logger, options), {
+        totalTokens: 18,
+        totalTools: 4,
+        totalMessages: 4,
+        sessionCount: 5,
+    })
+    assert.deepEqual(memory.reads, expectedJsonFiles)
+    assert.equal(memory.reads.includes(join(dir, "notes.txt")), false)
+    assert.equal(memory.reads.includes(join(dir, "locks", "registry.json")), false)
+    assert.equal(memory.writes.length, 0)
+
+    const readsBeforeFailure = memory.reads.length
+    memory.failures.readdir = new Error("denied")
+    assert.deepEqual(await loadAllSessionStats(logger, options), zeros)
+    assert.equal(memory.reads.length, readsBeforeFailure)
+    assert.equal(memory.writes.length, 0)
+})
+
+test("loadAllSessionStats skips a record that throws during folding and keeps later records", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const dir = "/mem/dcp"
+    memory.dirs.add(dir)
+    const record = (tokens: unknown) =>
+        JSON.stringify({
+            prune: {
+                tools: { t: 1 },
+                messages: { byMessageId: { m: {} } },
+            },
+            stats: { totalPruneTokens: tokens },
+        })
+    memory.files.set(sessionFile(dir, "ses_before"), record(2))
+    memory.files.set(sessionFile(dir, "ses_throws"), record({ toString: null }))
+    memory.files.set(sessionFile(dir, "ses_after"), record(13))
+
+    const events = { debug: [] as string[], warn: [] as string[] }
+    const fakeLogger = {
+        debug: (message: string) => events.debug.push(message),
+        warn: (message: string) => events.warn.push(message),
+    } as unknown as typeof logger
+
+    assert.deepEqual(await loadAllSessionStats(fakeLogger, options), {
+        totalTokens: 15,
+        totalTools: 2,
+        totalMessages: 2,
+        sessionCount: 2,
+    })
+    assert.deepEqual(events.warn, [])
+    assert.deepEqual(events.debug, ["Loaded all-time stats"])
+    assert.equal(memory.reads.length, 3)
+    assert.equal(memory.writes.length, 0)
+})
+
+test("loadAllSessionStats bounds concurrent reads and folds batches in listing order", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const dir = "/mem/dcp"
+    memory.dirs.add(dir)
+    const tokens = [1e16, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    const paths = tokens.map((token, index) => {
+        const path = sessionFile(dir, `ses_${index}`)
+        memory.files.set(
+            path,
+            JSON.stringify({
+                prune: {
+                    tools: { [`tool-${index}`]: 1 },
+                    messages: { byMessageId: { [`msg-${index}`]: {} } },
+                },
+                stats: { pruneTokenCounter: 1, totalPruneTokens: token },
+            }),
+        )
+        return path
+    })
+    memory.files.set(join(dir, "notes.txt"), "ignored")
+    memory.files.set(
+        join(dir, "locks", "registry.json"),
+        JSON.stringify({
+            prune: { tools: { locked: 1 }, messages: { byMessageId: { locked: {} } } },
+            stats: { pruneTokenCounter: 1, totalPruneTokens: 99 },
+        }),
+    )
+
+    const gates = new Map<string, () => void>()
+    const completionOrder: string[] = []
+    let inFlight = 0
+    let peak = 0
+    let gated = true
+    memory.hooks.beforeRead = (path) => {
+        inFlight++
+        peak = Math.max(peak, inFlight)
+        if (!gated) {
+            return
+        }
+        return new Promise<void>((resolve) => {
+            gates.set(path, () => {
+                gates.delete(path)
+                resolve()
+            })
+        })
+    }
+    memory.hooks.afterRead = (path) => {
+        completionOrder.push(path)
+        inFlight--
+    }
+    const releaseAllGates = () => {
+        for (const release of [...gates.values()]) {
+            release()
+        }
+    }
+
+    const scan = loadAllSessionStats(logger, options)
+    try {
+        const firstBatchStarted = await waitForTurns(() => gates.size >= 8)
+        assert.ok(firstBatchStarted, `expected 8 reads to start, observed ${gates.size}`)
+        assert.deepEqual(memory.reads, paths.slice(0, 8))
+        assert.ok(peak > 1, `expected overlapping reads, saw peak ${peak}`)
+        assert.ok(peak <= 8, `expected at most 8 reads in flight, saw peak ${peak}`)
+        assert.equal(peak, 8)
+
+        // Finish the first batch in reverse listing order.
+        for (const path of [...paths.slice(0, 8)].reverse()) {
+            gates.get(path)!()
+        }
+        const nextBatchStarted = await waitForTurns(() => memory.reads.length === paths.length)
+        assert.ok(
+            nextBatchStarted,
+            `expected next batch to start, observed ${memory.reads.length} reads`,
+        )
+        assert.deepEqual(completionOrder, [...paths.slice(0, 8)].reverse())
+        assert.deepEqual(memory.reads, paths)
+
+        for (const path of [...paths.slice(8)].reverse()) {
+            gates.get(path)!()
+        }
+
+        const stats = await scan
+        assert.deepEqual(stats, {
+            totalTokens: tokens.reduce((total, token) => total + token, 0),
+            totalTools: 10,
+            totalMessages: 10,
+            sessionCount: 10,
+        })
+        assert.deepEqual(completionOrder, [
+            ...[...paths.slice(0, 8)].reverse(),
+            ...[...paths.slice(8)].reverse(),
+        ])
+        assert.equal(memory.reads.length, paths.length)
+        assert.equal(memory.reads.includes(join(dir, "notes.txt")), false)
+        assert.equal(memory.reads.includes(join(dir, "locks", "registry.json")), false)
+        assert.equal(memory.writes.length, 0)
+        assert.equal(inFlight, 0)
+    } finally {
+        gated = false
+        releaseAllGates()
+        await scan
+    }
 })
 
 test("storage directory resolves from injected XDG_DATA_HOME and home fallback", async () => {

@@ -4,7 +4,7 @@
  */
 
 import type { Logger } from "../logger"
-import type { SessionState, WithParts } from "../state"
+import type { PruneMessagesState, SessionState, WithParts } from "../state"
 import { sendIgnoredMessage } from "../ui/notification"
 import { formatTokenCount } from "../ui/utils"
 import {
@@ -13,7 +13,6 @@ import {
     type StorageOptions,
 } from "../state/persistence"
 import { getCurrentParams } from "../token-utils"
-import { getActiveCompressionTargets } from "./compression-targets"
 
 export interface StatsCommandContext {
     client: any
@@ -123,6 +122,57 @@ export async function handleStatsCommand(ctx: StatsCommandContext): Promise<void
     })
 }
 
+interface DurationEntry {
+    displayId: number
+    durationMs: number
+}
+
+/**
+ * Sum active compression durations using the same grouping and ordering as
+ * `getActiveCompressionTargets` without building targets: range blocks clamp
+ * individually at zero, message runs take one zero-seeded maximum per runId,
+ * and entries sum in legacy display-ID order.
+ */
+function activeCompressionDurationMs(messagesState: PruneMessagesState): number {
+    const entries: DurationEntry[] = []
+    const messageRuns = new Map<number, DurationEntry>()
+
+    for (const blockId of messagesState.activeBlockIds) {
+        const block = messagesState.blocksById.get(blockId)
+        if (!block || !block.active) {
+            continue
+        }
+        if (block.mode === "message") {
+            const existing = messageRuns.get(block.runId)
+            if (existing) {
+                existing.displayId = Math.min(existing.displayId, block.blockId)
+                existing.durationMs = Math.max(existing.durationMs, block.durationMs)
+                continue
+            }
+            messageRuns.set(block.runId, {
+                displayId: block.blockId,
+                durationMs: Math.max(0, block.durationMs),
+            })
+            continue
+        }
+        entries.push({
+            displayId: block.blockId,
+            durationMs: Math.max(0, block.durationMs),
+        })
+    }
+
+    for (const entry of messageRuns.values()) {
+        entries.push(entry)
+    }
+    entries.sort((a, b) => a.displayId - b.displayId)
+
+    let totalDurationMs = 0
+    for (const entry of entries) {
+        totalDurationMs += entry.durationMs
+    }
+    return totalDurationMs
+}
+
 export async function buildStatsReport(
     state: SessionState,
     logger: Logger,
@@ -133,10 +183,7 @@ export async function buildStatsReport(
         (total, block) => (block.active ? total + block.summaryTokens : total),
         0,
     )
-    const sessionDurationMs = getActiveCompressionTargets(state.prune.messages).reduce(
-        (total, target) => total + target.durationMs,
-        0,
-    )
+    const sessionDurationMs = activeCompressionDurationMs(state.prune.messages)
 
     const prunedToolIds = new Set<string>(state.prune.tools.keys())
     for (const block of state.prune.messages.blocksById.values()) {

@@ -1528,6 +1528,112 @@ test("stats: buildStatsReport aggregates active blocks, tools, and messages", as
     assert.deepEqual(report.allTime, EMPTY_ALL_TIME)
 })
 
+test("stats: duration reducer matches legacy targets for mixed modes and edge cases", async () => {
+    const state = createSessionState()
+    const messages = state.prune.messages
+
+    addBlock(state, makeBlock({ blockId: 1, durationMs: 0.1 }))
+    addBlock(state, makeBlock({ blockId: 3, durationMs: 0.3 }))
+    addBlock(state, makeBlock({ blockId: 2, durationMs: 0.2 }))
+    addBlock(state, makeBlock({ blockId: 4, durationMs: -50 }))
+    addBlock(state, makeBlock({ blockId: 5, durationMs: 0 }))
+    addBlock(state, makeBlock({ blockId: 6, active: false, durationMs: 500 }))
+    messages.blocksById.set(7, makeBlock({ blockId: 7, active: true, durationMs: 900 }))
+    addBlock(state, makeBlock({ blockId: 11, runId: 20, mode: "message", durationMs: 40 }))
+    addBlock(state, makeBlock({ blockId: 9, runId: 20, mode: "message", durationMs: 225 }))
+    addBlock(state, makeBlock({ blockId: 13, runId: 21, mode: "message", durationMs: -10 }))
+    addBlock(state, makeBlock({ blockId: 12, runId: 21, mode: "message", durationMs: -20 }))
+    addBlock(
+        state,
+        makeBlock({
+            blockId: 14,
+            runId: 22,
+            mode: "range",
+            durationMs: 30,
+            parentBlockIds: [6, 7],
+            consumedBlockIds: [999],
+            includedBlockIds: [5],
+        }),
+    )
+
+    // Reference active ids out of display-ID order, plus an inactive id and a
+    // missing id. Block 7 is active but unreferenced and only linked naturally.
+    messages.activeBlockIds.clear()
+    for (const id of [14, 13, 12, 11, 9, 6, 5, 4, 3, 2, 1, 999]) {
+        messages.activeBlockIds.add(id)
+    }
+
+    const legacyDurationMs = getActiveCompressionTargets(messages).reduce(
+        (total, target) => total + target.durationMs,
+        0,
+    )
+    const storage = memoryStorage("/virtual/stats-duration")
+    storage.dirs.add("/virtual/stats-duration")
+    const report = await buildStatsReport(state, logger, storage.options)
+
+    assert.equal(report.sessionDurationMs, legacyDurationMs)
+    assert.equal(report.sessionDurationMs, 255.6)
+})
+
+test("stats: duration sums scalar entries in legacy display-ID order", async () => {
+    const state = createSessionState()
+    const messages = state.prune.messages
+    addBlock(state, makeBlock({ blockId: 1, durationMs: 1e16 }))
+    addBlock(state, makeBlock({ blockId: 2, durationMs: 1 }))
+    addBlock(state, makeBlock({ blockId: 3, durationMs: 1 }))
+    messages.activeBlockIds.clear()
+    messages.activeBlockIds.add(3)
+    messages.activeBlockIds.add(2)
+    messages.activeBlockIds.add(1)
+
+    const legacyDurationMs = getActiveCompressionTargets(messages).reduce(
+        (total, target) => total + target.durationMs,
+        0,
+    )
+    const storage = memoryStorage("/virtual/stats-order")
+    storage.dirs.add("/virtual/stats-order")
+    const report = await buildStatsReport(state, logger, storage.options)
+
+    assert.equal(legacyDurationMs, 1e16)
+    assert.equal(report.sessionDurationMs, legacyDurationMs)
+})
+
+test("stats: duration appends message runs one entry per push", async () => {
+    const state = createSessionState()
+    const messages = state.prune.messages
+    addBlock(state, makeBlock({ blockId: 1, durationMs: 5 }))
+    addBlock(state, makeBlock({ blockId: 10, runId: 100, mode: "message", durationMs: 7 }))
+    addBlock(state, makeBlock({ blockId: 20, runId: 200, mode: "message", durationMs: 11 }))
+    addBlock(state, makeBlock({ blockId: 30, runId: 300, mode: "message", durationMs: 13 }))
+    addBlock(state, makeBlock({ blockId: 40, runId: 400, mode: "message", durationMs: 17 }))
+    messages.activeBlockIds.clear()
+    for (const blockId of [40, 30, 20, 10, 1]) {
+        messages.activeBlockIds.add(blockId)
+    }
+
+    const pushArgCounts: number[] = []
+    const originalPush = Array.prototype.push
+    Array.prototype.push = function (this: any[], ...args: any[]) {
+        pushArgCounts[pushArgCounts.length] = args.length
+        return originalPush.apply(this, args)
+    }
+    try {
+        const storage = memoryStorage("/virtual/stats-run-order")
+        storage.dirs.add("/virtual/stats-run-order")
+        const report = await buildStatsReport(state, logger, storage.options)
+        assert.equal(report.sessionDurationMs, 5 + 7 + 11 + 13 + 17)
+    } finally {
+        Array.prototype.push = originalPush
+    }
+
+    assert.ok(pushArgCounts.length >= 5)
+    assert.deepEqual(
+        pushArgCounts.filter((count) => count > 1),
+        [],
+        `expected one-entry appends, observed push argument counts ${JSON.stringify(pushArgCounts)}`,
+    )
+})
+
 test("stats: handleStatsCommand renders persisted all-time totals", async () => {
     const state = createSessionState()
     state.sessionId = "ses_stats"

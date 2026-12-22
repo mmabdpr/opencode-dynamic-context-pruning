@@ -1343,6 +1343,45 @@ export interface AggregatedStats {
     sessionCount: number
 }
 
+interface SessionStatsContribution {
+    tokens: number
+    tools: number
+    messages: number
+}
+
+/** Fixed number of top-level session files read and parsed per batch. */
+const ALL_TIME_STATS_BATCH_SIZE = 8
+
+/**
+ * Read and parse one session record into its all-time contribution. Any read,
+ * parse, or shape failure skips that file silently, preserving legacy scan
+ * semantics.
+ */
+async function readSessionStatsContribution(
+    io: StorageIo,
+    dir: string,
+    file: string,
+): Promise<SessionStatsContribution | null> {
+    try {
+        const content = await io.readFile(join(dir, file), "utf-8")
+        const state = JSON.parse(content) as PersistedSessionState
+
+        if (!state?.stats?.totalPruneTokens || !state?.prune) {
+            return null
+        }
+
+        return {
+            tokens: state.stats.totalPruneTokens,
+            tools: state.prune.tools ? Object.keys(state.prune.tools).length : 0,
+            messages: state.prune.messages?.byMessageId
+                ? Object.keys(state.prune.messages.byMessageId).length
+                : 0,
+        }
+    } catch {
+        return null
+    }
+}
+
 export async function loadAllSessionStats(
     logger: Logger,
     options?: StorageOptions,
@@ -1364,24 +1403,29 @@ export async function loadAllSessionStats(
         const files = await io.readdir(dir)
         const jsonFiles = files.filter((f) => f.endsWith(".json"))
 
-        for (const file of jsonFiles) {
-            try {
-                const filePath = join(dir, file)
-                const content = await io.readFile(filePath, "utf-8")
-                const state = JSON.parse(content) as PersistedSessionState
-
-                if (state?.stats?.totalPruneTokens && state?.prune) {
-                    result.totalTokens += state.stats.totalPruneTokens
-                    result.totalTools += state.prune.tools
-                        ? Object.keys(state.prune.tools).length
-                        : 0
-                    result.totalMessages += state.prune.messages?.byMessageId
-                        ? Object.keys(state.prune.messages.byMessageId).length
-                        : 0
-                    result.sessionCount++
+        for (
+            let batchStart = 0;
+            batchStart < jsonFiles.length;
+            batchStart += ALL_TIME_STATS_BATCH_SIZE
+        ) {
+            const batch = jsonFiles.slice(batchStart, batchStart + ALL_TIME_STATS_BATCH_SIZE)
+            const contributions = await Promise.all(
+                batch.map((file) => readSessionStatsContribution(io, dir, file)),
+            )
+            // Fold the batch in readdir order before starting the next batch so
+            // completion order can never change aggregated totals.
+            for (const contribution of contributions) {
+                if (!contribution) {
+                    continue
                 }
-            } catch {
-                // Skip invalid files
+                try {
+                    result.totalTokens += contribution.tokens
+                    result.totalTools += contribution.tools
+                    result.totalMessages += contribution.messages
+                    result.sessionCount++
+                } catch {
+                    // Skip malformed records silently, as the legacy scan did.
+                }
             }
         }
 

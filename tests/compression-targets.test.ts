@@ -1,7 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { getActiveCompressionTargets } from "../lib/commands/compression-targets"
+import { buildStatsReport } from "../lib/commands/stats"
+import { Logger } from "../lib/logger"
 import { createSessionState, type CompressionBlock } from "../lib/state"
+import type { StorageIo } from "../lib/state/persistence"
 
 function buildBlock(
     blockId: number,
@@ -54,6 +57,54 @@ test("active compression targets count a grouped message run once", () => {
 
     assert.equal(targets.length, 2)
     assert.equal(totalDurationMs, 305)
+})
+
+test("buildStatsReport duration matches active targets across mixed fixtures", async () => {
+    const state = createSessionState()
+    const messages = state.prune.messages
+    const first = buildBlock(1, 10, "message", 225)
+    const second = buildBlock(2, 10, "message", -40)
+    const third = buildBlock(3, 11, "range", 80)
+    const fourth = buildBlock(4, 12, "range", -15)
+    const inactive = buildBlock(5, 13, "message", 999)
+    inactive.active = false
+    first.parentBlockIds = [5, 6]
+    first.consumedBlockIds = [999]
+    first.includedBlockIds = [4]
+
+    for (const block of [first, second, third, fourth, inactive]) {
+        messages.blocksById.set(block.blockId, block)
+    }
+    for (const id of [4, 5, 3, 2, 1, 999]) {
+        messages.activeBlockIds.add(id)
+    }
+
+    const legacyDurationMs = getActiveCompressionTargets(messages).reduce(
+        (total, target) => total + target.durationMs,
+        0,
+    )
+    const io: StorageIo = {
+        existsSync: () => false,
+        mkdir: async () => {
+            throw new Error("unexpected mkdir")
+        },
+        readFile: async () => {
+            throw new Error("unexpected read")
+        },
+        writeFile: async () => {
+            throw new Error("unexpected write")
+        },
+        readdir: async () => {
+            throw new Error("unexpected readdir")
+        },
+    }
+    const report = await buildStatsReport(state, new Logger(false), {
+        baseDir: "/virtual/missing",
+        io,
+    })
+
+    assert.equal(legacyDurationMs, 305)
+    assert.equal(report.sessionDurationMs, legacyDurationMs)
 })
 
 test("inactive grouped message runs no longer contribute compression time", () => {
