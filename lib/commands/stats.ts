@@ -161,7 +161,9 @@ function activeCompressionDurationMs(messagesState: PruneMessagesState): number 
         })
     }
 
-    entries.push(...messageRuns.values())
+    for (const entry of messageRuns.values()) {
+        entries.push(entry)
+    }
     entries.sort((a, b) => a.displayId - b.displayId)
 
     let totalDurationMs = 0

@@ -1598,6 +1598,42 @@ test("stats: duration sums scalar entries in legacy display-ID order", async () 
     assert.equal(report.sessionDurationMs, legacyDurationMs)
 })
 
+test("stats: duration appends message runs one entry per push", async () => {
+    const state = createSessionState()
+    const messages = state.prune.messages
+    addBlock(state, makeBlock({ blockId: 1, durationMs: 5 }))
+    addBlock(state, makeBlock({ blockId: 10, runId: 100, mode: "message", durationMs: 7 }))
+    addBlock(state, makeBlock({ blockId: 20, runId: 200, mode: "message", durationMs: 11 }))
+    addBlock(state, makeBlock({ blockId: 30, runId: 300, mode: "message", durationMs: 13 }))
+    addBlock(state, makeBlock({ blockId: 40, runId: 400, mode: "message", durationMs: 17 }))
+    messages.activeBlockIds.clear()
+    for (const blockId of [40, 30, 20, 10, 1]) {
+        messages.activeBlockIds.add(blockId)
+    }
+
+    const pushArgCounts: number[] = []
+    const originalPush = Array.prototype.push
+    Array.prototype.push = function (this: any[], ...args: any[]) {
+        pushArgCounts[pushArgCounts.length] = args.length
+        return originalPush.apply(this, args)
+    }
+    try {
+        const storage = memoryStorage("/virtual/stats-run-order")
+        storage.dirs.add("/virtual/stats-run-order")
+        const report = await buildStatsReport(state, logger, storage.options)
+        assert.equal(report.sessionDurationMs, 5 + 7 + 11 + 13 + 17)
+    } finally {
+        Array.prototype.push = originalPush
+    }
+
+    assert.ok(pushArgCounts.length >= 5)
+    assert.deepEqual(
+        pushArgCounts.filter((count) => count > 1),
+        [],
+        `expected one-entry appends, observed push argument counts ${JSON.stringify(pushArgCounts)}`,
+    )
+})
+
 test("stats: handleStatsCommand renders persisted all-time totals", async () => {
     const state = createSessionState()
     state.sessionId = "ses_stats"
