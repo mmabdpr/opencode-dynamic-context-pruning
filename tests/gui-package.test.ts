@@ -55,7 +55,7 @@ test("Desktop GUI manifest contract, export and package files are wired", () => 
     const manifest = parseGuiManifest(toml) as Record<string, unknown>
     assert.equal(manifest.id, "dcp")
     assert.equal(manifest.name, "DCP")
-    assert.equal(manifest.version, "4.0.0")
+    assert.equal(manifest.version, "4.0.1")
     assert.equal(manifest.contract, "1.22")
     assert.equal(
         manifest.description,

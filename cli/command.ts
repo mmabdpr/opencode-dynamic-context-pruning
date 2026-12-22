@@ -51,7 +51,7 @@ import type {
 import type { SessionV2Info } from "@opencode-ai/sdk/v2/types"
 
 /** Keep in sync with package.json; printed by `--version`. */
-export const CLI_VERSION = "4.0.0"
+export const CLI_VERSION = "4.0.1"
 export const DEFAULT_TIMEOUT_MINUTES = 30
 /**
  * Node clamps `setTimeout` delays above a signed 32-bit millisecond value to
