@@ -129,17 +129,41 @@ function commandConfig(mode: string): any {
     }
 }
 
+function prepareSessionConfig(manualModeEnabled: boolean): any {
+    const base = commandConfig("allow")
+    return {
+        ...base,
+        compress: {
+            ...base.compress,
+            protectUserMessages: false,
+            protectTags: false,
+            protectedTools: [],
+        },
+        strategies: {
+            deduplication: { enabled: false, protectedTools: [] },
+            purgeErrors: { enabled: false, protectedTools: [] },
+        },
+        experimental: { allowSubAgents: false },
+        protectedFilePatterns: [],
+        manualMode: { enabled: manualModeEnabled, automaticStrategies: true },
+        pruneNotification: "off",
+    }
+}
+
 function memoryStorage(): {
     storage: StorageOptions
     files: Map<string, string>
+    reads: string[]
     writes: string[]
     failWrites: boolean
 } {
     const files = new Map<string, string>()
+    const reads: string[] = []
     const writes: string[] = []
     const result = {
         storage: {} as StorageOptions,
         files,
+        reads,
         writes,
         failWrites: false,
     }
@@ -150,6 +174,7 @@ function memoryStorage(): {
             existsSync: (path) => files.has(path),
             mkdir: async () => {},
             readFile: async (path) => {
+                reads.push(path)
                 const content = files.get(path)
                 if (content === undefined) throw new Error(`ENOENT: ${path}`)
                 return content
@@ -5294,6 +5319,210 @@ test("prepareSession blocks a compress while manual mode is active", async () =>
         ),
         /Manual mode: compress blocked/,
     )
+})
+
+test("prepareSession reads persisted state once for cold and warm allowed compressions", async () => {
+    const { prepareSession } = await import("../lib/compress/pipeline")
+    const sessionID = "ses_oob_prepare_single_read"
+    const rawMessages = [message("m1", "user", 1, "first"), message("m2", "assistant", 2, "second")]
+    for (const entry of rawMessages) {
+        entry.info.sessionID = sessionID
+    }
+    const storage = memoryStorage()
+    const stateFile = join("/mem/oob", `${sessionID}.json`)
+    storage.files.set(
+        stateFile,
+        JSON.stringify({
+            manualMode: false,
+            prune: {
+                tools: {},
+                messages: {
+                    byMessageId: {},
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: [],
+            },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        }),
+    )
+    const config = prepareSessionConfig(true)
+    const makeContext = (state: ReturnType<typeof createSessionState>) =>
+        ({
+            client: {
+                session: {
+                    messages: async () => ({ data: rawMessages }),
+                    get: async () => ({ data: {} }),
+                },
+            },
+            state,
+            logger: logger(),
+            config,
+            prompts: {
+                reload() {},
+                getRuntimePrompts() {
+                    return {}
+                },
+            },
+            storage: storage.storage,
+        }) as any
+    const calls = { asks: 0, metadata: 0 }
+    const toolCtx = {
+        sessionID,
+        ask: async () => {
+            calls.asks += 1
+        },
+        metadata: () => {
+            calls.metadata += 1
+        },
+    }
+
+    const cold = createSessionState("compact")
+    const coldResult = await prepareSession(makeContext(cold), toolCtx, "cold compress")
+    assert.deepEqual(
+        coldResult.rawMessages.map((entry) => entry.info.id),
+        ["m1", "m2"],
+    )
+    assert.equal(cold.sessionId, sessionID)
+    assert.equal(cold.manualMode, false)
+    assert.deepEqual(calls, { asks: 1, metadata: 1 })
+    assert.equal(storage.reads.length, 1, "cold baseline and refresh share one read")
+    assert.equal(storage.writes.length, 0)
+
+    storage.reads.length = 0
+    calls.asks = 0
+    calls.metadata = 0
+    const warm = createSessionState("compact")
+    warm.sessionId = sessionID
+    warm.manualMode = false
+    await prepareSession(makeContext(warm), toolCtx, "warm compress")
+    assert.equal(warm.manualMode, false)
+    assert.deepEqual(calls, { asks: 1, metadata: 1 })
+    assert.equal(storage.reads.length, 1, "warm refresh performs the single read")
+    assert.equal(storage.writes.length, 0)
+})
+
+test("prepareSession refuses active manual mode and preserves pending compression without extra reads", async () => {
+    const { prepareSession } = await import("../lib/compress/pipeline")
+    const sessionID = "ses_oob_prepare_refusal_pending"
+    const rawMessages = [message("m1", "user", 1, "hello"), message("m2", "assistant", 2, "done")]
+    for (const entry of rawMessages) {
+        entry.info.sessionID = sessionID
+    }
+    const storage = memoryStorage()
+    const stateFile = join("/mem/oob", `${sessionID}.json`)
+    storage.files.set(
+        stateFile,
+        JSON.stringify({
+            manualMode: true,
+            prune: {
+                tools: {},
+                messages: {
+                    byMessageId: {},
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: [],
+            },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        }),
+    )
+    let fetches = 0
+    const client = {
+        session: {
+            messages: async () => {
+                fetches += 1
+                return { data: rawMessages }
+            },
+            get: async () => ({ data: {} }),
+        },
+    }
+    const makeContext = (
+        state: ReturnType<typeof createSessionState>,
+        manualModeEnabled: boolean,
+    ) =>
+        ({
+            client,
+            state,
+            logger: logger(),
+            config: prepareSessionConfig(manualModeEnabled),
+            prompts: {
+                reload() {},
+                getRuntimePrompts() {
+                    return {}
+                },
+            },
+            storage: storage.storage,
+        }) as any
+    const calls = { asks: 0, metadata: 0 }
+    const toolCtx = {
+        sessionID,
+        ask: async () => {
+            calls.asks += 1
+        },
+        metadata: () => {
+            calls.metadata += 1
+        },
+    }
+
+    // A persisted active setting discovered by the cold baseline read refuses
+    // after refresh but before ask/processing, with one state read and no write.
+    const coldRefused = createSessionState("compact")
+    await assert.rejects(
+        prepareSession(makeContext(coldRefused, false), toolCtx, "cold refused"),
+        /Manual mode: compress blocked/,
+    )
+    assert.equal(coldRefused.manualMode, "active")
+    assert.equal(storage.reads.length, 1)
+    assert.equal(storage.writes.length, 0)
+    assert.equal(fetches, 1)
+    assert.deepEqual(calls, { asks: 0, metadata: 0 })
+
+    // An in-memory active marker refuses before fetching or touching storage.
+    storage.reads.length = 0
+    fetches = 0
+    const warmRefused = createSessionState("compact")
+    warmRefused.sessionId = sessionID
+    warmRefused.manualMode = "active"
+    await assert.rejects(
+        prepareSession(makeContext(warmRefused, false), toolCtx, "warm refused"),
+        /Manual mode: compress blocked/,
+    )
+    assert.equal(storage.reads.length, 0)
+    assert.equal(storage.writes.length, 0)
+    assert.equal(fetches, 0)
+    assert.deepEqual(calls, { asks: 0, metadata: 0 })
+
+    // The pending marker stays a refresh no-op and bypasses refusal; it is
+    // preserved through preparation with no storage reads or writes.
+    storage.reads.length = 0
+    fetches = 0
+    const pending = createSessionState("compact")
+    pending.sessionId = sessionID
+    pending.manualMode = "compress-pending"
+    const prepared = await prepareSession(makeContext(pending, true), toolCtx, "pending compress")
+    assert.equal(prepared.rawMessages.length, 2)
+    assert.equal(pending.manualMode, "compress-pending")
+    assert.equal(storage.reads.length, 0)
+    assert.equal(storage.writes.length, 0)
+    assert.equal(fetches, 1)
+    assert.deepEqual(calls, { asks: 1, metadata: 1 })
 })
 
 test("a worker registration failure still clears the round timer and releases the lock", async () => {
