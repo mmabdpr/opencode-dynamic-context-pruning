@@ -22,6 +22,20 @@ export interface StatsCommandContext {
     messages: WithParts[]
     /** Storage seam for unit tests; defaults to the real filesystem. */
     storage?: StorageOptions
+    /** Defer read-only all-time scan and output until after session serial work. */
+    deferAfterSerial?: (task: () => Promise<void>) => void
+}
+
+export interface SessionStatsSummary {
+    sessionTokens: number
+    sessionSummaryTokens: number
+    sessionTools: number
+    sessionMessages: number
+    sessionDurationMs: number
+}
+
+export interface StatsReport extends SessionStatsSummary {
+    allTime: AggregatedStats
 }
 
 export function formatStatsMessage(
@@ -95,31 +109,42 @@ function formatCompressionTime(ms: number): string {
 }
 
 export async function handleStatsCommand(ctx: StatsCommandContext): Promise<void> {
-    const { client, state, logger, sessionId, messages, storage } = ctx
+    const { client, state, logger, sessionId, messages, storage, deferAfterSerial } = ctx
+    const summary = captureSessionStats(state)
 
-    const report = await buildStatsReport(state, logger, storage)
-    const message = formatStatsMessage(
-        report.sessionTokens,
-        report.sessionSummaryTokens,
-        report.sessionTools,
-        report.sessionMessages,
-        report.sessionDurationMs,
-        report.allTime,
-    )
+    const finish = async () => {
+        const allTime = await loadAllSessionStats(logger, storage)
+        const report = mergeStatsReport(summary, allTime)
+        const message = formatStatsMessage(
+            report.sessionTokens,
+            report.sessionSummaryTokens,
+            report.sessionTools,
+            report.sessionMessages,
+            report.sessionDurationMs,
+            report.allTime,
+        )
 
-    const params = getCurrentParams(state, messages, logger)
-    await sendIgnoredMessage(client, sessionId, message, params, logger)
+        const params = getCurrentParams(state, messages, logger)
+        await sendIgnoredMessage(client, sessionId, message, params, logger)
 
-    logger.info("Stats command executed", {
-        sessionTokens: report.sessionTokens,
-        sessionSummaryTokens: report.sessionSummaryTokens,
-        sessionTools: report.sessionTools,
-        sessionMessages: report.sessionMessages,
-        sessionDurationMs: report.sessionDurationMs,
-        allTimeTokens: report.allTime.totalTokens,
-        allTimeTools: report.allTime.totalTools,
-        allTimeMessages: report.allTime.totalMessages,
-    })
+        logger.info("Stats command executed", {
+            sessionTokens: report.sessionTokens,
+            sessionSummaryTokens: report.sessionSummaryTokens,
+            sessionTools: report.sessionTools,
+            sessionMessages: report.sessionMessages,
+            sessionDurationMs: report.sessionDurationMs,
+            allTimeTokens: report.allTime.totalTokens,
+            allTimeTools: report.allTime.totalTools,
+            allTimeMessages: report.allTime.totalMessages,
+        })
+    }
+
+    if (deferAfterSerial) {
+        deferAfterSerial(finish)
+        return
+    }
+
+    await finish()
 }
 
 interface DurationEntry {
@@ -173,11 +198,7 @@ function activeCompressionDurationMs(messagesState: PruneMessagesState): number 
     return totalDurationMs
 }
 
-export async function buildStatsReport(
-    state: SessionState,
-    logger: Logger,
-    storage?: StorageOptions,
-) {
+export function captureSessionStats(state: SessionState): SessionStatsSummary {
     const sessionTokens = state.stats.totalPruneTokens
     const sessionSummaryTokens = Array.from(state.prune.messages.blocksById.values()).reduce(
         (total, block) => (block.active ? total + block.summaryTokens : total),
@@ -202,15 +223,38 @@ export async function buildStatsReport(
         }
     }
 
-    // All-time stats from storage files
-    const allTime = await loadAllSessionStats(logger, storage)
-
     return {
         sessionTokens,
         sessionSummaryTokens,
         sessionTools,
         sessionMessages,
         sessionDurationMs,
+    }
+}
+
+export function mergeStatsReport(
+    summary: SessionStatsSummary,
+    allTime: AggregatedStats,
+): StatsReport {
+    return {
+        sessionTokens: summary.sessionTokens,
+        sessionSummaryTokens: summary.sessionSummaryTokens,
+        sessionTools: summary.sessionTools,
+        sessionMessages: summary.sessionMessages,
+        sessionDurationMs: summary.sessionDurationMs,
         allTime,
     }
+}
+
+export async function buildStatsReport(
+    state: SessionState,
+    logger: Logger,
+    storage?: StorageOptions,
+): Promise<StatsReport> {
+    const summary = captureSessionStats(state)
+
+    // All-time stats from storage files
+    const allTime = await loadAllSessionStats(logger, storage)
+
+    return mergeStatsReport(summary, allTime)
 }

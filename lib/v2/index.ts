@@ -43,7 +43,8 @@ import { recentContextMessages } from "../compress/context-window"
 import { matchesGlob } from "../protected-patterns"
 import { history, project } from "./messages"
 import { analyzeContextTokens } from "../commands/context"
-import { buildStatsReport } from "../commands/stats"
+import { captureSessionStats, mergeStatsReport } from "../commands/stats"
+import { loadAllSessionStats } from "../state"
 import {
     createAgentOutOfBandTool,
     createOutOfBandRuntime,
@@ -1634,6 +1635,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                     throw error
                                 }
                             }
+                            let deferredAfterSerial: (() => Promise<void>) | undefined
                             let deferredRun:
                                 | {
                                       sessionID: string
@@ -1768,6 +1770,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                             })
                                         },
                                         runOutOfBand,
+                                        deferAfterSerial: (task) => {
+                                            deferredAfterSerial = task
+                                        },
                                     },
                                     stateStorage,
                                 )(
@@ -1811,6 +1816,9 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                                 }
                                 const promptTask = serial(invocation.sessionID, runCommand)
                                 const prompt = await promptTask
+                                if (deferredAfterSerial) {
+                                    await deferredAfterSerial()
+                                }
                                 if (deferredRun && admitted) {
                                     // The section is released. The strict
                                     // renewal is the last await before the
@@ -1992,14 +2000,23 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
                         state.compressPermission !== "deny" &&
                         (!state.isSubAgent || config.experimental.allowSubAgents),
                     context: analyzeContextTokens(state, messages),
-                    stats: await buildStatsReport(state, logger, stateStorage),
+                    sessionStats: captureSessionStats(state),
                 }
             })
             return observeRpcCall(
                 structuredLog,
                 "snapshot",
                 now,
-                () => serial(sessionID, runSnapshot),
+                async () => {
+                    const snapshot = await serial(sessionID, runSnapshot)
+                    const allTime = await loadAllSessionStats(logger, stateStorage)
+                    return {
+                        manualMode: snapshot.manualMode,
+                        canCompress: snapshot.canCompress,
+                        context: snapshot.context,
+                        stats: mergeStatsReport(snapshot.sessionStats, allTime),
+                    }
+                },
                 sessionID,
             )
         },
