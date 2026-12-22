@@ -1715,40 +1715,52 @@ test("stats: duration sums scalar entries in legacy display-ID order", async () 
     assert.equal(report.sessionDurationMs, legacyDurationMs)
 })
 
-test("stats: duration appends message runs one entry per push", async () => {
+test("stats: duration groups 200k message runs without argument-spread limits", async () => {
     const state = createSessionState()
     const messages = state.prune.messages
     addBlock(state, makeBlock({ blockId: 1, durationMs: 5 }))
-    addBlock(state, makeBlock({ blockId: 10, runId: 100, mode: "message", durationMs: 7 }))
-    addBlock(state, makeBlock({ blockId: 20, runId: 200, mode: "message", durationMs: 11 }))
-    addBlock(state, makeBlock({ blockId: 30, runId: 300, mode: "message", durationMs: 13 }))
-    addBlock(state, makeBlock({ blockId: 40, runId: 400, mode: "message", durationMs: 17 }))
-    messages.activeBlockIds.clear()
-    for (const blockId of [40, 30, 20, 10, 1]) {
+
+    // 200,000 entries exceed V8's argument-spread limit, so a regressed
+    // `entries.push(...messageRuns.values())` throws RangeError.
+    const runCount = 200_000
+    const template = makeBlock({
+        blockId: 0,
+        runId: 0,
+        mode: "message",
+        durationMs: 1,
+    })
+    for (let index = 0; index < runCount; index++) {
+        const blockId = 10 + index
+        const runId = 1_000_000 + index
+        const block: CompressionBlock = {
+            ...template,
+            blockId,
+            runId,
+            createdAt: blockId,
+        }
+        messages.blocksById.set(blockId, block)
         messages.activeBlockIds.add(blockId)
     }
 
-    const pushArgCounts: number[] = []
-    const originalPush = Array.prototype.push
-    Array.prototype.push = function (this: any[], ...args: any[]) {
-        pushArgCounts[pushArgCounts.length] = args.length
-        return originalPush.apply(this, args)
+    // A second, larger-duration block in one run must group by maximum, not
+    // accumulate both entries.
+    const boostedBlockId = 10 + runCount
+    const boostedBlock: CompressionBlock = {
+        ...template,
+        blockId: boostedBlockId,
+        runId: 1_000_000,
+        durationMs: 100,
+        createdAt: boostedBlockId,
     }
-    try {
-        const storage = memoryStorage("/virtual/stats-run-order")
-        storage.dirs.add("/virtual/stats-run-order")
-        const report = await buildStatsReport(state, logger, storage.options)
-        assert.equal(report.sessionDurationMs, 5 + 7 + 11 + 13 + 17)
-    } finally {
-        Array.prototype.push = originalPush
-    }
+    messages.blocksById.set(boostedBlockId, boostedBlock)
+    messages.activeBlockIds.add(boostedBlockId)
 
-    assert.ok(pushArgCounts.length >= 5)
-    assert.deepEqual(
-        pushArgCounts.filter((count) => count > 1),
-        [],
-        `expected one-entry appends, observed push argument counts ${JSON.stringify(pushArgCounts)}`,
-    )
+    const storage = memoryStorage("/virtual/stats-large-runs")
+    storage.dirs.add("/virtual/stats-large-runs")
+    const report = await buildStatsReport(state, logger, storage.options)
+
+    assert.equal(report.sessionDurationMs, 5 + (runCount - 1) + 100)
+    assert.equal(report.sessionDurationMs, 200_104)
 })
 
 test("stats: handleStatsCommand renders persisted all-time totals", async () => {
