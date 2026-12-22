@@ -712,24 +712,40 @@ export function checkPanelGeometry(tree, options = {}) {
     }
 }
 
-async function waitForSocket(socketPath, timeoutMs = 30_000, harness = nodeDesktopHarness) {
+async function waitForSocket(
+    socketPath,
+    timeoutMs = 30_000,
+    harness = nodeDesktopHarness,
+    spawnFailure = null,
+) {
     const started = harness.now().getTime()
+    const throwSpawnError = () => {
+        if (spawnFailure?.error) throw spawnFailure.error
+    }
     while (harness.now().getTime() - started < timeoutMs) {
+        throwSpawnError()
         if (harness.fs.existsSync(socketPath)) {
             try {
                 const inspector = await harness.connectInspector(socketPath)
+                throwSpawnError()
                 try {
                     await inspector.request("hello", {})
                 } finally {
                     inspector.close()
                 }
                 return
-            } catch {
+            } catch (error) {
+                if (error === spawnFailure?.error) throw error
                 // The socket file can exist before the listener accepts.
             }
         }
-        await harness.sleep(200)
+        throwSpawnError()
+        await Promise.race([
+            harness.sleep(200),
+            ...(spawnFailure?.promise ? [spawnFailure.promise] : []),
+        ])
     }
+    throwSpawnError()
     throw new Error(`inspector socket ${socketPath} did not become ready`)
 }
 
@@ -1053,6 +1069,11 @@ async function launchApp(options, { harness = nodeDesktopHarness, onSpawn = null
     ]
     let child
     let launched
+    let spawnError = null
+    let resolveSpawnError = () => {}
+    const spawnErrorPromise = new Promise((resolve) => {
+        resolveSpawnError = resolve
+    })
     try {
         try {
             child = harness.spawn(argv[0], argv.slice(1), {
@@ -1060,6 +1081,12 @@ async function launchApp(options, { harness = nodeDesktopHarness, onSpawn = null
                 env,
                 stdio: ["ignore", stdoutFd, stderrFd],
                 detached: true,
+            })
+            child.once("error", (error) => {
+                const original = error instanceof Error ? error : new Error(String(error))
+                spawnError = original
+                if (launched) launched.spawnError = original
+                resolveSpawnError(original)
             })
             launched = {
                 child,
@@ -1074,6 +1101,7 @@ async function launchApp(options, { harness = nodeDesktopHarness, onSpawn = null
                 fixture,
                 controlFile,
             }
+            if (spawnError) launched.spawnError = spawnError
             if (onSpawn) onSpawn(launched)
         } finally {
             closeDescriptors()
@@ -1084,7 +1112,12 @@ async function launchApp(options, { harness = nodeDesktopHarness, onSpawn = null
     }
     child.unref()
     try {
-        await waitForSocket(socketPath, harness.inspectorTimeoutMs ?? 30_000, harness)
+        await waitForSocket(socketPath, harness.inspectorTimeoutMs ?? 30_000, harness, {
+            get error() {
+                return spawnError
+            },
+            promise: spawnErrorPromise,
+        })
     } catch (error) {
         const readTail = (file) =>
             fs.existsSync(file)
@@ -1103,6 +1136,15 @@ async function stopLaunchedApp(launched, options = {}) {
     const harness = options.harness ?? nodeDesktopHarness
     const child = launched?.child
     if (!child) return { exitCode: null, signal: null, termination: null }
+    const pid = child.pid
+    const hasPid = typeof pid === "number" && Number.isFinite(pid) && pid > 0
+    if (!hasPid) {
+        return {
+            exitCode: typeof child.exitCode === "number" ? child.exitCode : null,
+            signal: child.signalCode ?? null,
+            termination: null,
+        }
+    }
     let termination = null
     if (options.terminate !== false && child.exitCode === null && child.signalCode === null) {
         try {
@@ -1194,7 +1236,9 @@ function retainDesktopProcess(launched, artifactRoot, harness = nodeDesktopHarne
         termination: exit.termination ?? null,
         timedOut: false,
         durationMs: finished.getTime() - new Date(launched.startedAt).getTime(),
-        error: null,
+        error: launched.spawnError
+            ? String(launched.spawnError.message ?? launched.spawnError)
+            : null,
     }
     const record = {
         ...baseRecord,

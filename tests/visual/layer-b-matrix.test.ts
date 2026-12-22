@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { EventEmitter } from "node:events"
 import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
 import test from "node:test"
@@ -1017,8 +1018,8 @@ function createFakeDesktopFileSystem(
     return fs
 }
 
-interface FakeChild {
-    pid: number
+interface FakeChild extends EventEmitter {
+    pid: number | undefined
     exitCode: number | null
     signalCode: string | null
     stdoutPath: string
@@ -1071,6 +1072,7 @@ interface FakeDesktopHarnessOptions {
     env?: Record<string, string | undefined>
     pluginRoot?: string
     connectError?: Error | null
+    spawnError?: Error | null
 }
 
 function seedDesktopPluginFiles(
@@ -1142,31 +1144,44 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
         pid: () => hostPid,
         tmpdir: () => "/tmp",
         spawn(command, args, spawnOptions) {
-            const pid = nextChildPid
-            nextChildPid += 1
             launchIndex += 1
+            const spawnError = options.spawnError ?? null
+            const pid = spawnError ? undefined : nextChildPid
+            if (pid !== undefined) nextChildPid += 1
             const stdoutPath = fs.fdPath(Number(spawnOptions.stdio?.[1] ?? -1))
             const stderrPath = fs.fdPath(Number(spawnOptions.stdio?.[2] ?? -1))
             if (!stdoutPath || !stderrPath) throw new Error("spawn missing log descriptors")
-            fs.appendDirect(stdoutPath, `child-${launchIndex}-initial-stdout\n`)
-            fs.appendDirect(stderrPath, `child-${launchIndex}-initial-stderr\n`)
-            const child: FakeChild = {
+            if (!spawnError) {
+                fs.appendDirect(stdoutPath, `child-${launchIndex}-initial-stdout\n`)
+                fs.appendDirect(stderrPath, `child-${launchIndex}-initial-stderr\n`)
+            }
+            const child = Object.assign(new EventEmitter(), {
                 pid,
-                exitCode: null,
-                signalCode: null,
+                exitCode: null as number | null,
+                signalCode: null as string | null,
                 stdoutPath,
                 stderrPath,
                 finalStdout: `child-${launchIndex}-final-stdout\n`,
                 finalStderr: `child-${launchIndex}-final-stderr\n`,
-                signals: [],
-                unref() {},
-                kill(signal) {
+                signals: [] as string[],
+                unref() {
+                    fs.events.push(`unref:${pid ?? "missing"}`)
+                },
+                kill(signal?: string) {
+                    if (pid === undefined) return false
                     stopChild(pid, signal ?? "SIGTERM")
                     return true
                 },
-            }
-            children.set(pid, child)
+            })
+            if (pid !== undefined) children.set(pid, child)
             spawns.push({ command, args, options: spawnOptions, child })
+            if (spawnError) {
+                queueMicrotask(() => {
+                    fs.events.push("child-error")
+                    child.emit("error", spawnError)
+                })
+                return child
+            }
             if (options.ready) {
                 const socketIndex = args.indexOf("--inspect-socket")
                 const socketPath = socketIndex >= 0 ? args[socketIndex + 1] : null
@@ -1267,6 +1282,7 @@ test("inspector readiness timeout or connection failure hands off the child and 
                 harness: fake.harness,
                 onSpawn: (handle: any) => {
                     spawned = handle
+                    fake.fs.events.push("handoff")
                 },
             })
             completed = true
@@ -1286,6 +1302,15 @@ test("inspector readiness timeout or connection failure hands off the child and 
         assert.equal(fake.spawns[0].options.cwd, fakeCwd)
         assert.deepEqual(fake.spawns[0].args.slice(-2), ["--directory", spawned.workspace])
         assert.equal(fake.spawns[0].options.detached, true)
+        const handoffIndex = fake.fs.events.indexOf("handoff")
+        const closeEvents = fake.fs.events
+            .map((event, index) => ({ event, index }))
+            .filter(({ event }) => event.startsWith("close:"))
+        const unrefIndex = fake.fs.events.indexOf(`unref:${spawned.child.pid}`)
+        assert.equal(closeEvents.length, 2)
+        assert.ok(handoffIndex >= 0)
+        assert.ok(handoffIndex < closeEvents[0].index)
+        assert.ok(handoffIndex < unrefIndex)
         await finishDesktopRun({
             launched: spawned,
             artifactRoot,
@@ -1338,6 +1363,90 @@ test("inspector readiness timeout or connection failure hands off the child and 
         assert.ok(stdoutWriteIndex >= 0 && stderrWriteIndex >= 0)
         assert.ok(stdoutWriteIndex < appendIndex && stderrWriteIndex < appendIndex)
     }
+})
+
+test("asynchronous spawn error aborts readiness and records the failed launch without signaling or waiting on a missing pid", async () => {
+    const traceDir = "/guest-trace-spawn-error"
+    const artifactRoot = "/guest-artifacts/layer-b"
+    const spawnError = Object.assign(new Error("spawn /missing/opencode ENOENT"), {
+        code: "ENOENT",
+    })
+    const fake = createFakeDesktopHarness({ traceDir, spawnError })
+    let spawned: any = null
+    let failure: unknown = null
+    let completed = false
+    try {
+        await launchApp(desktopLaunchOptions(fake, { keep: true }), {
+            harness: fake.harness,
+            onSpawn: (handle: any) => {
+                spawned = handle
+                fake.fs.events.push("handoff")
+            },
+        })
+        completed = true
+    } catch (error) {
+        failure = error
+    }
+    assert.ok(spawned, "launchApp must hand off the failed spawn metadata synchronously")
+    assert.equal(completed, false)
+    assert.ok(failure instanceof Error)
+    assert.match(failure.message, /^spawn \/missing\/opencode ENOENT/)
+    assert.equal(failure.cause, spawnError)
+    assert.equal(spawned.spawnError, spawnError)
+    assert.equal(spawned.child.pid, undefined)
+    assert.equal(fake.spawns.length, 1)
+    assert.equal(fake.spawns[0].options.detached, true)
+    const handoffIndex = fake.fs.events.indexOf("handoff")
+    const errorIndex = fake.fs.events.indexOf("child-error")
+    const closeEvents = fake.fs.events
+        .map((event, index) => ({ event, index }))
+        .filter(({ event }) => event.startsWith("close:"))
+    const unrefIndex = fake.fs.events.indexOf("unref:missing")
+    assert.equal(closeEvents.length, 2)
+    assert.ok(handoffIndex >= 0 && errorIndex > handoffIndex)
+    assert.ok(handoffIndex < closeEvents[0].index)
+    assert.ok(handoffIndex < unrefIndex)
+    assert.ok(unrefIndex < errorIndex)
+    assert.equal(fake.kills.length, 0)
+    assert.deepEqual(fake.waitForExitTimeouts, [])
+    const cleanupResult = await finishDesktopRun({
+        launched: spawned,
+        artifactRoot,
+        keep: true,
+        completed,
+        failure,
+        harness: fake.harness,
+    })
+    assert.equal(cleanupResult, null)
+    assert.equal(fake.kills.length, 0)
+    assert.deepEqual(fake.waitForExitTimeouts, [])
+    assert.equal(spawned.child.signals.length, 0)
+    assert.equal(spawned.exit.exitCode, null)
+    assert.equal(spawned.exit.signal, null)
+    assert.equal(spawned.exit.termination, null)
+    assert.equal(fake.fs.readFileSync(`${artifactRoot}/process/desktop.stdout.log`), "")
+    assert.equal(fake.fs.readFileSync(`${artifactRoot}/process/desktop.stderr.log`), "")
+    const artifactRecord = JSON.parse(
+        fake.fs.readFileSync(`${artifactRoot}/process/desktop-process.json`),
+    )
+    assert.equal(artifactRecord.cwd, spawned.cwd)
+    assert.equal(artifactRecord.pid, null)
+    assert.equal(artifactRecord.exitCode, null)
+    assert.equal(artifactRecord.signal, null)
+    assert.equal(artifactRecord.termination, null)
+    assert.equal(artifactRecord.error, "spawn /missing/opencode ENOENT")
+    assert.equal(artifactRecord.stdoutFile, "process/desktop.stdout.log")
+    assert.equal(artifactRecord.stderrFile, "process/desktop.stderr.log")
+    const traceRecord = JSON.parse(
+        fake.fs.readFileSync(`${traceDir}/commands.ndjson`, "utf8").trim(),
+    )
+    assert.equal(traceRecord.error, "spawn /missing/opencode ENOENT")
+    assert.equal(traceRecord.pid, null)
+    assert.equal(traceRecord.signal, null)
+    assert.equal(traceRecord.stdoutFile, "output/desktop-process.stdout")
+    assert.equal(traceRecord.stderrFile, "output/desktop-process.stderr")
+    assert.equal(fake.fs.readFileSync(`${traceDir}/${traceRecord.stdoutFile}`), "")
+    assert.equal(fake.fs.readFileSync(`${traceDir}/${traceRecord.stderrFile}`), "")
 })
 
 test("cleanup errors after readiness failure preserve the original error and still retain logs", async () => {
