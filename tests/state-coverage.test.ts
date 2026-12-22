@@ -295,6 +295,24 @@ function validPersisted(overrides: Partial<PersistedSessionState> = {}): Persist
     }
 }
 
+/** Non-empty persisted record so initialization never attempts fork migration. */
+function seededPersisted(manualMode: boolean | undefined): PersistedSessionState {
+    return validPersisted({
+        manualMode,
+        prune: {
+            tools: { "kept-tool": 1 },
+            messages: {
+                byMessageId: {},
+                blocksById: {},
+                activeBlockIds: [],
+                activeByAnchorMessageId: {},
+                nextBlockId: 1,
+                nextRunId: 1,
+            },
+        },
+    })
+}
+
 test("saveSessionState skips sessions without an id and creates the storage directory", async () => {
     const memory = memoryIo()
     const options = memOptions(memory)
@@ -2353,10 +2371,12 @@ test("checkSession resets stale state after a compaction", async () => {
 })
 
 test("ensureSessionInitialized returns early for the same session", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
     const state = createSessionState()
     state.sessionId = "ses_same"
     let calls = 0
-    await ensureSessionInitialized(
+    const baseline = await ensureSessionInitialized(
         {
             session: {
                 get: async () => {
@@ -2370,9 +2390,12 @@ test("ensureSessionInitialized returns early for the same session", async () => 
         logger,
         [],
         false,
+        options,
     )
     assert.equal(calls, 0)
     assert.equal(state.sessionId, "ses_same")
+    assert.equal(baseline, undefined)
+    assert.equal(memory.reads.length, 0)
 })
 
 test("ensureSessionInitialized marks sub-agent sessions without fork migration", async () => {
@@ -2531,6 +2554,506 @@ test("refreshManualMode respects pending manual compression and persisted settin
     await saveManualModeSetting("ses_manual_disabled", false, logger, options)
     await refreshManualMode(disabled, "ses_manual_disabled", logger, true, options)
     assert.equal(disabled.manualMode, false)
+})
+
+test("ensureSessionInitialized returns the manual-mode baseline from its single read", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const client = { session: { get: async () => ({ data: {} }) } }
+    const sessionId = "ses_snapshot"
+    const file = sessionFile("/mem/dcp", sessionId)
+
+    // A missing record: the completed read establishes no stored setting.
+    const missing = createSessionState()
+    assert.deepEqual(
+        await ensureSessionInitialized(client, missing, sessionId, logger, [], false, options),
+        { persisted: undefined },
+    )
+    assert.equal(memory.reads.length, 1)
+
+    // A record without a boolean manualMode keeps the setting undefined.
+    memory.files.set(file, JSON.stringify(seededPersisted(undefined)))
+    memory.reads.length = 0
+    const absent = createSessionState()
+    assert.deepEqual(
+        await ensureSessionInitialized(client, absent, sessionId, logger, [], false, options),
+        { persisted: undefined },
+    )
+    assert.equal(absent.manualMode, false)
+    assert.equal(memory.reads.length, 1)
+
+    // Boolean settings are captured verbatim.
+    memory.files.set(file, JSON.stringify(seededPersisted(true)))
+    memory.reads.length = 0
+    const enabled = createSessionState()
+    assert.deepEqual(
+        await ensureSessionInitialized(client, enabled, sessionId, logger, [], false, options),
+        { persisted: true },
+    )
+    assert.equal(enabled.manualMode, "active")
+    assert.equal(memory.reads.length, 1)
+
+    memory.files.set(file, JSON.stringify(seededPersisted(false)))
+    memory.reads.length = 0
+    const disabled = createSessionState()
+    assert.deepEqual(
+        await ensureSessionInitialized(client, disabled, sessionId, logger, [], false, options),
+        { persisted: false },
+    )
+    assert.equal(disabled.manualMode, false)
+    assert.equal(memory.reads.length, 1)
+
+    // An inconclusive read has no snapshot for the refresh.
+    memory.unreadable.add(file)
+    memory.reads.length = 0
+    const unreadable = createSessionState()
+    assert.equal(
+        await ensureSessionInitialized(client, unreadable, sessionId, logger, [], false, options),
+        undefined,
+    )
+    assert.equal(memory.reads.length, 1)
+})
+
+test("checkSession cold initialization reads the baseline once for baseline and refresh", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const client = { session: { get: async () => ({ data: {} }) } }
+    const sessionId = "ses_cold_once"
+    memory.files.set(sessionFile("/mem/dcp", sessionId), JSON.stringify(seededPersisted(true)))
+    const state = createSessionState()
+    const messages = [
+        message("u1", "user", 10, [{ type: "text", text: "hi" }], { sessionID: sessionId }),
+    ]
+
+    await checkSession(client, state, logger, messages, false, options)
+
+    assert.equal(state.sessionId, sessionId)
+    assert.equal(state.manualMode, "active")
+    assert.equal(memory.reads.length, 1, "baseline and refresh share one read")
+})
+
+test("checkSession skips the refresh read when there is no user message", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const state = createSessionState()
+    state.sessionId = "ses_no_user_refresh"
+
+    await checkSession({} as any, state, logger, [], true, options)
+
+    assert.equal(state.manualMode, false)
+    assert.equal(memory.reads.length, 0)
+})
+
+test("checkSession skips the refresh read while manual compression is pending", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const sessionId = "ses_pending_refresh"
+    const state = createSessionState()
+    state.sessionId = sessionId
+    state.manualMode = "compress-pending"
+    const messages = [
+        message("u1", "user", 10, [{ type: "text", text: "hi" }], { sessionID: sessionId }),
+    ]
+
+    await checkSession({} as any, state, logger, messages, true, options)
+
+    assert.equal(state.manualMode, "compress-pending")
+    assert.equal(memory.reads.length, 0)
+})
+
+test("checkSession warm refresh still reads the persisted manual-mode setting", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const sessionId = "ses_warm_refresh"
+    memory.files.set(sessionFile("/mem/dcp", sessionId), JSON.stringify(seededPersisted(true)))
+    const state = createSessionState()
+    state.sessionId = sessionId
+    state.manualMode = false
+    const messages = [
+        message("u1", "user", 10, [{ type: "text", text: "hi" }], { sessionID: sessionId }),
+    ]
+
+    await checkSession({} as any, state, logger, messages, false, options)
+
+    assert.equal(state.manualMode, "active")
+    assert.equal(memory.reads.length, 1)
+})
+
+test("checkSession replaces a supplied baseline after re-initializing a changed session", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const sessionId = "ses_changed_baseline"
+    memory.files.set(sessionFile("/mem/dcp", sessionId), JSON.stringify(seededPersisted(false)))
+    const state = createSessionState()
+    state.sessionId = "ses_previous"
+    state.manualMode = "active"
+    const messages = [
+        message("u1", "user", 10, [{ type: "text", text: "hi" }], { sessionID: sessionId }),
+    ]
+
+    await checkSession(
+        { session: { get: async () => ({ data: {} }) } },
+        state,
+        logger,
+        messages,
+        true,
+        options,
+        undefined,
+        { persisted: true },
+    )
+
+    assert.equal(state.sessionId, sessionId)
+    assert.equal(state.manualMode, false)
+    assert.equal(memory.reads.length, 1)
+})
+
+test("refreshManualMode consumes a supplied baseline without reading storage", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+
+    const inherited = createSessionState()
+    await refreshManualMode(inherited, "ses_baseline_default", logger, true, options, {
+        persisted: undefined,
+    })
+    assert.equal(inherited.manualMode, "active")
+
+    const enabled = createSessionState()
+    await refreshManualMode(enabled, "ses_baseline_true", logger, false, options, {
+        persisted: true,
+    })
+    assert.equal(enabled.manualMode, "active")
+
+    const disabled = createSessionState()
+    await refreshManualMode(disabled, "ses_baseline_false", logger, true, options, {
+        persisted: false,
+    })
+    assert.equal(disabled.manualMode, false)
+    assert.equal(memory.reads.length, 0)
+})
+
+test("staged loads consume the baseline snapshot without a second read", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const sessionId = "ses_staged_once"
+    memory.files.set(sessionFile("/mem/dcp", sessionId), JSON.stringify(seededPersisted(true)))
+    const client = { session: { get: async () => ({ data: {} }) } }
+    const messages = [
+        message("u1", "user", 10, [{ type: "text", text: "hi" }], { sessionID: sessionId }),
+    ]
+
+    const staged = await stageSessionState(
+        client,
+        sessionId,
+        logger,
+        messages,
+        false,
+        false,
+        options,
+    )
+    assert.equal(staged.kind, "staged")
+    if (staged.kind !== "staged") return
+    assert.deepEqual(staged.manualModeBaseline, { persisted: true })
+    assert.equal(memory.reads.length, 1)
+
+    await checkSession(
+        client,
+        staged.state,
+        logger,
+        messages,
+        false,
+        options,
+        undefined,
+        staged.manualModeBaseline,
+    )
+    assert.equal(staged.state.manualMode, "active")
+    assert.equal(memory.reads.length, 1, "the staged refresh consumes the staged snapshot")
+
+    // A staged record without a boolean setting carries an undefined snapshot.
+    const absentId = "ses_staged_absent"
+    memory.files.set(sessionFile("/mem/dcp", absentId), JSON.stringify(seededPersisted(undefined)))
+    memory.reads.length = 0
+    const absentMessages = [
+        message("u2", "user", 10, [{ type: "text", text: "hi" }], { sessionID: absentId }),
+    ]
+    const absent = await stageSessionState(
+        client,
+        absentId,
+        logger,
+        absentMessages,
+        true,
+        false,
+        options,
+    )
+    assert.equal(absent.kind, "staged")
+    if (absent.kind !== "staged") return
+    assert.deepEqual(absent.manualModeBaseline, { persisted: undefined })
+    assert.equal(absent.state.manualMode, "active")
+    assert.equal(memory.reads.length, 1)
+})
+
+test("fork-migration initialization keeps one guarded target read and refuses a moved baseline", async () => {
+    const parentPersisted = validPersisted({
+        manualMode: true,
+        prune: {
+            tools: { "parent-tool": 1 },
+            messages: {
+                byMessageId: {
+                    p1: { tokenCount: 1, allBlockIds: [], activeBlockIds: [] },
+                    p2: { tokenCount: 1, allBlockIds: [], activeBlockIds: [] },
+                },
+                blocksById: {},
+                activeBlockIds: [],
+                activeByAnchorMessageId: {},
+                nextBlockId: 1,
+                nextRunId: 1,
+            },
+        },
+    })
+    const parentMessages = [
+        message("p1", "user", 10, [{ type: "text", text: "hi" }]),
+        message("p2", "assistant", 20, [{ type: "step-start" }]),
+    ]
+    const forkMessagesFor = (sessionId: string) => [
+        message("f1", "user", 10, [{ type: "text", text: "hi" }], { sessionID: sessionId }),
+        message("f2", "assistant", 20, [{ type: "step-start" }], { sessionID: sessionId }),
+    ]
+    const setupMigration = (
+        memory: MemoryIo,
+        sessionId: string,
+        parentId: string,
+        mutateBaseline?: (file: string) => void,
+    ) => {
+        const options = memOptions(memory)
+        const targetFile = sessionFile("/mem/dcp", sessionId)
+        // An empty own record lets the baseline read attempt fork migration.
+        memory.files.set(targetFile, JSON.stringify(validPersisted({ manualMode: false })))
+        memory.files.set(sessionFile("/mem/dcp", parentId), JSON.stringify(parentPersisted))
+        const guardedTargetReads: string[] = []
+        memory.hooks.beforeRead = (path) => {
+            if (path === targetFile && memory.guards.size > 0) {
+                guardedTargetReads.push(path)
+            }
+        }
+        if (mutateBaseline) {
+            memory.hooks.afterGuardAcquire = () => mutateBaseline(targetFile)
+        }
+        const client = {
+            session: {
+                get: async () => ({ data: { fork: { sessionID: parentId } } }),
+                messages: async () => ({ data: parentMessages }),
+            },
+        }
+        return { options, targetFile, guardedTargetReads, client }
+    }
+
+    // The target baseline is read once and revalidated once under the guard:
+    // the duplicate refresh read is gone (3 -> 2 target reads).
+    const memory = memoryIo()
+    const success = setupMigration(memory, "ses_fork_guard_ok", "ses_fork_guard_ok_parent")
+    const successMessages = forkMessagesFor("ses_fork_guard_ok")
+    const successState = createSessionState()
+    const successBaseline = await ensureSessionInitialized(
+        success.client,
+        successState,
+        "ses_fork_guard_ok",
+        logger,
+        successMessages,
+        false,
+        success.options,
+    )
+    assert.equal(successBaseline?.persisted, true)
+    assert.equal(successState.manualMode, "active")
+    assert.equal(
+        memory.reads.filter((path) => path === success.targetFile).length,
+        2,
+        "baseline + guarded revalidation only",
+    )
+    assert.equal(success.guardedTargetReads.length, 1)
+    assert.equal(memory.renames.filter((entry) => entry.to === success.targetFile).length, 1)
+    assert.equal(memory.guards.size, 0)
+
+    // A concurrent publisher commits after guard acquisition: the guarded
+    // re-read still happens, sees the moved baseline, and refuses the write.
+    const refusalMemory = memoryIo()
+    const external = JSON.stringify(
+        validPersisted({
+            manualMode: false,
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 777 },
+        }),
+    )
+    const refusal = setupMigration(
+        refusalMemory,
+        "ses_fork_guard_refusal",
+        "ses_fork_guard_refusal_parent",
+        (file) => refusalMemory.files.set(file, external),
+    )
+    const refusalState = createSessionState()
+    await ensureSessionInitialized(
+        refusal.client,
+        refusalState,
+        "ses_fork_guard_refusal",
+        logger,
+        forkMessagesFor("ses_fork_guard_refusal"),
+        false,
+        refusal.options,
+    )
+    assert.equal(refusalState.manualMode, "active")
+    assert.equal(refusalMemory.files.get(refusal.targetFile), external)
+    assert.equal(
+        refusalMemory.reads.filter((path) => path === refusal.targetFile).length,
+        2,
+        "baseline + guarded revalidation only",
+    )
+    assert.equal(refusal.guardedTargetReads.length, 1)
+    assert.equal(refusalMemory.writes.length, 0, "the refused migration stages no write")
+    assert.equal(refusalMemory.renames.length, 0, "the refused migration renames nothing")
+    assert.equal(refusalMemory.guards.size, 0)
+})
+
+test("staged fork migration keeps its guarded read and refuses a moved baseline", async () => {
+    const parentPersisted = validPersisted({
+        manualMode: true,
+        prune: {
+            tools: { "parent-tool": 1 },
+            messages: {
+                byMessageId: {
+                    p1: { tokenCount: 1, allBlockIds: [], activeBlockIds: [] },
+                    p2: { tokenCount: 1, allBlockIds: [], activeBlockIds: [] },
+                },
+                blocksById: {},
+                activeBlockIds: [],
+                activeByAnchorMessageId: {},
+                nextBlockId: 1,
+                nextRunId: 1,
+            },
+        },
+    })
+    const parentMessages = [
+        message("p1", "user", 10, [{ type: "text", text: "hi" }]),
+        message("p2", "assistant", 20, [{ type: "step-start" }]),
+    ]
+    const forkMessagesFor = (sessionId: string) => [
+        message("f1", "user", 10, [{ type: "text", text: "hi" }], { sessionID: sessionId }),
+        message("f2", "assistant", 20, [{ type: "step-start" }], { sessionID: sessionId }),
+    ]
+    const setupStagedMigration = (
+        memory: MemoryIo,
+        sessionId: string,
+        parentId: string,
+        mutateBaseline?: (file: string) => void,
+    ) => {
+        const options = { ...memOptions(memory), throwOnError: true }
+        const targetFile = sessionFile("/mem/dcp", sessionId)
+        // An empty own record lets the staged baseline read attempt migration.
+        memory.files.set(targetFile, JSON.stringify(validPersisted({ manualMode: false })))
+        memory.files.set(sessionFile("/mem/dcp", parentId), JSON.stringify(parentPersisted))
+        const guardedTargetReads: string[] = []
+        memory.hooks.beforeRead = (path) => {
+            if (path === targetFile && memory.guards.size > 0) {
+                guardedTargetReads.push(path)
+            }
+        }
+        if (mutateBaseline) {
+            memory.hooks.afterGuardAcquire = () => mutateBaseline(targetFile)
+        }
+        const client = {
+            session: {
+                get: async () => ({ data: { fork: { sessionID: parentId } } }),
+                messages: async () => ({ data: parentMessages }),
+            },
+        }
+        return { options, targetFile, guardedTargetReads, client }
+    }
+
+    const memory = memoryIo()
+    const success = setupStagedMigration(
+        memory,
+        "ses_staged_fork_guard_ok",
+        "ses_staged_fork_guard_ok_parent",
+    )
+    const successMessages = forkMessagesFor("ses_staged_fork_guard_ok")
+    const staged = await stageSessionState(
+        success.client,
+        "ses_staged_fork_guard_ok",
+        logger,
+        successMessages,
+        false,
+        false,
+        success.options,
+    )
+    assert.equal(staged.kind, "staged")
+    if (staged.kind !== "staged") return
+    assert.equal(staged.needsSave, true)
+    assert.deepEqual(staged.manualModeBaseline, { persisted: true })
+    await saveSessionState(staged.state, logger, undefined, {
+        ...success.options,
+        expectedPersistedBaseline: { token: staged.baselineToken },
+    })
+    await checkSession(
+        success.client,
+        staged.state,
+        logger,
+        successMessages,
+        false,
+        success.options,
+        undefined,
+        staged.manualModeBaseline,
+    )
+    assert.equal(staged.state.manualMode, "active")
+    assert.equal(
+        memory.reads.filter((path) => path === success.targetFile).length,
+        2,
+        "baseline + guarded revalidation only",
+    )
+    assert.equal(success.guardedTargetReads.length, 1)
+    assert.equal(memory.renames.filter((entry) => entry.to === success.targetFile).length, 1)
+    assert.equal(memory.guards.size, 0)
+
+    const refusalMemory = memoryIo()
+    const external = JSON.stringify(
+        validPersisted({
+            manualMode: false,
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 777 },
+        }),
+    )
+    const refusal = setupStagedMigration(
+        refusalMemory,
+        "ses_staged_fork_guard_refusal",
+        "ses_staged_fork_guard_refusal_parent",
+        (file) => refusalMemory.files.set(file, external),
+    )
+    const stagedRefusal = await stageSessionState(
+        refusal.client,
+        "ses_staged_fork_guard_refusal",
+        logger,
+        forkMessagesFor("ses_staged_fork_guard_refusal"),
+        false,
+        false,
+        refusal.options,
+    )
+    assert.equal(stagedRefusal.kind, "staged")
+    if (stagedRefusal.kind !== "staged") return
+    await assert.rejects(
+        saveSessionState(stagedRefusal.state, logger, undefined, {
+            ...refusal.options,
+            expectedPersistedBaseline: { token: stagedRefusal.baselineToken },
+        }),
+        (error: unknown) => {
+            assert.ok(error instanceof PersistedBaselineChangedError)
+            assert.equal(error.reason, "changed")
+            return true
+        },
+    )
+    assert.equal(refusalMemory.files.get(refusal.targetFile), external)
+    assert.equal(refusal.guardedTargetReads.length, 1)
+    assert.equal(
+        refusalMemory.reads.filter((path) => path === refusal.targetFile).length,
+        2,
+        "baseline + guarded revalidation only",
+    )
+    assert.equal(refusalMemory.writes.length, 0, "the refused migration stages no write")
+    assert.equal(refusalMemory.renames.length, 0, "the refused migration renames nothing")
+    assert.equal(refusalMemory.guards.size, 0)
 })
 
 test("remapForkState rejects unusable prefixes and missing parent state", () => {

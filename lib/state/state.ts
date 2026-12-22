@@ -24,6 +24,16 @@ import {
 import { getLastUserMessage } from "../messages/query"
 import type { IdFormat } from "../message-ids"
 
+/**
+ * The persisted manual-mode setting captured by the baseline read that
+ * initializes a session projection. The wrapper records that the read already
+ * happened; `persisted` is undefined when the record carries no boolean
+ * setting, so the refresh consumes the snapshot instead of reading again.
+ */
+export interface ManualModeBaseline {
+    persisted: boolean | undefined
+}
+
 export const checkSession = async (
     client: any,
     state: SessionState,
@@ -32,6 +42,7 @@ export const checkSession = async (
     manualModeDefault: boolean,
     options?: StorageOptions,
     deferSave?: (task: () => Promise<void>) => void,
+    manualModeBaseline?: ManualModeBaseline,
 ): Promise<void> => {
     const lastUserMessage = getLastUserMessage(messages)
     if (!lastUserMessage) {
@@ -40,9 +51,10 @@ export const checkSession = async (
 
     const lastSessionId = lastUserMessage.info.sessionID
 
+    let baseline = manualModeBaseline
     if (state.sessionId === null || state.sessionId !== lastSessionId) {
         logger.info(`Session changed: ${state.sessionId} -> ${lastSessionId}`)
-        await ensureSessionInitialized(
+        baseline = await ensureSessionInitialized(
             client,
             state,
             lastSessionId,
@@ -72,7 +84,7 @@ export const checkSession = async (
     }
 
     state.currentTurn = countTurns(state, messages)
-    await refreshManualMode(state, lastSessionId, logger, manualModeDefault, options)
+    await refreshManualMode(state, lastSessionId, logger, manualModeDefault, options, baseline)
 }
 
 export function createSessionState(idFormat: IdFormat = "xml"): SessionState {
@@ -225,6 +237,42 @@ async function readSessionBaseline(
     return { kind: "baseline", state: baseline, token, migrated }
 }
 
+/**
+ * Snapshot the persisted manual-mode setting from the baseline read, keeping
+ * the absence of a boolean setting distinct from a caller that has no baseline
+ * snapshot at all.
+ */
+function manualModeBaseline(persisted: PersistedSessionState | null): ManualModeBaseline {
+    if (persisted === null) {
+        return { persisted: undefined }
+    }
+    return {
+        persisted: typeof persisted.manualMode === "boolean" ? persisted.manualMode : undefined,
+    }
+}
+
+/**
+ * A void-returning overload keeps initializer-role callers that ignore the
+ * projection snapshot assignable to their existing Promise<void> contract.
+ */
+export function ensureSessionInitialized(
+    client: any,
+    state: SessionState,
+    sessionId: string,
+    logger: Logger,
+    messages: WithParts[],
+    manualModeEnabled: boolean,
+    options?: StorageOptions,
+    reload?: boolean,
+): Promise<ManualModeBaseline | undefined>
+export function ensureSessionInitialized(
+    client: any,
+    state: SessionState,
+    sessionId: string,
+    logger: Logger,
+    messages: WithParts[],
+    manualModeEnabled: boolean,
+): Promise<void>
 export async function ensureSessionInitialized(
     client: any,
     state: SessionState,
@@ -234,9 +282,9 @@ export async function ensureSessionInitialized(
     manualModeEnabled: boolean,
     options?: StorageOptions,
     reload = false,
-): Promise<void> {
+): Promise<ManualModeBaseline | undefined | void> {
     if (state.sessionId === sessionId && !reload) {
-        return
+        return undefined
     }
 
     // logger.info("session ID = " + sessionId)
@@ -256,12 +304,12 @@ export async function ensureSessionInitialized(
     if (read.kind === "read-failed") {
         // An unreadable record is not an empty one: refuse to initialize over
         // it so an eventual save cannot replace committed prune state.
-        return
+        return undefined
     }
 
     const { state: persisted, token, migrated } = read
     if (persisted === null) {
-        return
+        return manualModeBaseline(null)
     }
 
     applyPersistedState(state, persisted)
@@ -276,6 +324,7 @@ export async function ensureSessionInitialized(
             expectedPersistedBaseline: { token },
         })
     }
+    return manualModeBaseline(persisted)
 }
 
 export interface StagedProjection {
@@ -296,6 +345,8 @@ export interface StagedProjection {
      * live cache, never in persisted state.)
      */
     needsSave: boolean
+    /** Persisted manual-mode snapshot captured by this same baseline read. */
+    manualModeBaseline: ManualModeBaseline
 }
 
 export type StagedSessionStateResult =
@@ -337,6 +388,7 @@ export async function stageSessionState(
         return { kind: "read-failed" }
     }
     const { state: baseline, token, migrated } = read
+    const baselineSnapshot = manualModeBaseline(baseline)
 
     if (baseline !== null) {
         applyPersistedState(state, baseline)
@@ -346,7 +398,13 @@ export async function stageSessionState(
         state.currentTurn = countTurns(state, messages)
     }
 
-    return { kind: "staged", state, baselineToken: token, needsSave: migrated }
+    return {
+        kind: "staged",
+        state,
+        baselineToken: token,
+        needsSave: migrated,
+        manualModeBaseline: baselineSnapshot,
+    }
 }
 
 /**
@@ -433,12 +491,15 @@ export async function refreshManualMode(
     logger: Logger,
     manualModeDefault: boolean,
     options?: StorageOptions,
+    baseline?: ManualModeBaseline,
 ): Promise<void> {
     if (state.manualMode === "compress-pending") {
         return
     }
 
-    const persisted = await loadManualModeSetting(sessionId, logger, options)
+    const persisted = baseline
+        ? baseline.persisted
+        : await loadManualModeSetting(sessionId, logger, options)
     const enabled = persisted ?? manualModeDefault
     state.manualMode = enabled ? "active" : false
 }
