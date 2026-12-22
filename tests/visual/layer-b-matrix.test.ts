@@ -7,9 +7,11 @@ import { fileURLToPath } from "node:url"
 import { LAYER_A_MATRIX } from "./matrix.ts"
 import {
     checkPanelGeometry,
+    desktopMain,
     finishDesktopRun,
     launchApp,
 } from "../../scripts/visual/desktop-dcp.e2e.mjs"
+import { canonicalMain } from "../../scripts/visual/layer-b-matrix-runner.mjs"
 import {
     EXPECTED_ABSENT_STEPS,
     LAYER_A_ONLY_WIDTHS,
@@ -2008,16 +2010,113 @@ test("R-0016 trace preserves the original desktop-process line and appends a sel
     )
 })
 
-test("both Layer B runners hand off the spawned launch and finish cleanup in finally", () => {
-    for (const relative of [
-        "../../scripts/visual/desktop-dcp.e2e.mjs",
-        "../../scripts/visual/layer-b-matrix-runner.mjs",
-    ]) {
-        const source = readFileSync(fileURLToPath(new URL(relative, import.meta.url)), "utf8")
-        assert.match(source, /onSpawn:\s*\(handle\)\s*=>\s*\{\s*launched = handle\s*\}/)
-        assert.match(
-            source,
-            /await finishDesktopRun\(\{[\s\S]*?launched,[\s\S]*?keep: options\.keep,[\s\S]*?completed,[\s\S]*?failure,\s*\}\)/,
+test("both Desktop launch callers stop and retain the spawned process in finally before propagating failure", async () => {
+    const app = "/home/parallels/opencode-app-run5/squashfs-root/usr/bin/opencode"
+    const callers = [
+        {
+            name: "desktopMain",
+            artifactRoot: "/guest-artifacts/caller-desktop-main",
+            run: (argv: string[], runtime: { harness: unknown; head: string }) =>
+                desktopMain(argv, runtime),
+        },
+        {
+            name: "canonicalMain",
+            artifactRoot: "/guest-artifacts/caller-canonical-main",
+            run: (argv: string[], runtime: { harness: unknown; head: string }) =>
+                canonicalMain(argv, runtime),
+        },
+    ]
+    for (const caller of callers) {
+        const traceDir = `/guest-trace-caller-${caller.name}`
+        const fake = createFakeDesktopHarness({ traceDir, ready: false })
+        const argv = [
+            "--app",
+            app,
+            "--plugin",
+            fake.pluginRoot,
+            "--artifacts",
+            caller.artifactRoot,
+            "--widths",
+            "768,1128",
+            "--height",
+            "1200",
+            "--keep",
+        ]
+        let rejectedState: any = null
+        const outcome = await caller
+            .run(argv, { harness: fake.harness, head: "caller-test-head" })
+            .then(
+                () => {
+                    rejectedState = { rejected: false }
+                    return { ok: true as const }
+                },
+                (error: unknown) => {
+                    const child = fake.spawns[0]?.child
+                    rejectedState = {
+                        rejected: true,
+                        signal: child?.signalCode ?? null,
+                        stdout: fake.fs.existsSync(
+                            `${caller.artifactRoot}/process/desktop.stdout.log`,
+                        ),
+                        stderr: fake.fs.existsSync(
+                            `${caller.artifactRoot}/process/desktop.stderr.log`,
+                        ),
+                        record: fake.fs.existsSync(
+                            `${caller.artifactRoot}/process/desktop-process.json`,
+                        ),
+                        trace: fake.fs.existsSync(`${traceDir}/commands.ndjson`),
+                    }
+                    return { ok: false as const, error }
+                },
+            )
+        assert.equal(outcome.ok, false, `${caller.name}: launch failure must propagate`)
+        if (outcome.ok) throw new Error(`${caller.name}: expected launch failure`)
+        assert.ok(outcome.error instanceof Error)
+        assert.match(outcome.error.message, /inspector socket .* did not become ready/)
+        assert.equal(fake.spawns.length, 1, `${caller.name}: must spawn once`)
+        assert.equal(fake.spawns[0].options.detached, true)
+        assert.ok(rejectedState, `${caller.name}: rejection handler must run`)
+        assert.equal(rejectedState.rejected, true)
+        assert.equal(
+            rejectedState.signal,
+            "SIGTERM",
+            `${caller.name}: cleanup must stop the child before the rejection propagates`,
+        )
+        assert.equal(rejectedState.stdout, true, `${caller.name}: stdout must be retained`)
+        assert.equal(rejectedState.stderr, true, `${caller.name}: stderr must be retained`)
+        assert.equal(rejectedState.record, true, `${caller.name}: process record must be retained`)
+        assert.equal(rejectedState.trace, true, `${caller.name}: trace record must be retained`)
+        const child = fake.spawns[0].child
+        const pid = child.pid
+        assert.ok(typeof pid === "number")
+        assert.equal(fake.harness.processGroupAlive(pid), false)
+        assert.deepEqual(fake.kills, [{ pid: -pid, signal: "SIGTERM" }])
+        const fullStdout = "child-1-initial-stdout\nchild-1-final-stdout\n"
+        const fullStderr = "child-1-initial-stderr\nchild-1-final-stderr\n"
+        assert.equal(
+            fake.fs.readFileSync(`${caller.artifactRoot}/process/desktop.stdout.log`),
+            fullStdout,
+        )
+        assert.equal(
+            fake.fs.readFileSync(`${caller.artifactRoot}/process/desktop.stderr.log`),
+            fullStderr,
+        )
+        const artifactRecord = JSON.parse(
+            fake.fs.readFileSync(`${caller.artifactRoot}/process/desktop-process.json`),
+        )
+        assert.equal(artifactRecord.termination, "SIGTERM:process-group")
+        assert.equal(artifactRecord.signal, "SIGTERM")
+        const traceRecord = JSON.parse(
+            fake.fs.readFileSync(`${traceDir}/commands.ndjson`, "utf8").trim(),
+        )
+        assert.equal(traceRecord.termination, "SIGTERM:process-group")
+        assert.equal(
+            fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stdoutFile)),
+            fullStdout,
+        )
+        assert.equal(
+            fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stderrFile)),
+            fullStderr,
         )
     }
 })

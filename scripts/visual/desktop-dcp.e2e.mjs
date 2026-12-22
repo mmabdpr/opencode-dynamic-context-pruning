@@ -60,19 +60,19 @@ const AGENTLESS_BANNER_HEIGHT = 1200
 const EPSILON = 0.5
 const REFRESH_LOADING_TEXT = "Refreshing DCP stats…"
 
-function parseArgs(argv) {
+function parseArgs(argv = process.argv.slice(2), env = process.env) {
     const options = {
-        app: process.env.DCP_E2E_APP ?? DEFAULT_APP,
-        plugin: process.env.DCP_E2E_PLUGIN ?? repoRoot,
-        workspace: process.env.DCP_E2E_WORKSPACE ?? null,
-        artifacts: process.env.DCP_VISUAL_ARTIFACTS ?? null,
-        socket: process.env.DCP_INSPECT_SOCKET ?? null,
+        app: env.DCP_E2E_APP ?? DEFAULT_APP,
+        plugin: env.DCP_E2E_PLUGIN ?? repoRoot,
+        workspace: env.DCP_E2E_WORKSPACE ?? null,
+        artifacts: env.DCP_VISUAL_ARTIFACTS ?? null,
+        socket: env.DCP_INSPECT_SOCKET ?? null,
         attach: false,
         keep: false,
         check: null,
         widths: DEFAULT_WIDTHS,
-        height: Number(process.env.DCP_E2E_HEIGHT ?? 900),
-        service: process.env.DCP_E2E_SERVICE_URL ?? "http://127.0.0.1:49374",
+        height: Number(env.DCP_E2E_HEIGHT ?? 900),
+        service: env.DCP_E2E_SERVICE_URL ?? "http://127.0.0.1:49374",
     }
     for (let index = 0; index < argv.length; index += 1) {
         const arg = argv[index]
@@ -2216,10 +2216,11 @@ function writeManifest(context) {
     )
 }
 
-async function main() {
-    const options = parseArgs(process.argv.slice(2))
+async function desktopMain(argv = process.argv.slice(2), runtime = {}) {
+    const { harness = nodeDesktopHarness, head: headOverride = null } = runtime
+    const options = parseArgs(argv, harness.env())
     if (options.check) {
-        const tree = JSON.parse(readFileSync(options.check, "utf8"))
+        const tree = JSON.parse(harness.fs.readFileSync(options.check, "utf8"))
         const report = checkPanelGeometry(tree, { width: options.widths[0] })
         if (!report.ok) {
             process.stderr.write(`${report.failures.join("\n")}\n`)
@@ -2228,10 +2229,10 @@ async function main() {
         process.stdout.write(`ok panel=${JSON.stringify(report.panel.rect)}\n`)
         return
     }
-    const head = gitHead()
+    const head = headOverride ?? gitHead()
     const artifactRoot =
         options.artifacts ?? path.join(repoRoot, "tests", "visual", "artifacts", head, "layer-b")
-    mkdirSync(artifactRoot, { recursive: true })
+    harness.fs.mkdirSync(artifactRoot, { recursive: true })
     let launched = null
     let inspector = null
     let completed = false
@@ -2247,7 +2248,7 @@ async function main() {
         home: null,
         servicePassword: null,
         sessions: null,
-        startedAt: new Date().toISOString(),
+        startedAt: harness.now().toISOString(),
         manifest: { steps: [] },
     }
     try {
@@ -2256,6 +2257,7 @@ async function main() {
             context.home = process.env.DCP_E2E_HOME ?? process.env.HOME
         } else {
             launched = await launchApp(options, {
+                harness,
                 onSpawn: (handle) => {
                     launched = handle
                 },
@@ -2301,6 +2303,7 @@ async function main() {
             keep: options.keep,
             completed,
             failure,
+            harness,
         })
         if (closeError) {
             if (!failure) throw closeError
@@ -2311,7 +2314,9 @@ async function main() {
 
 export {
     parseArgs,
+    desktopMain,
     gitHead,
+    nodeDesktopHarness,
     sleep,
     log,
     assert,

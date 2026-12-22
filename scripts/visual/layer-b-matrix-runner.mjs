@@ -43,6 +43,7 @@ import {
     isVisibleRefreshLoading,
     launchApp,
     log,
+    nodeDesktopHarness,
     openSession,
     panelForSession,
     parseArgs,
@@ -1791,10 +1792,11 @@ function writeLayerBManifest(context) {
     return manifest
 }
 
-export async function canonicalMain(argv = process.argv.slice(2)) {
-    const options = parseArgs(argv)
+export async function canonicalMain(argv = process.argv.slice(2), runtime = {}) {
+    const { harness = nodeDesktopHarness, head: headOverride = null } = runtime
+    const options = parseArgs(argv, harness.env())
     if (options.check) {
-        const tree = JSON.parse(readFileSync(options.check, "utf8"))
+        const tree = JSON.parse(harness.fs.readFileSync(options.check, "utf8"))
         const report = checkPanelGeometry(tree, { width: options.widths[0] })
         if (!report.ok) {
             process.stderr.write(`${report.failures.join("\n")}\n`)
@@ -1816,7 +1818,7 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
             `real-host matrix requires --widths ${REAL_HOST_WIDTHS.join(",")}; 320/480 are Layer A only`,
         )
     }
-    const head = gitHead()
+    const head = headOverride ?? gitHead()
     const artifactRoot =
         options.artifacts ??
         path.join(repoRootDefault(), "tests", "visual", "artifacts", head, "layer-b")
@@ -1831,7 +1833,7 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
         home: null,
         servicePassword: null,
         sessions: null,
-        startedAt: new Date().toISOString(),
+        startedAt: harness.now().toISOString(),
         manifest: { steps: [] },
         controlFile: null,
         controlReset: 0,
@@ -1843,7 +1845,7 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
     let completed = false
     let failure = null
     try {
-        mkdirSync(artifactRoot, { recursive: true })
+        harness.fs.mkdirSync(artifactRoot, { recursive: true })
         if (options.attach) {
             assert(options.socket, "--attach requires --socket")
             context.home = process.env.DCP_E2E_HOME ?? process.env.HOME
@@ -1851,6 +1853,7 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
                 process.env.DCP_E2E_CONTROL_FILE ?? path.join(context.home, "dcp-e2e-control.json")
         } else {
             launched = await launchApp(options, {
+                harness,
                 onSpawn: (handle) => {
                     launched = handle
                 },
@@ -1901,6 +1904,7 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
             keep: options.keep,
             completed,
             failure,
+            harness,
         })
         if (closeError) {
             if (!failure) throw closeError
