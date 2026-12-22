@@ -1415,11 +1415,16 @@ export async function loadAllSessionStats(
             // Fold the batch in readdir order before starting the next batch so
             // completion order can never change aggregated totals.
             for (const contribution of contributions) {
-                if (contribution) {
+                if (!contribution) {
+                    continue
+                }
+                try {
                     result.totalTokens += contribution.tokens
                     result.totalTools += contribution.tools
                     result.totalMessages += contribution.messages
                     result.sessionCount++
+                } catch {
+                    // Skip malformed records silently, as the legacy scan did.
                 }
             }
         }

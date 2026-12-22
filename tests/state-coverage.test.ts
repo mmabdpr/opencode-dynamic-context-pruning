@@ -256,11 +256,18 @@ function flushAsync(): Promise<void> {
     return new Promise((resolve) => setImmediate(resolve))
 }
 
-/** Yield event-loop turns until a condition becomes true. */
-async function waitUntil(condition: () => boolean): Promise<void> {
-    while (!condition()) {
+/**
+ * Yield at most the given number of event-loop turns while waiting for a
+ * condition, returning whether it became true.
+ */
+async function waitForTurns(condition: () => boolean, maxTurns = 32): Promise<boolean> {
+    for (let turn = 0; turn < maxTurns; turn++) {
+        if (condition()) {
+            return true
+        }
         await flushAsync()
     }
+    return condition()
 }
 
 function validPersisted(overrides: Partial<PersistedSessionState> = {}): PersistedSessionState {
@@ -835,6 +842,41 @@ test("loadAllSessionStats scans each top-level json entry once with legacy total
     assert.equal(memory.writes.length, 0)
 })
 
+test("loadAllSessionStats skips a record that throws during folding and keeps later records", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const dir = "/mem/dcp"
+    memory.dirs.add(dir)
+    const record = (tokens: unknown) =>
+        JSON.stringify({
+            prune: {
+                tools: { t: 1 },
+                messages: { byMessageId: { m: {} } },
+            },
+            stats: { totalPruneTokens: tokens },
+        })
+    memory.files.set(sessionFile(dir, "ses_before"), record(2))
+    memory.files.set(sessionFile(dir, "ses_throws"), record({ toString: null }))
+    memory.files.set(sessionFile(dir, "ses_after"), record(13))
+
+    const events = { debug: [] as string[], warn: [] as string[] }
+    const fakeLogger = {
+        debug: (message: string) => events.debug.push(message),
+        warn: (message: string) => events.warn.push(message),
+    } as unknown as typeof logger
+
+    assert.deepEqual(await loadAllSessionStats(fakeLogger, options), {
+        totalTokens: 15,
+        totalTools: 2,
+        totalMessages: 2,
+        sessionCount: 2,
+    })
+    assert.deepEqual(events.warn, [])
+    assert.deepEqual(events.debug, ["Loaded all-time stats"])
+    assert.equal(memory.reads.length, 3)
+    assert.equal(memory.writes.length, 0)
+})
+
 test("loadAllSessionStats bounds concurrent reads and folds batches in listing order", async () => {
     const memory = memoryIo()
     const options = memOptions(memory)
@@ -868,9 +910,13 @@ test("loadAllSessionStats bounds concurrent reads and folds batches in listing o
     const completionOrder: string[] = []
     let inFlight = 0
     let peak = 0
+    let gated = true
     memory.hooks.beforeRead = (path) => {
         inFlight++
         peak = Math.max(peak, inFlight)
+        if (!gated) {
+            return
+        }
         return new Promise<void>((resolve) => {
             gates.set(path, () => {
                 gates.delete(path)
@@ -882,42 +928,58 @@ test("loadAllSessionStats bounds concurrent reads and folds batches in listing o
         completionOrder.push(path)
         inFlight--
     }
+    const releaseAllGates = () => {
+        for (const release of [...gates.values()]) {
+            release()
+        }
+    }
 
     const scan = loadAllSessionStats(logger, options)
-    await waitUntil(() => gates.size === 8)
-    assert.deepEqual(memory.reads, paths.slice(0, 8))
-    assert.ok(peak > 1, `expected overlapping reads, saw peak ${peak}`)
-    assert.ok(peak <= 8, `expected at most 8 reads in flight, saw peak ${peak}`)
-    assert.equal(peak, 8)
+    try {
+        const firstBatchStarted = await waitForTurns(() => gates.size >= 8)
+        assert.ok(firstBatchStarted, `expected 8 reads to start, observed ${gates.size}`)
+        assert.deepEqual(memory.reads, paths.slice(0, 8))
+        assert.ok(peak > 1, `expected overlapping reads, saw peak ${peak}`)
+        assert.ok(peak <= 8, `expected at most 8 reads in flight, saw peak ${peak}`)
+        assert.equal(peak, 8)
 
-    // Finish the first batch in reverse listing order.
-    for (const path of [...paths.slice(0, 8)].reverse()) {
-        gates.get(path)!()
+        // Finish the first batch in reverse listing order.
+        for (const path of [...paths.slice(0, 8)].reverse()) {
+            gates.get(path)!()
+        }
+        const nextBatchStarted = await waitForTurns(() => memory.reads.length === paths.length)
+        assert.ok(
+            nextBatchStarted,
+            `expected next batch to start, observed ${memory.reads.length} reads`,
+        )
+        assert.deepEqual(completionOrder, [...paths.slice(0, 8)].reverse())
+        assert.deepEqual(memory.reads, paths)
+
+        for (const path of [...paths.slice(8)].reverse()) {
+            gates.get(path)!()
+        }
+
+        const stats = await scan
+        assert.deepEqual(stats, {
+            totalTokens: tokens.reduce((total, token) => total + token, 0),
+            totalTools: 10,
+            totalMessages: 10,
+            sessionCount: 10,
+        })
+        assert.deepEqual(completionOrder, [
+            ...[...paths.slice(0, 8)].reverse(),
+            ...[...paths.slice(8)].reverse(),
+        ])
+        assert.equal(memory.reads.length, paths.length)
+        assert.equal(memory.reads.includes(join(dir, "notes.txt")), false)
+        assert.equal(memory.reads.includes(join(dir, "locks", "registry.json")), false)
+        assert.equal(memory.writes.length, 0)
+        assert.equal(inFlight, 0)
+    } finally {
+        gated = false
+        releaseAllGates()
+        await scan
     }
-    await waitUntil(() => memory.reads.length === paths.length)
-    assert.deepEqual(completionOrder, [...paths.slice(0, 8)].reverse())
-    assert.deepEqual(memory.reads, paths)
-
-    for (const path of [...paths.slice(8)].reverse()) {
-        gates.get(path)!()
-    }
-
-    const stats = await scan
-    assert.deepEqual(stats, {
-        totalTokens: tokens.reduce((total, token) => total + token, 0),
-        totalTools: 10,
-        totalMessages: 10,
-        sessionCount: 10,
-    })
-    assert.deepEqual(completionOrder, [
-        ...[...paths.slice(0, 8)].reverse(),
-        ...[...paths.slice(8)].reverse(),
-    ])
-    assert.equal(memory.reads.length, paths.length)
-    assert.equal(memory.reads.includes(join(dir, "notes.txt")), false)
-    assert.equal(memory.reads.includes(join(dir, "locks", "registry.json")), false)
-    assert.equal(memory.writes.length, 0)
-    assert.equal(inFlight, 0)
 })
 
 test("storage directory resolves from injected XDG_DATA_HOME and home fallback", async () => {
