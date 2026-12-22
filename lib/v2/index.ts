@@ -712,6 +712,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             config.manualMode.enabled,
             storage,
             deferSave,
+            staged.manualModeBaseline,
         )
         state.compressPermission = compressPermissionFor(agent, session)
         publishStagedSessionState(sessions, sessionID, state, fence)
@@ -738,7 +739,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             sessions.set(sessionID, state)
         }
         const messages = mergeContextMessages(fullContext.get(sessionID), history(entries, session))
-        await ensureSessionInitialized(
+        const baseline = await ensureSessionInitialized(
             client,
             state,
             sessionID,
@@ -756,6 +757,7 @@ export async function setup(ctx: Plugin.Context, options: SetupOptions = {}) {
             config.manualMode.enabled,
             storage,
             deferSave,
+            baseline,
         )
         state.compressPermission = compressPermissionFor(agent, session)
         return { state, entries, session, messages }

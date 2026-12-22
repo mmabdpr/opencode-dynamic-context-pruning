@@ -3538,7 +3538,12 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
         persistStagedSessionState(
             sessions,
             sessionID,
-            { state: staged, baselineToken: null, needsSave: true },
+            {
+                state: staged,
+                baselineToken: null,
+                needsSave: true,
+                manualModeBaseline: { persisted: undefined },
+            },
             createStagedPublicationFence({ signal: expired.signal }),
             persist,
         ),
@@ -3550,7 +3555,12 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
         persistStagedSessionState(
             sessions,
             sessionID,
-            { state: staged, baselineToken: null, needsSave: true },
+            {
+                state: staged,
+                baselineToken: null,
+                needsSave: true,
+                manualModeBaseline: { persisted: undefined },
+            },
             createStagedPublicationFence({
                 assertOwnership: () => {
                     throw new OobWriteRevokedError()
@@ -3568,7 +3578,12 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
         persistStagedSessionState(
             sessions,
             sessionID,
-            { state: staged, baselineToken: null, needsSave: true },
+            {
+                state: staged,
+                baselineToken: null,
+                needsSave: true,
+                manualModeBaseline: { persisted: undefined },
+            },
             createStagedPublicationFence({}),
             persist,
         ),
@@ -3583,7 +3598,12 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
     await persistStagedSessionState(
         sessions,
         sessionID,
-        { state: fresh, baselineToken: null, needsSave: false },
+        {
+            state: fresh,
+            baselineToken: null,
+            needsSave: false,
+            manualModeBaseline: { persisted: undefined },
+        },
         createStagedPublicationFence({}),
         persist,
     )
@@ -3593,7 +3613,12 @@ test("persistStagedSessionState writes nothing when the fence revokes", async ()
     await persistStagedSessionState(
         sessions,
         sessionID,
-        { state: fresh, baselineToken: null, needsSave: true },
+        {
+            state: fresh,
+            baselineToken: null,
+            needsSave: true,
+            manualModeBaseline: { persisted: undefined },
+        },
         createStagedPublicationFence({}),
         persist,
     )
@@ -3677,6 +3702,173 @@ test("carryVolatileSessionState keeps in-memory-only fields across a staged publ
     assert.equal(fresh.modelContextLimit, 900)
     assert.equal(fresh.systemPromptTokens, 300)
     assert.equal(fresh.pendingManualTrigger, null)
+})
+
+test("a cold snapshot load reads the persisted baseline once", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_snapshot_baseline_once"
+    const stateFile = join("/mem/dcp", `${sessionID}.json`)
+    const memory = memoryStorage()
+    memory.files.set(
+        stateFile,
+        JSON.stringify({
+            manualMode: true,
+            prune: {
+                tools: { "kept-tool": 1 },
+                messages: {
+                    byMessageId: {},
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: { contextLimitAnchors: [], turnNudgeAnchors: [], iterationNudgeAnchors: [] },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        }),
+    )
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: memory.storage,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        const output = (await h.handlers.snapshot!({ sessionID }, rpcCallContext())) as {
+            manualMode: boolean
+        }
+        assert.equal(output.manualMode, true)
+        assert.deepEqual(memory.reads, [stateFile], "baseline and refresh share one read")
+    } finally {
+        await cleanup!()
+    }
+})
+
+test("each staged compression load reads the seeded baseline once", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_staged_baseline_once"
+    const stateFile = join("/mem/dcp", `${sessionID}.json`)
+    const memory = memoryStorage()
+    memory.files.set(
+        stateFile,
+        JSON.stringify({
+            manualMode: false,
+            prune: {
+                tools: { "kept-tool": 1 },
+                messages: {
+                    byMessageId: {},
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: { contextLimitAnchors: [], turnNudgeAnchors: [], iterationNudgeAnchors: [] },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 0 },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        }),
+    )
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID
+                ? [
+                      { id: "u1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: memory.storage,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    try {
+        let readsAtFirstChild: number | undefined
+        const create = h.ctx.session.create
+        h.ctx.session.create = async (...args: Parameters<typeof create>) => {
+            readsAtFirstChild ??= memory.reads.filter((path) => path === stateFile).length
+            return create(...args)
+        }
+        h.ctx.session.wait = async () => {}
+
+        const output = (await h.handlers.compress!(
+            { sessionID },
+            rpcCallContext(),
+        )) as CompressResult
+        assert.equal(failureType(output), undefined, JSON.stringify(output))
+        assert.equal(output.stopped, "completed")
+        assert.equal(h.created.length, 1, "the run must reach the staged write load")
+        assert.equal(
+            readsAtFirstChild,
+            5,
+            "two plans + one baseline read for each staged load before the first child",
+        )
+    } finally {
+        await cleanup!()
+    }
 })
 
 test("a staged load keeps the live manual-mode marker", async () => {
@@ -4193,10 +4385,10 @@ test("an unreadable staging read after the baseline read fails closed before any
         io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
             if (args[0] === stateFile) {
                 stateReads += 1
-                // The two plan reads and the first staged read succeed; a later
-                // staged read (cleanup validation) must fail closed instead of
-                // staging an empty projection over the committed prune state.
-                if (stateReads >= 5) {
+                // The two plan reads and the handler's staged read succeed; the
+                // runner's staged read must fail closed instead of staging an
+                // empty projection over the committed prune state.
+                if (stateReads === 4) {
                     throw new Error("EIO: staged read failure")
                 }
             }
@@ -4210,9 +4402,10 @@ test("an unreadable staging read after the baseline read fails closed before any
             rpcCallContext(),
         )) as CompressResult
         assert.equal(failureType(output), "runFailed", JSON.stringify(output))
-        assert.ok(
-            stateReads >= 5,
-            "the first staged read must succeed before the later staged read fails",
+        assert.equal(
+            stateReads,
+            5,
+            "the runner's staged read must fail before cleanup's validation read",
         )
         assert.equal(h.created.length, 0, "a failed staged read must not start a worker")
         assert.equal(memory.writes.length, writesBefore)
@@ -9172,9 +9365,9 @@ test("an RPC load joins the serial section before its automatic save can overwri
     let postLockReads = 0
     io.readFile = async (path: string) => {
         if (armed && path === statePath) postLockReads += 1
-        // Two reads are the locked read-only plan; the third belongs to the
+        // One read is the locked read-only plan; the second belongs to the
         // write-capable load that must join the serial section.
-        if (armed && path === statePath && postLockReads === 3 && !gatedRead) {
+        if (armed && path === statePath && postLockReads === 2 && !gatedRead) {
             gatedRead = true
             // Capture the state the load will apply, then suspend it so an
             // in-band publish can land between that read and the load's write.
