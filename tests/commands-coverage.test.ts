@@ -4,6 +4,7 @@ import test from "node:test"
 import {
     analyzeContextTokens,
     formatContextMessage,
+    getReportedContextTotal,
     handleContextCommand,
     type TokenBreakdown,
 } from "../lib/commands/context"
@@ -37,6 +38,7 @@ import {
     type WithParts,
 } from "../lib/state"
 import type { StorageIo, StorageOptions } from "../lib/state/persistence"
+import { countTokens } from "../lib/token-utils"
 
 const logger = new Logger(false)
 
@@ -637,6 +639,112 @@ test("context: analyzeContextTokens ignores assistants without token usage", () 
     const breakdown = analyzeContextTokens(state, messages)
     assert.equal(breakdown.reportedTotal, 0)
     assert.equal(breakdown.reportedFresh, false)
+})
+
+test("context: analyzeContextTokens matches reported-total helper across partial and multi-assistant histories", () => {
+    const state = createSessionState()
+    const sessionID = "ses_context_totals"
+    state.systemPromptTokens = 10
+
+    const zeroMessages = [
+        userMessage("u0", sessionID, [textPart("u0", sessionID, "p0", "hello")], 1),
+        assistantMessage("a0", sessionID, [], {}, 2),
+    ]
+    assert.equal(getReportedContextTotal(zeroMessages), 0)
+    assert.equal(analyzeContextTokens(state, zeroMessages).reportedTotal, 0)
+
+    const partial = assistantMessage(
+        "a-partial",
+        sessionID,
+        [textPart("a-partial", sessionID, "p-partial", "partial reply")],
+        { output: 7 },
+        10,
+    )
+    const newest = assistantMessage(
+        "a-newest",
+        sessionID,
+        [textPart("a-newest", sessionID, "p-newest", "newest reply")],
+        { output: 4, reasoning: 3, cache: { read: 5, write: 6 } },
+        20,
+    )
+    const messages = [
+        userMessage("u1", sessionID, [textPart("u1", sessionID, "p1", "question")], 1),
+        partial,
+        newest,
+        assistantMessage(
+            "a-zero-later",
+            sessionID,
+            [textPart("a-zero-later", sessionID, "p-zero", "zero later")],
+            {},
+            30,
+        ),
+    ]
+
+    assert.equal(getReportedContextTotal([partial]), 7)
+    assert.equal(getReportedContextTotal(messages), 18)
+    const breakdown = analyzeContextTokens(state, messages)
+    assert.equal(breakdown.reportedTotal, 18)
+    assert.equal(breakdown.total, 18)
+    assert.equal(breakdown.reportedFresh, true)
+})
+
+test("context: analyzeContextTokens keeps active summary anchors and ignores protected ignored user text", () => {
+    const state = createSessionState()
+    const sessionID = "ses_context_summaries"
+    state.systemPromptTokens = 10
+    addBlock(state, makeBlock({ blockId: 1, active: true, summaryTokens: 4, createdAt: 100 }))
+    addBlock(state, makeBlock({ blockId: 2, active: true, summaryTokens: 6, createdAt: 200 }))
+    addBlock(state, makeBlock({ blockId: 3, active: false, summaryTokens: 50, createdAt: 300 }))
+
+    const messages = [
+        userMessage("u1", sessionID, [textPart("u1", sessionID, "p-visible", "visible query")], 1),
+        userMessage(
+            "u2",
+            sessionID,
+            [textPart("u2", sessionID, "p-ignored", "hidden query", { ignored: true })],
+            2,
+        ),
+        assistantMessage(
+            "a1",
+            sessionID,
+            [textPart("a1", sessionID, "p-answer", "answer")],
+            { output: 3 },
+            150,
+        ),
+    ]
+    const breakdown = analyzeContextTokens(state, messages)
+
+    assert.equal(breakdown.summaries, 10)
+    assert.equal(breakdown.user, countTokens("visible query"))
+    assert.equal(breakdown.assistant, countTokens("answer"))
+    assert.equal(breakdown.reportedTotal, 3)
+    assert.equal(breakdown.reportedFresh, false)
+})
+
+test("context: analyzeContextTokens counts injected summary text only", () => {
+    const state = createSessionState()
+    const sessionID = "ses_injected_summary"
+    const summary = assistantMessage(
+        "msg_dcp_summary_parity",
+        sessionID,
+        [
+            textPart("msg_dcp_summary_parity", sessionID, "p-one", "line one"),
+            toolPart(
+                "msg_dcp_summary_parity",
+                sessionID,
+                "call-summary",
+                "bash",
+                completedState("cmd", "tool output"),
+            ),
+            textPart("msg_dcp_summary_parity", sessionID, "p-two", "line two"),
+        ],
+        {},
+        1,
+        true,
+    )
+
+    const breakdown = analyzeContextTokens(state, [summary])
+    assert.equal(breakdown.summaries, countTokens("line one\nline two"))
 })
 
 function makeBreakdown(overrides: Partial<TokenBreakdown>): TokenBreakdown {

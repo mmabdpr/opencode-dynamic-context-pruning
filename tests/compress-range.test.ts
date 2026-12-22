@@ -10,6 +10,13 @@ import {
 import { rangeFormat } from "../lib/prompts/extensions/tool"
 import { COMPRESS_RANGE } from "../lib/prompts/compress-range"
 import { wrapCompressedSummary } from "../lib/compress/state"
+import {
+    buildSearchContext,
+    resolveAnchorMessageId,
+    resolveBoundaryIds,
+    resolveSelection,
+} from "../lib/compress/search"
+import { resolveRanges, validateNonOverlapping } from "../lib/compress/range-utils"
 import { countTokens } from "../lib/token-utils"
 import type { PluginConfig } from "../lib/config"
 
@@ -793,4 +800,197 @@ test("compress range does not mutate shared state when ownership is revoked befo
     assert.deepEqual(h.memory.writes, [])
     assert.equal(h.memory.files.size, 0)
     assert.deepEqual(h.memory.events, ["fence", "fence", "fence", "validate", "fence"])
+})
+
+test("resolveRanges preserves batched boundary refs, order, and overlap errors", () => {
+    const sessionID = "ses_range_batch_parity"
+    const rawMessages = buildMessages(sessionID)
+    const state = createSessionState()
+    state.sessionId = sessionID
+    state.messageIds.byRef.set("m0001", "msg-subagent-prompt")
+    state.messageIds.byRef.set("m0002", "msg-assistant-1")
+    state.messageIds.byRef.set("m0003", "msg-user-2")
+    state.prune.messages.blocksById.set(1, {
+        blockId: 1,
+        active: true,
+        anchorMessageId: "msg-assistant-1",
+    } as any)
+    const context = buildSearchContext(state, rawMessages)
+    const args = {
+        topic: "Batch parity",
+        content: [
+            { startId: "b1", endId: "m0003", summary: "second range" },
+            { startId: "m0001", endId: "m0001", summary: "first range" },
+        ],
+    }
+
+    const plans = resolveRanges(args, context, state)
+    const expected = args.content.map((entry, index) => {
+        const normalizedEntry = {
+            startId: entry.startId.trim(),
+            endId: entry.endId.trim(),
+            summary: entry.summary,
+        }
+        const { startReference, endReference } = resolveBoundaryIds(
+            context,
+            state,
+            normalizedEntry.startId,
+            normalizedEntry.endId,
+        )
+        return {
+            index,
+            entry: normalizedEntry,
+            selection: resolveSelection(context, startReference, endReference),
+            anchorMessageId: resolveAnchorMessageId(startReference),
+        }
+    })
+
+    assert.deepEqual(plans, expected)
+    assert.deepEqual(
+        plans.map((plan) => plan.index),
+        [0, 1],
+    )
+    assert.equal(plans[0]?.selection.startReference.kind, "compressed-block")
+    assert.equal(plans[0]?.anchorMessageId, "msg-assistant-1")
+    assert.deepEqual(plans[0]?.selection.requiredBlockIds, [1])
+    assert.deepEqual(plans[0]?.selection.messageIds, ["msg-assistant-1", "msg-user-2"])
+    assert.deepEqual(plans[1]?.selection.messageIds, ["msg-subagent-prompt"])
+    validateNonOverlapping(plans)
+
+    const overlapPlans = resolveRanges(
+        {
+            topic: "Overlap",
+            content: [
+                { startId: "m0001", endId: "m0002", summary: "first" },
+                { startId: "b1", endId: "m0003", summary: "second" },
+            ],
+        },
+        context,
+        state,
+    )
+    assert.throws(
+        () => validateNonOverlapping(overlapPlans),
+        /content\[0\] \(m0001\.\.m0002\) overlaps content\[1\] \(b1\.\.m0003\)\. Overlapping ranges cannot be compressed in the same batch\./,
+    )
+
+    assert.throws(
+        () =>
+            resolveRanges(
+                {
+                    topic: "Invalid",
+                    content: [{ startId: "bogus", endId: "m0001", summary: "invalid" }],
+                },
+                context,
+                state,
+            ),
+        /startId is invalid/,
+    )
+    assert.throws(
+        () =>
+            resolveRanges(
+                {
+                    topic: "Unknown",
+                    content: [{ startId: "m9999", endId: "m0001", summary: "unknown" }],
+                },
+                context,
+                state,
+            ),
+        /startId m9999 is not available/,
+    )
+    assert.throws(
+        () =>
+            resolveRanges(
+                {
+                    topic: "Unknown block",
+                    content: [{ startId: "b99", endId: "m0003", summary: "unknown block" }],
+                },
+                context,
+                state,
+            ),
+        /startId b99 is not available/,
+    )
+    assert.throws(
+        () =>
+            resolveRanges(
+                {
+                    topic: "Reversed",
+                    content: [{ startId: "m0003", endId: "m0001", summary: "reversed" }],
+                },
+                context,
+                state,
+            ),
+        /startId m0003 appears after endId m0001/,
+    )
+})
+
+test("resolveRanges rebuilds boundary lookup for each call", () => {
+    const sessionID = "ses_range_stale_lookup"
+    const rawMessages = buildMessages(sessionID)
+    const state = createSessionState()
+    state.sessionId = sessionID
+    state.messageIds.byRef.set("m0001", "msg-subagent-prompt")
+    state.messageIds.byRef.set("m0002", "msg-assistant-1")
+    const context = buildSearchContext(state, rawMessages)
+    const args = {
+        topic: "Stale lookup",
+        content: [{ startId: "m0001", endId: "m0001", summary: "before ignored" }],
+    }
+
+    assert.equal(resolveRanges(args, context, state).length, 1)
+    ;(rawMessages[0]!.parts[0] as unknown as { ignored?: boolean }).ignored = true
+    assert.throws(() => resolveRanges(args, context, state), /startId m0001 is not available/)
+})
+
+test("compress range mode appends protected user messages verbatim", async () => {
+    const sessionID = "ses_range_protect_user"
+    const rawMessages = buildMessages(sessionID)
+    const config = buildConfig()
+    config.compress.protectUserMessages = true
+    const h = createHarness(sessionID, rawMessages, { config })
+
+    const result = await h.execute(
+        [
+            {
+                startId: "m0001",
+                endId: "m0001",
+                summary: "Captured the initial request.",
+            },
+        ],
+        "Protected user message",
+    )
+
+    assert.equal(result, "Compressed 1 messages into [Compressed conversation section].")
+    const block = Array.from(h.state.prune.messages.blocksById.values())[0]
+    assert.match(
+        block?.summary || "",
+        /The following user messages were sent in this conversation verbatim:/,
+    )
+    assert.match(block?.summary || "", /Investigate the issue/)
+})
+
+test("compress range staged clone matches direct execution state and snapshot", async () => {
+    const sessionID = "ses_range_staged_equality"
+    const content = [
+        {
+            startId: "m0001",
+            endId: "m0002",
+            summary: "Captured staged equality.",
+        },
+    ]
+    const direct = createHarness(sessionID, buildMessages(sessionID), {
+        parentID: "ses_parent",
+    })
+    const staged = createHarness(sessionID, buildMessages(sessionID), {
+        parentID: "ses_parent",
+        assertOwnership: () => {},
+    })
+
+    const directResult = await direct.execute(content, "Staged equality")
+    const stagedResult = await staged.execute(content, "Staged equality")
+
+    assert.equal(stagedResult, directResult)
+    assert.deepEqual(staged.state, direct.state)
+    const persistedPath = `/mem/dcp-range/${sessionID}.json`
+    assert.equal(staged.memory.files.get(persistedPath), direct.memory.files.get(persistedPath))
+    assert.deepEqual(staged.metadataCalls, direct.metadataCalls)
 })

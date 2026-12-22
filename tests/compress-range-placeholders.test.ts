@@ -118,3 +118,71 @@ test("compress range continues by appending required block summaries the model o
     assert.match(finalSummary.expandedSummary, /Recovered compressed summary/)
     assert.deepEqual(finalSummary.consumedBlockIds, [1])
 })
+
+test("compress range placeholder expansion preserves boundary block order and duplicate literals", () => {
+    const summaryByBlockId = new Map([
+        [1, createBlock(1, "Alpha")],
+        [2, createBlock(2, "Beta")],
+        [3, createBlock(3, "Gamma")],
+    ])
+    const startReference: BoundaryReference = {
+        kind: "compressed-block",
+        rawIndex: 0,
+        blockId: 3,
+        anchorMessageId: "msg-3",
+    }
+    const endReference: BoundaryReference = {
+        kind: "compressed-block",
+        rawIndex: 2,
+        blockId: 1,
+        anchorMessageId: "msg-1",
+    }
+    const summary = "Before (b2) then (b1) after (b2)"
+    const parsed = parseBlockPlaceholders(summary)
+    const missingBlockIds = validateSummaryPlaceholders(
+        parsed,
+        [1, 2, 3],
+        startReference,
+        endReference,
+        summaryByBlockId,
+    )
+    assert.deepEqual(missingBlockIds, [])
+    assert.deepEqual(
+        parsed.map((placeholder) => placeholder.blockId),
+        [2, 1],
+    )
+
+    const injected = injectBlockPlaceholders(
+        summary,
+        parsed,
+        summaryByBlockId,
+        startReference,
+        endReference,
+    )
+    assert.equal(injected.expandedSummary, "Gamma\n\nBefore Beta then Alpha after (b2)")
+    assert.deepEqual(injected.consumedBlockIds, [2, 1, 3])
+
+    const compactSummary = "Before @b2@ then @b1@ after @b2@"
+    const compactParsed = parseBlockPlaceholders(compactSummary, "compact")
+    const compactStart = createMessageBoundary("msg-a", 0)
+    const compactEnd = createMessageBoundary("msg-b", 2)
+    assert.deepEqual(
+        validateSummaryPlaceholders(
+            compactParsed,
+            [1, 2],
+            compactStart,
+            compactEnd,
+            summaryByBlockId,
+        ),
+        [],
+    )
+    const compactInjected = injectBlockPlaceholders(
+        compactSummary,
+        compactParsed,
+        summaryByBlockId,
+        compactStart,
+        compactEnd,
+    )
+    assert.equal(compactInjected.expandedSummary, "Before Beta then Alpha after @b2@")
+    assert.deepEqual(compactInjected.consumedBlockIds, [2, 1])
+})
