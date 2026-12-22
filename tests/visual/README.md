@@ -76,8 +76,11 @@ at
 `tests/visual/vm-runs/20261221T212724Z-ubuntu-dcp/`, including the outer
 command records, uploaded guest script, full guest command trace, built-package
 build/verification provenance under `layer-b/provenance/`, and retained
-Desktop process output and exit under `layer-b/process/` and
-`guest-trace/process/`. The `manifest.json` `head` names the capture commit;
+Desktop process output and exit under `layer-b/process/`. The appended
+`desktop-process-correction` record in `guest-trace/commands.ndjson`
+supersedes the original `desktop-process` record's cwd and log paths with the
+actual spawn directory and relative paths to those retained Layer B process
+logs. The `manifest.json` `head` names the capture commit;
 the submitted delivery HEAD is the commit that retains that artifact directory
 (a descendant of the capture commit). Full gates and the independent visual
 verdict must be recorded at the submitted delivery HEAD, not at the capture
@@ -214,10 +217,12 @@ command output and source/built-package SHA-256 hashes under the artifact
 under `tests/visual/vm-runs/<run-id>/` per R-0016: the outer host commands in
 `commands.ndjson`, the exact uploaded guest script under `guest/`, and the
 guest `commands.ndjson` plus per-command stdout/stderr files under
-`guest-trace/`. Driver-level `pgrep` commands append their own full records to
-the guest `commands.ndjson`, and the Desktop process stdout/stderr and exit
-record are retained in `process/` under both the artifact directory and guest
-trace. Prior run directories are append-only/immutable and must never be
+`guest-trace/`. Driver-level `pgrep` commands and the Desktop process record
+append full records to the guest `commands.ndjson`; Desktop process
+stdout/stderr and exit are retained in `layer-b/process/`, and each guest
+trace stores the full stdout/stderr under unique, non-overwriting
+`guest-trace/output/` names with record paths relative to the NDJSON directory,
+appended after both files exist. Prior run directories are append-only/immutable and must never be
 truncated or overwritten. The current complete run is
 `tests/visual/vm-runs/20261221T212724Z-ubuntu-dcp/`; its manifest matches the
 capture commit `4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f`, while full-gate

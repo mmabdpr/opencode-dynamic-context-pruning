@@ -1,7 +1,14 @@
 import assert from "node:assert/strict"
+import { existsSync, readFileSync } from "node:fs"
+import path from "node:path"
 import test from "node:test"
+import { fileURLToPath } from "node:url"
 import { LAYER_A_MATRIX } from "./matrix.ts"
-import { checkPanelGeometry } from "../../scripts/visual/desktop-dcp.e2e.mjs"
+import {
+    checkPanelGeometry,
+    finishDesktopRun,
+    launchApp,
+} from "../../scripts/visual/desktop-dcp.e2e.mjs"
 import {
     EXPECTED_ABSENT_STEPS,
     LAYER_A_ONLY_WIDTHS,
@@ -818,4 +825,820 @@ test("OOB post-run steps require the refreshed estimate and reject the stale est
         return mutated
     }
     assertInvalid(manifest, io, "OOB capture with stale estimate")
+})
+
+interface FakeDirent {
+    name: string
+    isFile(): boolean
+    isDirectory(): boolean
+}
+
+interface FakeDesktopFileSystem {
+    readonly events: string[]
+    readonly files: Map<string, string>
+    failNext: ((event: string) => boolean) | null
+    fdPath(fd: number): string | null
+    writeDirect(file: string, contents: string): void
+    appendDirect(file: string, contents: string): void
+    appendFileSync(file: string, contents: string): void
+    closeSync(fd: number): void
+    copyFileSync(source: string, target: string): void
+    existsSync(target: string): boolean
+    mkdirSync(dir: string, options?: { recursive?: boolean }): void
+    openSync(file: string, flags: string): number
+    readFileSync(file: string, encoding?: string): string
+    readdirSync(dir: string, options?: { withFileTypes?: boolean }): FakeDirent[] | string[]
+    rmSync(target: string, options?: { recursive?: boolean; force?: boolean }): void
+    symlinkSync(source: string, target: string, type?: string): void
+    writeFileSync(file: string, contents: string, options?: { flag?: string }): void
+}
+
+function createFakeDesktopFileSystem(
+    initialFiles: Record<string, string> = {},
+): FakeDesktopFileSystem {
+    const events: string[] = []
+    const files = new Map<string, string>()
+    const dirs = new Set<string>(["/"])
+    const descriptors = new Map<number, string>()
+    let nextFd = 3
+    const normalize = (value: string) => path.normalize(value)
+    const ensureDir = (dir: string) => {
+        const normalized = normalize(dir)
+        dirs.add("/")
+        const parts = normalized.split("/").filter(Boolean)
+        let current = ""
+        for (const part of parts) {
+            current = `${current}/${part}`
+            dirs.add(current)
+        }
+    }
+    const deleteTree = (target: string) => {
+        const normalized = normalize(target)
+        for (const file of [...files.keys()]) {
+            if (file === normalized || file.startsWith(`${normalized}/`)) files.delete(file)
+        }
+        for (const dir of [...dirs]) {
+            if (dir !== "/" && (dir === normalized || dir.startsWith(`${normalized}/`))) {
+                dirs.delete(dir)
+            }
+        }
+    }
+    const maybeFail = (event: string) => {
+        if (!fs.failNext) return
+        const shouldFail = fs.failNext(event)
+        if (!shouldFail) return
+        fs.failNext = null
+        throw new Error(`injected failure for ${event}`)
+    }
+    const fs: FakeDesktopFileSystem = {
+        events,
+        files,
+        failNext: null,
+        fdPath(fd) {
+            return descriptors.get(fd) ?? null
+        },
+        writeDirect(file, contents) {
+            const normalized = normalize(file)
+            ensureDir(path.dirname(normalized))
+            files.set(normalized, contents)
+        },
+        appendDirect(file, contents) {
+            const normalized = normalize(file)
+            ensureDir(path.dirname(normalized))
+            files.set(normalized, (files.get(normalized) ?? "") + contents)
+        },
+        appendFileSync(file, contents) {
+            const normalized = normalize(file)
+            const event = `append:${normalized}`
+            events.push(event)
+            maybeFail(event)
+            fs.appendDirect(normalized, contents)
+        },
+        closeSync(fd) {
+            events.push(`close:${fd}`)
+            if (!descriptors.has(fd)) throw new Error(`unknown fd ${fd}`)
+            descriptors.delete(fd)
+        },
+        copyFileSync(source, target) {
+            const from = normalize(source)
+            const to = normalize(target)
+            const event = `copy:${from}->${to}`
+            events.push(event)
+            maybeFail(event)
+            const contents = files.get(from)
+            if (contents === undefined) throw new Error(`ENOENT ${from}`)
+            ensureDir(path.dirname(to))
+            files.set(to, contents)
+        },
+        existsSync(target) {
+            const normalized = normalize(target)
+            return files.has(normalized) || dirs.has(normalized)
+        },
+        mkdirSync(dir) {
+            const normalized = normalize(dir)
+            const event = `mkdir:${normalized}`
+            events.push(event)
+            maybeFail(event)
+            ensureDir(normalized)
+        },
+        openSync(file, flags) {
+            const normalized = normalize(file)
+            const event = `open:${normalized}:${flags}`
+            events.push(event)
+            maybeFail(event)
+            ensureDir(path.dirname(normalized))
+            if (flags === "w") files.set(normalized, "")
+            const fd = nextFd
+            nextFd += 1
+            descriptors.set(fd, normalized)
+            return fd
+        },
+        readFileSync(file) {
+            const normalized = normalize(file)
+            events.push(`read:${normalized}`)
+            const contents = files.get(normalized)
+            if (contents === undefined) throw new Error(`ENOENT ${normalized}`)
+            return contents
+        },
+        readdirSync(dir, options) {
+            const normalized = normalize(dir)
+            events.push(`readdir:${normalized}`)
+            const prefix = normalized === "/" ? "/" : `${normalized}/`
+            const names = new Set<string>()
+            for (const file of files.keys()) {
+                if (!file.startsWith(prefix)) continue
+                const rest = file.slice(prefix.length)
+                if (rest && !rest.includes("/")) names.add(rest)
+            }
+            for (const child of dirs) {
+                if (!child.startsWith(prefix)) continue
+                const rest = child.slice(prefix.length)
+                if (rest && !rest.includes("/")) names.add(rest)
+            }
+            const entries: FakeDirent[] = [...names].map((name) => {
+                const full = `${prefix}${name}`
+                return {
+                    name,
+                    isFile: () => files.has(full),
+                    isDirectory: () => dirs.has(full),
+                }
+            })
+            return options?.withFileTypes ? entries : entries.map((entry) => entry.name)
+        },
+        rmSync(target) {
+            const normalized = normalize(target)
+            const event = `rm:${normalized}`
+            events.push(event)
+            maybeFail(event)
+            deleteTree(normalized)
+        },
+        symlinkSync(source, target) {
+            const from = normalize(source)
+            const to = normalize(target)
+            const event = `symlink:${from}->${to}`
+            events.push(event)
+            maybeFail(event)
+        },
+        writeFileSync(file, contents, options) {
+            const normalized = normalize(file)
+            const event = `write:${normalized}`
+            events.push(event)
+            maybeFail(event)
+            if (options?.flag === "wx" && files.has(normalized)) {
+                const error = new Error(`EEXIST ${normalized}`) as Error & { code?: string }
+                error.code = "EEXIST"
+                throw error
+            }
+            ensureDir(path.dirname(normalized))
+            files.set(normalized, contents)
+        },
+    }
+    for (const [file, contents] of Object.entries(initialFiles)) fs.writeDirect(file, contents)
+    return fs
+}
+
+interface FakeChild {
+    pid: number
+    exitCode: number | null
+    signalCode: string | null
+    stdoutPath: string
+    stderrPath: string
+    finalStdout: string
+    finalStderr: string
+    signals: string[]
+    unref(): void
+    kill(signal?: string): boolean
+}
+
+interface FakeSpawnOptions {
+    cwd?: string
+    env?: Record<string, string | undefined>
+    stdio?: Array<string | number>
+    detached?: boolean
+}
+
+interface FakeInspector {
+    request(method: string): Promise<Record<string, unknown>>
+    close(): void
+}
+
+interface FakeDesktopHarness {
+    fs: FakeDesktopFileSystem
+    cwd(): string
+    env(): Record<string, string | undefined>
+    now(): Date
+    pid(): number
+    tmpdir(): string
+    spawn(command: string, args: string[], options: FakeSpawnOptions): FakeChild
+    spawnSync(): never
+    kill(pid: number, signal: string): void
+    waitForExit(child: FakeChild, timeoutMs: number): Promise<{ timedOut: boolean }>
+    sleep(ms: number): Promise<void>
+    connectInspector(socketPath: string): Promise<FakeInspector>
+    inspectorTimeoutMs: number
+    killError: Error | null
+    waitForExitError: Error | null
+}
+
+interface FakeDesktopHarnessOptions {
+    cwd?: string
+    traceDir?: string | null
+    ready?: boolean
+    inspectorTimeoutMs?: number
+    hostPid?: number
+    firstChildPid?: number
+    initialFiles?: Record<string, string>
+    env?: Record<string, string | undefined>
+    pluginRoot?: string
+    connectError?: Error | null
+}
+
+function seedDesktopPluginFiles(
+    pluginRoot: string,
+    fixtureServerPath: string,
+    extra: Record<string, string>,
+): Record<string, string> {
+    return {
+        [path.join(pluginRoot, "gui", "plugin.toml")]: 'name = "dcp"\n',
+        [path.join(pluginRoot, "package.json")]: JSON.stringify({ name: "@mmabdpr/opencode-dcp" }),
+        [path.join(pluginRoot, "dist", "index.js")]: "",
+        [path.join(pluginRoot, "dist", "index.d.ts")]: "",
+        [path.join(pluginRoot, "dist", "tui.js")]: "",
+        [path.join(pluginRoot, "dist", "tui.d.ts")]: "",
+        [path.join(pluginRoot, "dist", "cli", "main.js")]: "",
+        [path.join(pluginRoot, "dist", "cli", "main.d.ts")]: "",
+        [fixtureServerPath]: "// fixture server\n",
+        ...extra,
+    }
+}
+
+function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
+    let cwd = options.cwd ?? "/home/parallels/t0142-src-20261221T212724Z-ubuntu-dcp"
+    const pluginRoot = options.pluginRoot ?? cwd
+    const traceDir = options.traceDir ?? null
+    const hostPid = options.hostPid ?? 53855
+    const firstChildPid = options.firstChildPid ?? 53865
+    let nextChildPid = firstChildPid
+    let clockMs = Date.parse("2026-12-21T21:28:25.826Z")
+    let launchIndex = 0
+    const fixtureSourcePath = fileURLToPath(
+        new URL("../../scripts/visual/layer-b-fixture-server.mjs", import.meta.url),
+    )
+    const fs = createFakeDesktopFileSystem(
+        seedDesktopPluginFiles(pluginRoot, fixtureSourcePath, options.initialFiles ?? {}),
+    )
+    const env: Record<string, string | undefined> = {
+        PATH: "/usr/bin",
+        DCP_E2E_RUN_ID: "20261221T212724Z-ubuntu-dcp",
+        DCP_E2E_TASK: "T-0142",
+        DCP_E2E_HEAD: "4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f",
+        DCP_E2E_VM: "Parallels Desktop TestVM-Ubuntu26Arm-Clone-dcp",
+        ...(traceDir ? { DCP_E2E_TRACE_DIR: traceDir } : {}),
+        ...(options.env ?? {}),
+    }
+    const children = new Map<number, FakeChild>()
+    const spawns: Array<{
+        command: string
+        args: string[]
+        options: FakeSpawnOptions
+        child: FakeChild
+    }> = []
+    const kills: Array<{ pid: number; signal: string }> = []
+    const waitForExitTimeouts: number[] = []
+    const stopChild = (pid: number, signal: string) => {
+        const child = children.get(pid)
+        if (!child || child.exitCode !== null || child.signalCode !== null) return
+        child.signals.push(signal)
+        fs.appendDirect(child.stdoutPath, child.finalStdout)
+        fs.appendDirect(child.stderrPath, child.finalStderr)
+        child.signalCode = signal
+        clockMs += 1_500
+    }
+    const harness: FakeDesktopHarness = {
+        fs,
+        cwd: () => cwd,
+        env: () => env,
+        now: () => new Date(clockMs),
+        pid: () => hostPid,
+        tmpdir: () => "/tmp",
+        spawn(command, args, spawnOptions) {
+            const pid = nextChildPid
+            nextChildPid += 1
+            launchIndex += 1
+            const stdoutPath = fs.fdPath(Number(spawnOptions.stdio?.[1] ?? -1))
+            const stderrPath = fs.fdPath(Number(spawnOptions.stdio?.[2] ?? -1))
+            if (!stdoutPath || !stderrPath) throw new Error("spawn missing log descriptors")
+            fs.appendDirect(stdoutPath, `child-${launchIndex}-initial-stdout\n`)
+            fs.appendDirect(stderrPath, `child-${launchIndex}-initial-stderr\n`)
+            const child: FakeChild = {
+                pid,
+                exitCode: null,
+                signalCode: null,
+                stdoutPath,
+                stderrPath,
+                finalStdout: `child-${launchIndex}-final-stdout\n`,
+                finalStderr: `child-${launchIndex}-final-stderr\n`,
+                signals: [],
+                unref() {},
+                kill(signal) {
+                    stopChild(pid, signal ?? "SIGTERM")
+                    return true
+                },
+            }
+            children.set(pid, child)
+            spawns.push({ command, args, options: spawnOptions, child })
+            if (options.ready) {
+                const socketIndex = args.indexOf("--inspect-socket")
+                const socketPath = socketIndex >= 0 ? args[socketIndex + 1] : null
+                if (socketPath) fs.writeDirect(socketPath, "")
+            }
+            return child
+        },
+        spawnSync() {
+            throw new Error("spawnSync is not used by launch lifecycle tests")
+        },
+        kill(pid, signal) {
+            kills.push({ pid, signal })
+            if (harness.killError) {
+                const error = harness.killError
+                harness.killError = null
+                throw error
+            }
+            const targetPid = Math.abs(pid)
+            if (!children.has(targetPid)) throw new Error(`ESRCH ${pid}`)
+            stopChild(targetPid, signal)
+        },
+        waitForExit(_child, timeoutMs) {
+            waitForExitTimeouts.push(timeoutMs)
+            if (harness.waitForExitError) {
+                const error = harness.waitForExitError
+                harness.waitForExitError = null
+                return Promise.reject(error)
+            }
+            return Promise.resolve({ timedOut: false })
+        },
+        sleep(ms) {
+            clockMs += ms
+            return Promise.resolve()
+        },
+        connectInspector() {
+            if (options.connectError) return Promise.reject(options.connectError)
+            return Promise.resolve({
+                request: async (method: string) => {
+                    if (method === "hello") {
+                        return { protocol: "rune", version: "1", defaultWindow: "main" }
+                    }
+                    return {}
+                },
+                close() {},
+            })
+        },
+        inspectorTimeoutMs: options.inspectorTimeoutMs ?? 500,
+        killError: null,
+        waitForExitError: null,
+    }
+    return {
+        harness,
+        fs,
+        spawns,
+        kills,
+        children,
+        waitForExitTimeouts,
+        pluginRoot,
+        setCwd(next: string) {
+            cwd = next
+        },
+    }
+}
+
+function desktopLaunchOptions(
+    fake: ReturnType<typeof createFakeDesktopHarness>,
+    overrides: Record<string, unknown> = {},
+) {
+    return {
+        app: "/home/parallels/opencode-app-run5/squashfs-root/usr/bin/opencode",
+        plugin: fake.pluginRoot,
+        widths: [768, 1128],
+        height: 1200,
+        service: "http://127.0.0.1:49374",
+        keep: false,
+        ...overrides,
+    }
+}
+
+test("inspector readiness timeout or connection failure hands off the child and forces cleanup even with --keep", async () => {
+    const artifactRoot = "/guest-artifacts/layer-b"
+    const fakeCwd = "/home/parallels/t0142-src-20261221T212724Z-ubuntu-dcp"
+    for (const scenario of [
+        { name: "missing socket", ready: false, connectError: null },
+        { name: "connection failure", ready: true, connectError: new Error("ECONNREFUSED") },
+    ]) {
+        const traceDir = `/guest-trace-${scenario.name.replace(/\s+/g, "-")}`
+        const fake = createFakeDesktopHarness({
+            traceDir,
+            ready: scenario.ready,
+            connectError: scenario.connectError,
+        })
+        let spawned: any = null
+        let failure: unknown = null
+        let completed = false
+        try {
+            await launchApp(desktopLaunchOptions(fake, { keep: true }), {
+                harness: fake.harness,
+                onSpawn: (handle: any) => {
+                    spawned = handle
+                },
+            })
+            completed = true
+        } catch (error) {
+            failure = error
+        }
+        assert.ok(spawned, `${scenario.name}: launchApp must hand off launch metadata on spawn`)
+        assert.equal(completed, false)
+        assert.ok(failure instanceof Error, `${scenario.name}: readiness must fail`)
+        assert.match(failure.message, /inspector socket .* did not become ready/)
+        assert.match(failure.message, /OpenCode stdout tail:\nchild-1-initial-stdout/)
+        assert.match(failure.message, /OpenCode stderr tail:\nchild-1-initial-stderr/)
+        assert.equal(spawned.child.signalCode, null)
+        assert.equal(spawned.cwd, fakeCwd)
+        assert.equal(spawned.workspace, "/tmp/dcp-e2e-home-53855/workspace")
+        assert.notEqual(spawned.cwd, spawned.workspace)
+        assert.equal(fake.spawns[0].options.cwd, fakeCwd)
+        assert.deepEqual(fake.spawns[0].args.slice(-2), ["--directory", spawned.workspace])
+        assert.equal(fake.spawns[0].options.detached, true)
+        await finishDesktopRun({
+            launched: spawned,
+            artifactRoot,
+            keep: true,
+            completed,
+            failure,
+            harness: fake.harness,
+        })
+        assert.equal(spawned.child.signalCode, "SIGTERM")
+        assert.equal(spawned.exit.signal, "SIGTERM")
+        assert.equal(spawned.exit.termination, "SIGTERM:process-group")
+        const fullStdout = "child-1-initial-stdout\nchild-1-final-stdout\n"
+        const fullStderr = "child-1-initial-stderr\nchild-1-final-stderr\n"
+        assert.equal(fake.fs.readFileSync(`${artifactRoot}/process/desktop.stdout.log`), fullStdout)
+        assert.equal(fake.fs.readFileSync(`${artifactRoot}/process/desktop.stderr.log`), fullStderr)
+        const artifactRecord = JSON.parse(
+            fake.fs.readFileSync(`${artifactRoot}/process/desktop-process.json`),
+        )
+        assert.equal(artifactRecord.cwd, fakeCwd)
+        assert.equal(artifactRecord.stdoutFile, "process/desktop.stdout.log")
+        assert.equal(artifactRecord.stderrFile, "process/desktop.stderr.log")
+        assert.equal(artifactRecord.exitCode, null)
+        assert.equal(artifactRecord.signal, "SIGTERM")
+        assert.equal(artifactRecord.termination, "SIGTERM:process-group")
+        assert.ok(artifactRecord.durationMs > 0)
+        const traceRecords = fake.fs
+            .readFileSync(`${traceDir}/commands.ndjson`)
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line))
+        assert.equal(traceRecords.length, 1)
+        const traceRecord = traceRecords[0]
+        assert.equal(traceRecord.stdoutFile, "output/desktop-process.stdout")
+        assert.equal(traceRecord.stderrFile, "output/desktop-process.stderr")
+        assert.equal(
+            fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stdoutFile)),
+            fullStdout,
+        )
+        assert.equal(
+            fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stderrFile)),
+            fullStderr,
+        )
+        const appendIndex = fake.fs.events.indexOf(`append:${traceDir}/commands.ndjson`)
+        const stdoutWriteIndex = fake.fs.events.indexOf(
+            `write:${traceDir}/${traceRecord.stdoutFile}`,
+        )
+        const stderrWriteIndex = fake.fs.events.indexOf(
+            `write:${traceDir}/${traceRecord.stderrFile}`,
+        )
+        assert.ok(stdoutWriteIndex >= 0 && stderrWriteIndex >= 0)
+        assert.ok(stdoutWriteIndex < appendIndex && stderrWriteIndex < appendIndex)
+    }
+})
+
+test("cleanup errors after readiness failure preserve the original error and still retain logs", async () => {
+    const traceDir = "/guest-trace-cleanup"
+    const artifactRoot = "/guest-artifacts/layer-b"
+    const fake = createFakeDesktopHarness({ traceDir })
+    let spawned: any = null
+    let failure: unknown = null
+    try {
+        await launchApp(desktopLaunchOptions(fake, { keep: true }), {
+            harness: fake.harness,
+            onSpawn: (handle: any) => {
+                spawned = handle
+            },
+        })
+    } catch (error) {
+        failure = error
+    }
+    assert.ok(failure instanceof Error)
+    assert.ok(spawned)
+    fake.harness.waitForExitError = new Error("wait failed")
+    const cleanupResult = await finishDesktopRun({
+        launched: spawned,
+        artifactRoot,
+        keep: true,
+        completed: false,
+        failure,
+        harness: fake.harness,
+    })
+    assert.ok(cleanupResult instanceof Error)
+    assert.equal(cleanupResult.message, "wait failed")
+    assert.equal(spawned.child.signalCode, "SIGTERM")
+    const traceRecord = JSON.parse(
+        fake.fs.readFileSync(`${traceDir}/commands.ndjson`, "utf8").trim(),
+    )
+    assert.equal(traceRecord.signal, "SIGTERM")
+    assert.equal(traceRecord.termination, null)
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stdoutFile)),
+        "child-1-initial-stdout\nchild-1-final-stdout\n",
+    )
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, traceRecord.stderrFile)),
+        "child-1-initial-stderr\nchild-1-final-stderr\n",
+    )
+
+    const retentionFake = createFakeDesktopHarness({ traceDir: "/guest-trace-retention" })
+    let retentionSpawned: any = null
+    let retentionFailure: unknown = null
+    try {
+        await launchApp(desktopLaunchOptions(retentionFake, { keep: true }), {
+            harness: retentionFake.harness,
+            onSpawn: (handle: any) => {
+                retentionSpawned = handle
+            },
+        })
+    } catch (error) {
+        retentionFailure = error
+    }
+    assert.ok(retentionFailure instanceof Error && retentionSpawned)
+    retentionFake.fs.failNext = (event) =>
+        event === `write:${artifactRoot}/process/desktop.stdout.log`
+    const retentionResult = await finishDesktopRun({
+        launched: retentionSpawned,
+        artifactRoot,
+        keep: true,
+        completed: false,
+        failure: retentionFailure,
+        harness: retentionFake.harness,
+    })
+    assert.ok(retentionResult instanceof Error)
+    assert.match(retentionResult.message, /injected failure/)
+    assert.equal(retentionSpawned.child.signalCode, "SIGTERM")
+})
+
+test("cleanup failure on a completed run is surfaced", async () => {
+    const fake = createFakeDesktopHarness({ ready: true, traceDir: "/guest-trace-complete" })
+    const launched = await launchApp(desktopLaunchOptions(fake), { harness: fake.harness })
+    fake.fs.failNext = (event) =>
+        event === "write:/guest-artifacts/layer-b/process/desktop.stdout.log"
+    await assert.rejects(
+        finishDesktopRun({
+            launched,
+            artifactRoot: "/guest-artifacts/layer-b",
+            keep: false,
+            completed: true,
+            failure: null,
+            harness: fake.harness,
+        }),
+        /injected failure/,
+    )
+    assert.equal(launched.child.signalCode, "SIGTERM")
+})
+
+test("Desktop trace provenance records spawn cwd and unique full-byte log paths without touching prior runs", async () => {
+    const fakeCwd = "/home/parallels/t0142-src-20261221T212724Z-ubuntu-dcp"
+    const traceDir = "/guest-trace-provenance"
+    const artifactRoot = "/guest-artifacts/layer-b"
+    const priorRecord = {
+        seq: "prior",
+        stdoutFile: "output/prior.stdout",
+        stderrFile: "output/prior.stderr",
+    }
+    const priorLine = `${JSON.stringify(priorRecord)}\n`
+    const priorStdout = "prior stdout bytes\n"
+    const priorStderr = "prior stderr bytes\n"
+    const fake = createFakeDesktopHarness({
+        cwd: fakeCwd,
+        traceDir,
+        ready: true,
+        initialFiles: {
+            [path.join(traceDir, "commands.ndjson")]: priorLine,
+            [path.join(traceDir, "output", "prior.stdout")]: priorStdout,
+            [path.join(traceDir, "output", "prior.stderr")]: priorStderr,
+        },
+    })
+    let firstHandle: any = null
+    const first = await launchApp(desktopLaunchOptions(fake, { keep: true }), {
+        harness: fake.harness,
+        onSpawn: (handle: any) => {
+            firstHandle = handle
+            fake.setCwd("/tmp/cwd-changed-after-spawn")
+        },
+    })
+    assert.equal(firstHandle, first)
+    assert.equal(first.cwd, fakeCwd)
+    assert.equal(fake.harness.cwd(), "/tmp/cwd-changed-after-spawn")
+    assert.equal(fake.spawns[0].options.cwd, fakeCwd)
+    const firstResult = await finishDesktopRun({
+        launched: first,
+        artifactRoot,
+        keep: true,
+        completed: true,
+        failure: null,
+        harness: fake.harness,
+    })
+    assert.equal(firstResult, null)
+    assert.equal(first.child.signalCode, null)
+    assert.equal(first.exit.termination, null)
+    assert.equal(fake.kills.length, 0)
+
+    fake.setCwd(fakeCwd)
+    const second = await launchApp(desktopLaunchOptions(fake, { keep: true }), {
+        harness: fake.harness,
+    })
+    assert.equal(second.cwd, fakeCwd)
+    assert.equal(fake.spawns[1].options.cwd, fakeCwd)
+    const connectionFailure = new Error("inspector connection refused")
+    await finishDesktopRun({
+        launched: second,
+        artifactRoot,
+        keep: true,
+        completed: false,
+        failure: connectionFailure,
+        harness: fake.harness,
+    })
+    assert.equal(second.child.signalCode, "SIGTERM")
+    assert.equal(second.exit.termination, "SIGTERM:process-group")
+    assert.equal(fake.kills.length, 1)
+
+    const rawLines = fake.fs
+        .readFileSync(`${traceDir}/commands.ndjson`, "utf8")
+        .split("\n")
+        .filter(Boolean)
+    assert.equal(rawLines.length, 3)
+    assert.equal(rawLines[0], JSON.stringify(priorRecord))
+    const records = rawLines.map((line) => JSON.parse(line))
+    const [, firstRecord, secondRecord] = records
+    for (const record of [firstRecord, secondRecord]) {
+        assert.equal(record.cwd, fakeCwd)
+        const directoryIndex = record.argv.indexOf("--directory")
+        assert.ok(directoryIndex >= 0)
+        assert.equal(record.argv[directoryIndex + 1], "/tmp/dcp-e2e-home-53855/workspace")
+        assert.notEqual(record.cwd, record.argv[directoryIndex + 1])
+        assert.equal(path.isAbsolute(record.stdoutFile), false)
+        assert.equal(path.isAbsolute(record.stderrFile), false)
+    }
+    assert.equal(firstRecord.stdoutFile, "output/desktop-process.stdout")
+    assert.equal(firstRecord.stderrFile, "output/desktop-process.stderr")
+    assert.equal(secondRecord.stdoutFile, "output/desktop-process-2.stdout")
+    assert.equal(secondRecord.stderrFile, "output/desktop-process-2.stderr")
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, firstRecord.stdoutFile)),
+        "child-1-initial-stdout\n",
+    )
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, firstRecord.stderrFile)),
+        "child-1-initial-stderr\n",
+    )
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, secondRecord.stdoutFile)),
+        "child-2-initial-stdout\nchild-2-final-stdout\n",
+    )
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, secondRecord.stderrFile)),
+        "child-2-initial-stderr\nchild-2-final-stderr\n",
+    )
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, priorRecord.stdoutFile)),
+        priorStdout,
+    )
+    assert.equal(
+        fake.fs.readFileSync(path.posix.join(traceDir, priorRecord.stderrFile)),
+        priorStderr,
+    )
+    const appendEvents = fake.fs.events
+        .map((event, index) => ({ event, index }))
+        .filter(({ event }) => event === `append:${traceDir}/commands.ndjson`)
+    assert.equal(appendEvents.length, 2)
+    for (const [record, append] of [
+        [firstRecord, appendEvents[0]],
+        [secondRecord, appendEvents[1]],
+    ] as const) {
+        const stdoutIndex = fake.fs.events.indexOf(
+            `write:${path.posix.join(traceDir, record.stdoutFile)}`,
+        )
+        const stderrIndex = fake.fs.events.indexOf(
+            `write:${path.posix.join(traceDir, record.stderrFile)}`,
+        )
+        assert.ok(stdoutIndex >= 0 && stderrIndex >= 0)
+        assert.ok(stdoutIndex < append.index && stderrIndex < append.index)
+    }
+    const artifactRecord = JSON.parse(
+        fake.fs.readFileSync(`${artifactRoot}/process/desktop-process.json`),
+    )
+    assert.equal(artifactRecord.cwd, fakeCwd)
+    assert.equal(artifactRecord.stdoutFile, "process/desktop.stdout.log")
+    assert.equal(artifactRecord.stderrFile, "process/desktop.stderr.log")
+    assert.equal(
+        fake.fs.readFileSync(`${artifactRoot}/process/desktop.stdout.log`),
+        "child-2-initial-stdout\nchild-2-final-stdout\n",
+    )
+})
+
+test("R-0016 trace preserves the original desktop-process line and appends a self-describing correction", () => {
+    const traceDir = fileURLToPath(
+        new URL("./vm-runs/20261221T212724Z-ubuntu-dcp/guest-trace", import.meta.url),
+    )
+    const records = readFileSync(path.join(traceDir, "commands.ndjson"), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+    const desktopIndex = records.findIndex((record) => record.seq === "desktop-process")
+    assert.equal(desktopIndex, 19)
+    assert.equal(records[desktopIndex].cwd, "/tmp/dcp-e2e-home-53855/workspace")
+    const corrections = records.filter((record) => record.supersedes === "desktop-process")
+    assert.equal(corrections.length, 1)
+    const correction = corrections[0]
+    assert.equal(correction, records[records.length - 1])
+    assert.ok(records.indexOf(correction) > desktopIndex)
+    assert.equal(correction.runId, records[desktopIndex].runId)
+    assert.equal(correction.task, records[desktopIndex].task)
+    assert.equal(correction.commit, records[desktopIndex].commit)
+    assert.equal(correction.vm, records[desktopIndex].vm)
+    assert.equal(correction.pid, records[desktopIndex].pid)
+    assert.equal(correction.exitCode, records[desktopIndex].exitCode)
+    assert.equal(correction.signal, records[desktopIndex].signal)
+    assert.equal(correction.termination, records[desktopIndex].termination)
+    assert.equal(correction.cwd, "/home/parallels/t0142-src-20261221T212724Z-ubuntu-dcp")
+    const expectedStdout =
+        "../../../artifacts/4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f/layer-b/process/desktop.stdout.log"
+    const expectedStderr =
+        "../../../artifacts/4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f/layer-b/process/desktop.stderr.log"
+    assert.equal(correction.stdoutFile, expectedStdout)
+    assert.equal(correction.stderrFile, expectedStderr)
+    assert.equal(path.isAbsolute(correction.stdoutFile), false)
+    assert.equal(path.isAbsolute(correction.stderrFile), false)
+    const resolvedStdout = path.resolve(traceDir, correction.stdoutFile)
+    const resolvedStderr = path.resolve(traceDir, correction.stderrFile)
+    const artifactProcessDir = path.resolve(
+        traceDir,
+        "../../..",
+        "artifacts",
+        "4dbb6b478082473d69f53f66b03eb3e5cb9a2d4f",
+        "layer-b",
+        "process",
+    )
+    assert.equal(resolvedStdout, path.join(artifactProcessDir, "desktop.stdout.log"))
+    assert.equal(resolvedStderr, path.join(artifactProcessDir, "desktop.stderr.log"))
+    assert.equal(existsSync(resolvedStdout), true)
+    assert.equal(existsSync(resolvedStderr), true)
+    assert.deepEqual(
+        readFileSync(resolvedStdout),
+        readFileSync(path.join(artifactProcessDir, "desktop.stdout.log")),
+    )
+    assert.deepEqual(
+        readFileSync(resolvedStderr),
+        readFileSync(path.join(artifactProcessDir, "desktop.stderr.log")),
+    )
+})
+
+test("both Layer B runners hand off the spawned launch and finish cleanup in finally", () => {
+    for (const relative of [
+        "../../scripts/visual/desktop-dcp.e2e.mjs",
+        "../../scripts/visual/layer-b-matrix-runner.mjs",
+    ]) {
+        const source = readFileSync(fileURLToPath(new URL(relative, import.meta.url)), "utf8")
+        assert.match(source, /onSpawn:\s*\(handle\)\s*=>\s*\{\s*launched = handle\s*\}/)
+        assert.match(
+            source,
+            /await finishDesktopRun\(\{[\s\S]*?launched,[\s\S]*?keep: options\.keep,[\s\S]*?completed,[\s\S]*?failure,\s*\}\)/,
+        )
+    }
 })

@@ -31,20 +31,8 @@
  *   --check <tree.json>    Validate geometry of an existing captured tree
  */
 
-import { execFileSync, spawn, spawnSync } from "node:child_process"
-import {
-    appendFileSync,
-    closeSync,
-    copyFileSync,
-    existsSync,
-    mkdirSync,
-    openSync,
-    readFileSync,
-    readdirSync,
-    rmSync,
-    symlinkSync,
-    writeFileSync,
-} from "node:fs"
+import { execFileSync } from "node:child_process"
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
@@ -58,6 +46,7 @@ import {
     validateCanonicalMatrix,
     validateRunManifest,
 } from "./layer-b-validators.mjs"
+import { createNodeDesktopHarness } from "./desktop-harness.mjs"
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(scriptDir, "..", "..")
@@ -176,13 +165,14 @@ function shellQuote(value) {
     return /^[A-Za-z0-9_./:=,@%+-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`
 }
 
-function traceEnvironment() {
+function traceEnvironment(harness = nodeDesktopHarness) {
+    const env = harness.env()
     return {
-        traceDir: process.env.DCP_E2E_TRACE_DIR ?? null,
-        runId: process.env.DCP_E2E_RUN_ID ?? process.env.RUN_ID ?? null,
-        task: process.env.DCP_E2E_TASK ?? process.env.TASK ?? null,
-        commit: process.env.DCP_E2E_HEAD ?? process.env.COMMIT ?? null,
-        vm: process.env.DCP_E2E_VM ?? process.env.VM_NAME ?? null,
+        traceDir: env.DCP_E2E_TRACE_DIR ?? null,
+        runId: env.DCP_E2E_RUN_ID ?? env.RUN_ID ?? null,
+        task: env.DCP_E2E_TASK ?? env.TASK ?? null,
+        commit: env.DCP_E2E_HEAD ?? env.COMMIT ?? null,
+        vm: env.DCP_E2E_VM ?? env.VM_NAME ?? null,
     }
 }
 
@@ -196,17 +186,19 @@ function slugCommand(argv) {
     return stem || "command"
 }
 
-function appendTraceRecord(trace, record) {
+function appendTraceRecord(trace, record, harness = nodeDesktopHarness) {
     if (!trace.traceDir) return
-    mkdirSync(trace.traceDir, { recursive: true })
-    appendFileSync(path.join(trace.traceDir, "commands.ndjson"), `${JSON.stringify(record)}\n`)
+    const fs = harness.fs
+    fs.mkdirSync(trace.traceDir, { recursive: true })
+    fs.appendFileSync(path.join(trace.traceDir, "commands.ndjson"), `${JSON.stringify(record)}\n`)
 }
 
-function writeTraceOutput(trace, stem, suffix, contents) {
+function writeTraceOutput(trace, stem, suffix, contents, harness = nodeDesktopHarness) {
     const relative = `output/${stem}.${suffix}`
     if (trace.traceDir) {
-        mkdirSync(path.join(trace.traceDir, "output"), { recursive: true })
-        writeFileSync(path.join(trace.traceDir, relative), contents, { flag: "wx" })
+        const fs = harness.fs
+        fs.mkdirSync(path.join(trace.traceDir, "output"), { recursive: true })
+        fs.writeFileSync(path.join(trace.traceDir, relative), contents, { flag: "wx" })
     }
     return relative
 }
@@ -215,52 +207,57 @@ function writeTraceOutput(trace, stem, suffix, contents) {
  * Runs a command inside the VM and, when a guest trace directory is configured,
  * appends an R-0016 record with full argv, cwd, exit, and stdout/stderr files.
  */
-export function runRecordedCommand(argv, options = {}) {
-    const startedAt = new Date()
-    const cwd = options.cwd ?? process.cwd()
-    const result = spawnSync(argv[0], argv.slice(1), {
+export function runRecordedCommand(argv, options = {}, harness = nodeDesktopHarness) {
+    const fs = harness.fs
+    const startedAt = harness.now()
+    const cwd = options.cwd ?? harness.cwd()
+    const result = harness.spawnSync(argv[0], argv.slice(1), {
         cwd,
-        env: { ...process.env, ...(options.env ?? {}) },
+        env: { ...harness.env(), ...(options.env ?? {}) },
         encoding: "utf8",
         timeout: options.timeoutMs,
         maxBuffer: 64 * 1024 * 1024,
     })
-    const finishedAt = new Date()
+    const finishedAt = harness.now()
     const stdout = result.stdout ?? ""
     const stderr = result.stderr ?? ""
     const timedOut = result.error?.code === "ETIMEDOUT"
     const exitCode = timedOut ? 124 : typeof result.status === "number" ? result.status : 1
-    const trace = traceEnvironment()
+    const trace = traceEnvironment(harness)
     let stdoutFile = null
     let stderrFile = null
     if (trace.traceDir) {
         driverTraceSequence += 1
         const stem = `driver-${String(driverTraceSequence).padStart(3, "0")}-${slugCommand(argv)}`
-        stdoutFile = writeTraceOutput(trace, stem, "stdout", stdout)
-        stderrFile = writeTraceOutput(trace, stem, "stderr", stderr)
-        appendTraceRecord(trace, {
-            ts: startedAt.toISOString(),
-            finishedAt: finishedAt.toISOString(),
-            runId: trace.runId,
-            task: trace.task,
-            commit: trace.commit,
-            vm: trace.vm,
-            seq: `driver-${driverTraceSequence}`,
-            recordedBy: "desktop-driver",
-            label: options.label ?? null,
-            argv,
-            command: argv.map(shellQuote).join(" "),
-            cwd,
-            environment: options.env ?? {},
-            environmentUnset: options.envUnset ?? [],
-            exitCode,
-            signal: result.signal ?? null,
-            timedOut,
-            durationMs: finishedAt.getTime() - startedAt.getTime(),
-            error: result.error ? String(result.error.message ?? result.error) : null,
-            stdoutFile,
-            stderrFile,
-        })
+        stdoutFile = writeTraceOutput(trace, stem, "stdout", stdout, harness)
+        stderrFile = writeTraceOutput(trace, stem, "stderr", stderr, harness)
+        appendTraceRecord(
+            trace,
+            {
+                ts: startedAt.toISOString(),
+                finishedAt: finishedAt.toISOString(),
+                runId: trace.runId,
+                task: trace.task,
+                commit: trace.commit,
+                vm: trace.vm,
+                seq: `driver-${driverTraceSequence}`,
+                recordedBy: "desktop-driver",
+                label: options.label ?? null,
+                argv,
+                command: argv.map(shellQuote).join(" "),
+                cwd,
+                environment: options.env ?? {},
+                environmentUnset: options.envUnset ?? [],
+                exitCode,
+                signal: result.signal ?? null,
+                timedOut,
+                durationMs: finishedAt.getTime() - startedAt.getTime(),
+                error: result.error ? String(result.error.message ?? result.error) : null,
+                stdoutFile,
+                stderrFile,
+            },
+            harness,
+        )
     }
     return {
         stdout,
@@ -358,6 +355,10 @@ class Inspector {
         this.socket = null
     }
 }
+
+const nodeDesktopHarness = createNodeDesktopHarness({
+    connectInspector: (socketPath) => new Inspector(socketPath).connect(),
+})
 
 function flatten(tree) {
     return tree.elements ?? []
@@ -711,28 +712,32 @@ export function checkPanelGeometry(tree, options = {}) {
     }
 }
 
-async function waitForSocket(socketPath, timeoutMs = 30_000) {
-    const started = Date.now()
-    while (Date.now() - started < timeoutMs) {
-        if (existsSync(socketPath)) {
+async function waitForSocket(socketPath, timeoutMs = 30_000, harness = nodeDesktopHarness) {
+    const started = harness.now().getTime()
+    while (harness.now().getTime() - started < timeoutMs) {
+        if (harness.fs.existsSync(socketPath)) {
             try {
-                const inspector = await new Inspector(socketPath).connect()
-                await inspector.request("hello", {})
-                inspector.close()
+                const inspector = await harness.connectInspector(socketPath)
+                try {
+                    await inspector.request("hello", {})
+                } finally {
+                    inspector.close()
+                }
                 return
             } catch {
                 // The socket file can exist before the listener accepts.
             }
         }
-        await sleep(200)
+        await harness.sleep(200)
     }
     throw new Error(`inspector socket ${socketPath} did not become ready`)
 }
 
-function writeConfig(home, fixturePackage) {
+function writeConfig(home, fixturePackage, harness = nodeDesktopHarness) {
+    const fs = harness.fs
     const configDir = path.join(home, ".config", "opencode")
-    mkdirSync(configDir, { recursive: true })
-    writeFileSync(
+    fs.mkdirSync(configDir, { recursive: true })
+    fs.writeFileSync(
         path.join(configDir, "opencode.json"),
         `${JSON.stringify(
             {
@@ -746,15 +751,16 @@ function writeConfig(home, fixturePackage) {
     )
 }
 
-function copyDirectory(source, target) {
-    mkdirSync(target, { recursive: true })
-    for (const entry of readdirSync(source, { withFileTypes: true })) {
+function copyDirectory(source, target, harness = nodeDesktopHarness) {
+    const fs = harness.fs
+    fs.mkdirSync(target, { recursive: true })
+    for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
         const from = path.join(source, entry.name)
         const to = path.join(target, entry.name)
         if (entry.isDirectory()) {
-            copyDirectory(from, to)
+            copyDirectory(from, to, harness)
         } else if (entry.isFile() && /\.(?:ts|d\.ts|toml)$/.test(entry.name)) {
-            copyFileSync(from, to)
+            fs.copyFileSync(from, to)
         }
     }
 }
@@ -913,14 +919,15 @@ export default Plugin.define({
 })
 `
 
-function prepareFixture(options) {
+function prepareFixture(options, harness = nodeDesktopHarness) {
+    const fs = harness.fs
     assert(
-        existsSync(path.join(options.plugin, "gui", "plugin.toml")),
+        fs.existsSync(path.join(options.plugin, "gui", "plugin.toml")),
         `plugin ${options.plugin} has no gui/plugin.toml`,
     )
     const packagePath = path.join(options.plugin, "package.json")
-    assert(existsSync(packagePath), `plugin ${options.plugin} has no package.json`)
-    const packageJson = JSON.parse(readFileSync(packagePath, "utf8"))
+    assert(fs.existsSync(packagePath), `plugin ${options.plugin} has no package.json`)
+    const packageJson = JSON.parse(fs.readFileSync(packagePath, "utf8"))
     assert(
         packageJson?.name === "@mmabdpr/opencode-dcp",
         `plugin ${options.plugin} is not the DCP package`,
@@ -934,19 +941,19 @@ function prepareFixture(options) {
         "dist/cli/main.d.ts",
     ]) {
         assert(
-            existsSync(path.join(options.plugin, built)),
+            fs.existsSync(path.join(options.plugin, built)),
             `plugin ${options.plugin} has no built ${built}; build and verify the package at the capture commit before running the driver`,
         )
     }
-    const fixture = path.join(os.tmpdir(), `dcp-e2e-fixture-${process.pid}`)
-    rmSync(fixture, { recursive: true, force: true })
-    mkdirSync(fixture, { recursive: true })
-    copyDirectory(path.join(options.plugin, "gui"), path.join(fixture, "gui"))
-    writeFileSync(
+    const fixture = path.join(harness.tmpdir(), `dcp-e2e-fixture-${harness.pid()}`)
+    fs.rmSync(fixture, { recursive: true, force: true })
+    fs.mkdirSync(fixture, { recursive: true })
+    copyDirectory(path.join(options.plugin, "gui"), path.join(fixture, "gui"), harness)
+    fs.writeFileSync(
         path.join(fixture, "server.mjs"),
-        readFileSync(path.join(scriptDir, "layer-b-fixture-server.mjs"), "utf8"),
+        fs.readFileSync(path.join(scriptDir, "layer-b-fixture-server.mjs"), "utf8"),
     )
-    writeFileSync(
+    fs.writeFileSync(
         path.join(fixture, "package.json"),
         `${JSON.stringify(
             {
@@ -964,9 +971,9 @@ function prepareFixture(options) {
         )}\n`,
     )
     const modules = path.join(options.plugin, "node_modules")
-    if (existsSync(modules)) {
+    if (fs.existsSync(modules)) {
         try {
-            symlinkSync(modules, path.join(fixture, "node_modules"), "dir")
+            fs.symlinkSync(modules, path.join(fixture, "node_modules"), "dir")
         } catch (error) {
             if (error?.code !== "EEXIST") throw error
         }
@@ -974,35 +981,58 @@ function prepareFixture(options) {
     return fixture
 }
 
-function prepareProfile(options) {
-    const home = path.join(os.tmpdir(), `dcp-e2e-home-${process.pid}`)
-    rmSync(home, { recursive: true, force: true })
-    mkdirSync(home, { recursive: true })
+function prepareProfile(options, harness = nodeDesktopHarness) {
+    const fs = harness.fs
+    const home = path.join(harness.tmpdir(), `dcp-e2e-home-${harness.pid()}`)
+    fs.rmSync(home, { recursive: true, force: true })
+    fs.mkdirSync(home, { recursive: true })
     const workspace = options.workspace ?? path.join(home, "workspace")
-    mkdirSync(workspace, { recursive: true })
+    fs.mkdirSync(workspace, { recursive: true })
     return { home, workspace }
 }
 
-async function launchApp(options) {
-    const fixture = prepareFixture(options)
-    const { home, workspace } = prepareProfile(options)
-    writeConfig(home, fixture)
+/**
+ * @param {any} options
+ * @param {any} [launchOptions]
+ * @returns {Promise<any>}
+ */
+async function launchApp(options, { harness = nodeDesktopHarness, onSpawn = null } = {}) {
+    const fs = harness.fs
+    const fixture = prepareFixture(options, harness)
+    const { home, workspace } = prepareProfile(options, harness)
+    writeConfig(home, fixture, harness)
     const controlFile = options.controlFile ?? path.join(home, "dcp-e2e-control.json")
-    writeFileSync(controlFile, "{}\n")
+    fs.writeFileSync(controlFile, "{}\n")
     const stdoutPath = path.join(home, "opencode.stdout.log")
     const stderrPath = path.join(home, "opencode.stderr.log")
-    const stdoutFd = openSync(stdoutPath, "w")
-    const stderrFd = openSync(stderrPath, "w")
     const socketPath =
-        options.socket ?? path.join(os.tmpdir(), `dcp-e2e-${process.pid}`, "inspect.sock")
-    mkdirSync(path.dirname(socketPath), { recursive: true })
+        options.socket ?? path.join(harness.tmpdir(), `dcp-e2e-${harness.pid()}`, "inspect.sock")
+    fs.mkdirSync(path.dirname(socketPath), { recursive: true })
     try {
-        rmSync(socketPath, { force: true })
+        fs.rmSync(socketPath, { force: true })
     } catch {
         // ignore
     }
+    const stdoutFd = fs.openSync(stdoutPath, "w")
+    let stderrFd
+    try {
+        stderrFd = fs.openSync(stderrPath, "w")
+    } catch (error) {
+        fs.closeSync(stdoutFd)
+        throw error
+    }
+    let descriptorsClosed = false
+    const closeDescriptors = () => {
+        if (descriptorsClosed) return
+        descriptorsClosed = true
+        fs.closeSync(stdoutFd)
+        fs.closeSync(stderrFd)
+    }
+    const spawnCwd = harness.cwd()
+    const startedAt = harness.now().toISOString()
+    const baseEnv = harness.env()
     const env = {
-        ...process.env,
+        ...baseEnv,
         HOME: home,
         XDG_CONFIG_HOME: path.join(home, ".config"),
         XDG_DATA_HOME: path.join(home, ".local", "share"),
@@ -1011,7 +1041,7 @@ async function launchApp(options) {
         RUNE_PREFS_DIR: path.join(home, ".rune"),
         OPENCODE_CONFIG_DIR: path.join(home, ".config", "opencode"),
         DCP_E2E_CONTROL_FILE: controlFile,
-        DCP_E2E_DELAY_MS: process.env.DCP_E2E_DELAY_MS ?? "0",
+        DCP_E2E_DELAY_MS: baseEnv.DCP_E2E_DELAY_MS ?? "0",
     }
     const argv = [
         options.app,
@@ -1022,70 +1052,61 @@ async function launchApp(options) {
         workspace,
     ]
     let child
+    let launched
     try {
-        child = spawn(argv[0], argv.slice(1), {
-            env,
-            stdio: ["ignore", stdoutFd, stderrFd],
-            detached: true,
-        })
-    } finally {
-        closeSync(stdoutFd)
-        closeSync(stderrFd)
+        try {
+            child = harness.spawn(argv[0], argv.slice(1), {
+                cwd: spawnCwd,
+                env,
+                stdio: ["ignore", stdoutFd, stderrFd],
+                detached: true,
+            })
+            launched = {
+                child,
+                argv,
+                startedAt,
+                cwd: spawnCwd,
+                socketPath,
+                home,
+                workspace,
+                stdoutPath,
+                stderrPath,
+                fixture,
+                controlFile,
+            }
+            if (onSpawn) onSpawn(launched)
+        } finally {
+            closeDescriptors()
+        }
+    } catch (error) {
+        if (!descriptorsClosed) closeDescriptors()
+        throw error
     }
     child.unref()
-    const startedAt = new Date().toISOString()
     try {
-        await waitForSocket(socketPath)
+        await waitForSocket(socketPath, harness.inspectorTimeoutMs ?? 30_000, harness)
     } catch (error) {
         const readTail = (file) =>
-            existsSync(file) ? readFileSync(file, "utf8").split("\n").slice(-40).join("\n") : ""
+            fs.existsSync(file)
+                ? fs.readFileSync(file, "utf8").split("\n").slice(-40).join("\n")
+                : ""
         throw new Error(
             `${error.message}\nOpenCode stdout tail:\n${readTail(stdoutPath)}\n` +
                 `OpenCode stderr tail:\n${readTail(stderrPath)}`,
+            { cause: error },
         )
     }
-    return {
-        child,
-        argv,
-        startedAt,
-        socketPath,
-        home,
-        workspace,
-        stdoutPath,
-        stderrPath,
-        fixture,
-        controlFile,
-    }
-}
-
-function waitForChildExit(child, timeoutMs) {
-    if (!child) return Promise.resolve({ timedOut: false })
-    if (child.exitCode !== null || child.signalCode !== null) {
-        return Promise.resolve({ timedOut: false })
-    }
-    return new Promise((resolve) => {
-        let settled = false
-        let timer = null
-        const finish = (timedOut) => {
-            if (settled) return
-            settled = true
-            if (timer) clearTimeout(timer)
-            child.removeListener("exit", onExit)
-            resolve({ timedOut })
-        }
-        const onExit = () => finish(false)
-        child.once("exit", onExit)
-        timer = setTimeout(() => finish(true), timeoutMs)
-    })
+    return launched
 }
 
 async function stopLaunchedApp(launched, options = {}) {
+    const harness = options.harness ?? nodeDesktopHarness
     const child = launched?.child
     if (!child) return { exitCode: null, signal: null, termination: null }
     let termination = null
     if (options.terminate !== false && child.exitCode === null && child.signalCode === null) {
         try {
-            process.kill(-child.pid, "SIGTERM")
+            harness.kill(-child.pid, "SIGTERM")
             termination = "SIGTERM:process-group"
         } catch {
             try {
@@ -1095,10 +1116,10 @@ async function stopLaunchedApp(launched, options = {}) {
                 termination = null
             }
         }
-        const graceful = await waitForChildExit(child, options.graceMs ?? 5_000)
+        const graceful = await harness.waitForExit(child, options.graceMs ?? 5_000)
         if (graceful.timedOut) {
             try {
-                process.kill(-child.pid, "SIGKILL")
+                harness.kill(-child.pid, "SIGKILL")
                 termination = "SIGKILL:process-group"
             } catch {
                 try {
@@ -1108,7 +1129,7 @@ async function stopLaunchedApp(launched, options = {}) {
                     // The process disappeared while terminating.
                 }
             }
-            await waitForChildExit(child, 2_000)
+            await harness.waitForExit(child, 2_000)
         }
     }
     return {
@@ -1118,22 +1139,40 @@ async function stopLaunchedApp(launched, options = {}) {
     }
 }
 
-function retainDesktopProcess(launched, artifactRoot) {
+function nextDesktopTraceStem(trace, harness = nodeDesktopHarness) {
+    const fs = harness.fs
+    let index = 1
+    while (true) {
+        const stem = index === 1 ? "desktop-process" : `desktop-process-${index}`
+        const stdoutExists = fs.existsSync(path.join(trace.traceDir, `output/${stem}.stdout`))
+        const stderrExists = fs.existsSync(path.join(trace.traceDir, `output/${stem}.stderr`))
+        if (!stdoutExists && !stderrExists) return stem
+        index += 1
+    }
+}
+
+function retainDesktopProcess(launched, artifactRoot, harness = nodeDesktopHarness) {
     if (!launched || !artifactRoot) return null
+    const fs = harness.fs
     const processDir = path.join(artifactRoot, "process")
-    mkdirSync(processDir, { recursive: true })
-    const stdoutFile = "process/desktop.stdout.log"
-    const stderrFile = "process/desktop.stderr.log"
-    const retainedStdout = path.join(artifactRoot, stdoutFile)
-    const retainedStderr = path.join(artifactRoot, stderrFile)
-    if (existsSync(launched.stdoutPath)) copyFileSync(launched.stdoutPath, retainedStdout)
-    else writeFileSync(retainedStdout, "")
-    if (existsSync(launched.stderrPath)) copyFileSync(launched.stderrPath, retainedStderr)
-    else writeFileSync(retainedStderr, "")
-    const trace = traceEnvironment()
-    const finishedAt = new Date().toISOString()
+    fs.mkdirSync(processDir, { recursive: true })
+    const artifactStdoutFile = "process/desktop.stdout.log"
+    const artifactStderrFile = "process/desktop.stderr.log"
+    const retainedStdout = path.join(artifactRoot, artifactStdoutFile)
+    const retainedStderr = path.join(artifactRoot, artifactStderrFile)
+    const stdoutContents = fs.existsSync(launched.stdoutPath)
+        ? fs.readFileSync(launched.stdoutPath)
+        : ""
+    const stderrContents = fs.existsSync(launched.stderrPath)
+        ? fs.readFileSync(launched.stderrPath)
+        : ""
+    fs.writeFileSync(retainedStdout, stdoutContents)
+    fs.writeFileSync(retainedStderr, stderrContents)
+    const trace = traceEnvironment(harness)
+    const finished = harness.now()
+    const finishedAt = finished.toISOString()
     const exit = launched.exit ?? {}
-    const record = {
+    const baseRecord = {
         ts: launched.startedAt,
         finishedAt,
         runId: trace.runId,
@@ -1146,7 +1185,7 @@ function retainDesktopProcess(launched, artifactRoot) {
         processKind: "desktop-app",
         argv: launched.argv,
         command: launched.argv.map(shellQuote).join(" "),
-        cwd: launched.workspace,
+        cwd: launched.cwd ?? harness.cwd(),
         environment: {},
         environmentUnset: [],
         pid: launched.child?.pid ?? null,
@@ -1154,26 +1193,81 @@ function retainDesktopProcess(launched, artifactRoot) {
         signal: exit.signal ?? null,
         termination: exit.termination ?? null,
         timedOut: false,
-        durationMs: new Date(finishedAt).getTime() - new Date(launched.startedAt).getTime(),
+        durationMs: finished.getTime() - new Date(launched.startedAt).getTime(),
         error: null,
-        stdoutFile,
-        stderrFile,
     }
-    writeFileSync(
+    const record = {
+        ...baseRecord,
+        stdoutFile: artifactStdoutFile,
+        stderrFile: artifactStderrFile,
+    }
+    fs.writeFileSync(
         path.join(processDir, "desktop-process.json"),
         `${JSON.stringify(record, null, 2)}\n`,
     )
     if (trace.traceDir) {
-        const traceProcessDir = path.join(trace.traceDir, "process")
-        mkdirSync(traceProcessDir, { recursive: true })
-        copyFileSync(retainedStdout, path.join(trace.traceDir, stdoutFile))
-        copyFileSync(retainedStderr, path.join(trace.traceDir, stderrFile))
-        appendTraceRecord(trace, record)
+        const traceOutputDir = path.join(trace.traceDir, "output")
+        fs.mkdirSync(traceOutputDir, { recursive: true })
+        const stem = nextDesktopTraceStem(trace, harness)
+        const stdoutFile = `output/${stem}.stdout`
+        const stderrFile = `output/${stem}.stderr`
+        fs.writeFileSync(path.join(trace.traceDir, stdoutFile), stdoutContents, { flag: "wx" })
+        fs.writeFileSync(path.join(trace.traceDir, stderrFile), stderrContents, { flag: "wx" })
+        appendTraceRecord(
+            trace,
+            {
+                ...baseRecord,
+                stdoutFile,
+                stderrFile,
+            },
+            harness,
+        )
     }
     log(
         `retained Desktop process output and exit (exit=${record.exitCode}, signal=${record.signal}) in ${processDir}`,
     )
     return record
+}
+
+/**
+ * @param {any} [options]
+ * @returns {Promise<any>}
+ */
+async function finishDesktopRun({
+    launched = null,
+    artifactRoot = null,
+    keep = false,
+    completed = false,
+    failure = null,
+    harness = nodeDesktopHarness,
+} = {}) {
+    if (!launched) return null
+    let cleanupError = null
+    const terminate = !(keep && completed && !failure)
+    try {
+        const exit = await stopLaunchedApp(launched, { terminate, harness })
+        launched.exit = exit
+    } catch (error) {
+        cleanupError = error
+        if (!launched.exit) {
+            launched.exit = {
+                exitCode:
+                    typeof launched.child?.exitCode === "number" ? launched.child.exitCode : null,
+                signal: launched.child?.signalCode ?? null,
+                termination: null,
+            }
+        }
+    }
+    try {
+        retainDesktopProcess(launched, artifactRoot, harness)
+    } catch (error) {
+        if (!cleanupError) cleanupError = error
+    }
+    if (cleanupError) {
+        if (!failure) throw cleanupError
+        log(`[dcp-e2e] cleanup after failure also failed: ${cleanupError.message}`)
+    }
+    return cleanupError
 }
 
 async function click(inspector, elements, selector) {
@@ -2045,6 +2139,8 @@ async function main() {
     mkdirSync(artifactRoot, { recursive: true })
     let launched = null
     let inspector = null
+    let completed = false
+    let failure = null
     const context = {
         head,
         app: options.app,
@@ -2064,7 +2160,11 @@ async function main() {
             assert(options.socket, "--attach requires --socket")
             context.home = process.env.DCP_E2E_HOME ?? process.env.HOME
         } else {
-            launched = await launchApp(options)
+            launched = await launchApp(options, {
+                onSpawn: (handle) => {
+                    launched = handle
+                },
+            })
             options.socket = launched.socketPath
             context.home = launched.home
         }
@@ -2089,12 +2189,27 @@ async function main() {
         }
         writeManifest(context)
         log(`wrote ${context.manifest.steps.length} step captures to ${artifactRoot}`)
+        completed = true
+    } catch (error) {
+        failure = error
+        throw error
     } finally {
-        inspector?.close()
-        if (launched) {
-            const exit = await stopLaunchedApp(launched, { terminate: !options.keep })
-            launched.exit = exit
-            retainDesktopProcess(launched, artifactRoot)
+        let closeError = null
+        try {
+            inspector?.close()
+        } catch (error) {
+            closeError = error
+        }
+        await finishDesktopRun({
+            launched,
+            artifactRoot,
+            keep: options.keep,
+            completed,
+            failure,
+        })
+        if (closeError) {
+            if (!failure) throw closeError
+            log(`[dcp-e2e] inspector close after failure also failed: ${closeError.message}`)
         }
     }
 }
@@ -2118,6 +2233,7 @@ export {
     launchApp,
     stopLaunchedApp,
     retainDesktopProcess,
+    finishDesktopRun,
     click,
     readTree,
     waitForTree,

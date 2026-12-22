@@ -35,6 +35,7 @@ import {
     findElementByKeyPrefix,
     findInPanel,
     findVisiblePanel,
+    finishDesktopRun,
     gitHead,
     isPanelElement,
     isRefreshComplete,
@@ -50,12 +51,10 @@ import {
     rectInside,
     resetPanelToTop,
     resizeWindow,
-    retainDesktopProcess,
     runRecordedCommand,
     scrollCardIntoView,
     settleTrust,
     sleep,
-    stopLaunchedApp,
     viewportSize,
     waitForTreeWithTrust,
 } from "./desktop-dcp.e2e.mjs"
@@ -1841,6 +1840,8 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
     }
     let launched = null
     let inspector = null
+    let completed = false
+    let failure = null
     try {
         mkdirSync(artifactRoot, { recursive: true })
         if (options.attach) {
@@ -1849,7 +1850,11 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
             context.controlFile =
                 process.env.DCP_E2E_CONTROL_FILE ?? path.join(context.home, "dcp-e2e-control.json")
         } else {
-            launched = await launchApp(options)
+            launched = await launchApp(options, {
+                onSpawn: (handle) => {
+                    launched = handle
+                },
+            })
             options.socket = launched.socketPath
             context.home = launched.home
             context.controlFile = launched.controlFile
@@ -1879,12 +1884,27 @@ export async function canonicalMain(argv = process.argv.slice(2)) {
         }
         const manifest = writeLayerBManifest(context)
         log(`wrote and validated ${manifest.steps.length} canonical captures to ${artifactRoot}`)
+        completed = true
+    } catch (error) {
+        failure = error
+        throw error
     } finally {
-        inspector?.close()
-        if (launched) {
-            const exit = await stopLaunchedApp(launched, { terminate: !options.keep })
-            launched.exit = exit
-            retainDesktopProcess(launched, context.artifactRoot)
+        let closeError = null
+        try {
+            inspector?.close()
+        } catch (error) {
+            closeError = error
+        }
+        await finishDesktopRun({
+            launched,
+            artifactRoot: context.artifactRoot,
+            keep: options.keep,
+            completed,
+            failure,
+        })
+        if (closeError) {
+            if (!failure) throw closeError
+            log(`[dcp-e2e] inspector close after failure also failed: ${closeError.message}`)
         }
     }
 }
