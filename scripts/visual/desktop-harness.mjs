@@ -72,6 +72,15 @@ export function createNodeDesktopHarness({ connectInspector = null } = {}) {
         spawn: (command, args, options) => spawnNode(command, args, options),
         spawnSync: (command, args, options) => spawnSyncNode(command, args, options),
         kill: (pid, signal) => process.kill(pid, signal),
+        processGroupAlive: (pgid) => {
+            try {
+                process.kill(-pgid, 0)
+                return true
+            } catch (error) {
+                if (error?.code === "ESRCH") return false
+                return true
+            }
+        },
         waitForExit: waitForChildExitDefault,
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         connectInspector,

@@ -1132,6 +1132,15 @@ async function launchApp(options, { harness = nodeDesktopHarness, onSpawn = null
     return launched
 }
 
+async function waitForProcessGroupExit(pgid, timeoutMs, harness) {
+    const started = harness.now().getTime()
+    while (harness.processGroupAlive(pgid)) {
+        if (harness.now().getTime() - started >= timeoutMs) return { timedOut: true }
+        await harness.sleep(50)
+    }
+    return { timedOut: false }
+}
+
 async function stopLaunchedApp(launched, options = {}) {
     const harness = options.harness ?? nodeDesktopHarness
     const child = launched?.child
@@ -1140,38 +1149,60 @@ async function stopLaunchedApp(launched, options = {}) {
     const hasPid = typeof pid === "number" && Number.isFinite(pid) && pid > 0
     if (!hasPid) {
         return {
-            exitCode: typeof child.exitCode === "number" ? child.exitCode : null,
+            exitCode: null,
             signal: child.signalCode ?? null,
             termination: null,
         }
     }
+    const leaderAlive = () => child.exitCode === null && child.signalCode === null
     let termination = null
-    if (options.terminate !== false && child.exitCode === null && child.signalCode === null) {
-        try {
-            harness.kill(-child.pid, "SIGTERM")
-            termination = "SIGTERM:process-group"
-        } catch {
+    if (options.terminate !== false) {
+        const leaderWasAlive = leaderAlive()
+        const groupWasAlive = harness.processGroupAlive(pid)
+        if (leaderWasAlive || groupWasAlive) {
+            const graceMs = options.graceMs ?? 5_000
+            const waitStarted = harness.now().getTime()
             try {
-                child.kill("SIGTERM")
-                termination = "SIGTERM:process"
+                harness.kill(-pid, "SIGTERM")
+                termination = "SIGTERM:process-group"
             } catch {
-                termination = null
-            }
-        }
-        const graceful = await harness.waitForExit(child, options.graceMs ?? 5_000)
-        if (graceful.timedOut) {
-            try {
-                harness.kill(-child.pid, "SIGKILL")
-                termination = "SIGKILL:process-group"
-            } catch {
-                try {
-                    child.kill("SIGKILL")
-                    termination = "SIGKILL:process"
-                } catch {
-                    // The process disappeared while terminating.
+                if (leaderAlive()) {
+                    try {
+                        child.kill("SIGTERM")
+                        termination = "SIGTERM:process"
+                    } catch {
+                        termination = null
+                    }
                 }
             }
-            await harness.waitForExit(child, 2_000)
+            let leaderTimedOut = false
+            if (leaderWasAlive) {
+                const graceful = await harness.waitForExit(child, graceMs)
+                leaderTimedOut = graceful.timedOut
+            }
+            const elapsed = harness.now().getTime() - waitStarted
+            const groupGraceful = await waitForProcessGroupExit(
+                pid,
+                Math.max(0, graceMs - elapsed),
+                harness,
+            )
+            if (leaderTimedOut || groupGraceful.timedOut) {
+                try {
+                    harness.kill(-pid, "SIGKILL")
+                    termination = "SIGKILL:process-group"
+                } catch {
+                    if (leaderAlive()) {
+                        try {
+                            child.kill("SIGKILL")
+                            termination = "SIGKILL:process"
+                        } catch {
+                            // The process disappeared while terminating.
+                        }
+                    }
+                }
+                await waitForProcessGroupExit(pid, 2_000, harness)
+                if (leaderAlive()) await harness.waitForExit(child, 2_000)
+            }
         }
     }
     return {

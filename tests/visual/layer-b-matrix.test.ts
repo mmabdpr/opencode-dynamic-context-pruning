@@ -1027,6 +1027,7 @@ interface FakeChild extends EventEmitter {
     finalStdout: string
     finalStderr: string
     signals: string[]
+    logsFinalized: boolean
     unref(): void
     kill(signal?: string): boolean
 }
@@ -1053,6 +1054,7 @@ interface FakeDesktopHarness {
     spawn(command: string, args: string[], options: FakeSpawnOptions): FakeChild
     spawnSync(): never
     kill(pid: number, signal: string): void
+    processGroupAlive(pgid: number): boolean
     waitForExit(child: FakeChild, timeoutMs: number): Promise<{ timedOut: boolean }>
     sleep(ms: number): Promise<void>
     connectInspector(socketPath: string): Promise<FakeInspector>
@@ -1073,6 +1075,8 @@ interface FakeDesktopHarnessOptions {
     pluginRoot?: string
     connectError?: Error | null
     spawnError?: Error | null
+    groupMember?: { ignoresSIGTERM?: boolean } | null
+    leaderExitsBeforeCleanup?: boolean
 }
 
 function seedDesktopPluginFiles(
@@ -1119,6 +1123,7 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
         ...(options.env ?? {}),
     }
     const children = new Map<number, FakeChild>()
+    const groupMembers = new Map<number, { alive: boolean; ignoresSIGTERM: boolean }>()
     const spawns: Array<{
         command: string
         args: string[]
@@ -1127,14 +1132,41 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
     }> = []
     const kills: Array<{ pid: number; signal: string }> = []
     const waitForExitTimeouts: number[] = []
-    const stopChild = (pid: number, signal: string) => {
-        const child = children.get(pid)
-        if (!child || child.exitCode !== null || child.signalCode !== null) return
-        child.signals.push(signal)
+    const isLeaderAlive = (child: FakeChild) => child.exitCode === null && child.signalCode === null
+    const finalizeLeaderLogs = (child: FakeChild) => {
+        if (child.logsFinalized) return
+        child.logsFinalized = true
         fs.appendDirect(child.stdoutPath, child.finalStdout)
         fs.appendDirect(child.stderrPath, child.finalStderr)
+    }
+    const stopLeader = (child: FakeChild, signal: string) => {
+        if (!isLeaderAlive(child)) return false
+        child.signals.push(signal)
+        finalizeLeaderLogs(child)
         child.signalCode = signal
         clockMs += 1_500
+        return true
+    }
+    const stopChild = (pid: number, signal: string) => {
+        const child = children.get(pid)
+        if (!child) return false
+        return stopLeader(child, signal)
+    }
+    const groupAlive = (pgid: number) => {
+        const child = children.get(pgid)
+        if (!child) return false
+        return isLeaderAlive(child) || (groupMembers.get(pgid)?.alive ?? false)
+    }
+    const signalGroup = (pgid: number, signal: string) => {
+        const child = children.get(pgid)
+        if (!child || !groupAlive(pgid)) throw new Error(`ESRCH ${-pgid}`)
+        stopLeader(child, signal)
+        const member = groupMembers.get(pgid)
+        if (member?.alive) {
+            if (signal === "SIGKILL" || !(signal === "SIGTERM" && member.ignoresSIGTERM)) {
+                member.alive = false
+            }
+        }
     }
     const harness: FakeDesktopHarness = {
         fs,
@@ -1157,13 +1189,14 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
             }
             const child = Object.assign(new EventEmitter(), {
                 pid,
-                exitCode: null as number | null,
+                exitCode: (spawnError ? -2 : null) as number | null,
                 signalCode: null as string | null,
                 stdoutPath,
                 stderrPath,
                 finalStdout: `child-${launchIndex}-final-stdout\n`,
                 finalStderr: `child-${launchIndex}-final-stderr\n`,
                 signals: [] as string[],
+                logsFinalized: false,
                 unref() {
                     fs.events.push(`unref:${pid ?? "missing"}`)
                 },
@@ -1173,7 +1206,15 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
                     return true
                 },
             })
-            if (pid !== undefined) children.set(pid, child)
+            if (pid !== undefined) {
+                children.set(pid, child)
+                if (options.groupMember) {
+                    groupMembers.set(pid, {
+                        alive: true,
+                        ignoresSIGTERM: options.groupMember.ignoresSIGTERM ?? false,
+                    })
+                }
+            }
             spawns.push({ command, args, options: spawnOptions, child })
             if (spawnError) {
                 queueMicrotask(() => {
@@ -1181,6 +1222,10 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
                     child.emit("error", spawnError)
                 })
                 return child
+            }
+            if (options.leaderExitsBeforeCleanup) {
+                child.exitCode = 1
+                finalizeLeaderLogs(child)
             }
             if (options.ready) {
                 const socketIndex = args.indexOf("--inspect-socket")
@@ -1201,16 +1246,18 @@ function createFakeDesktopHarness(options: FakeDesktopHarnessOptions = {}) {
             }
             const targetPid = Math.abs(pid)
             if (!children.has(targetPid)) throw new Error(`ESRCH ${pid}`)
-            stopChild(targetPid, signal)
+            if (pid < 0) signalGroup(targetPid, signal)
+            else stopChild(targetPid, signal)
         },
-        waitForExit(_child, timeoutMs) {
+        processGroupAlive: groupAlive,
+        waitForExit(child, timeoutMs) {
             waitForExitTimeouts.push(timeoutMs)
             if (harness.waitForExitError) {
                 const error = harness.waitForExitError
                 harness.waitForExitError = null
                 return Promise.reject(error)
             }
-            return Promise.resolve({ timedOut: false })
+            return Promise.resolve({ timedOut: isLeaderAlive(child) })
         },
         sleep(ms) {
             clockMs += ms
@@ -1365,6 +1412,92 @@ test("inspector readiness timeout or connection failure hands off the child and 
     }
 })
 
+test("cleanup kills a surviving process group when the leader already exited", async () => {
+    const traceDir = "/guest-trace-group-leader-exited"
+    const artifactRoot = "/guest-artifacts/layer-b"
+    const fake = createFakeDesktopHarness({
+        traceDir,
+        ready: false,
+        leaderExitsBeforeCleanup: true,
+        groupMember: { ignoresSIGTERM: true },
+    })
+    let spawned: any = null
+    let failure: unknown = null
+    try {
+        await launchApp(desktopLaunchOptions(fake, { keep: true }), {
+            harness: fake.harness,
+            onSpawn: (handle: any) => {
+                spawned = handle
+            },
+        })
+    } catch (error) {
+        failure = error
+    }
+    assert.ok(failure instanceof Error)
+    assert.ok(spawned)
+    assert.equal(spawned.child.exitCode, 1)
+    assert.equal(spawned.child.signalCode, null)
+    assert.equal(fake.harness.processGroupAlive(spawned.child.pid), true)
+    await finishDesktopRun({
+        launched: spawned,
+        artifactRoot,
+        keep: true,
+        completed: false,
+        failure,
+        harness: fake.harness,
+    })
+    assert.equal(fake.harness.processGroupAlive(spawned.child.pid), false)
+    assert.deepEqual(fake.kills, [
+        { pid: -spawned.child.pid, signal: "SIGTERM" },
+        { pid: -spawned.child.pid, signal: "SIGKILL" },
+    ])
+    assert.equal(spawned.exit.exitCode, 1)
+    assert.equal(spawned.exit.signal, null)
+    assert.equal(spawned.exit.termination, "SIGKILL:process-group")
+})
+
+test("cleanup escalates to SIGKILL when a group member survives leader SIGTERM", async () => {
+    const traceDir = "/guest-trace-group-member-survives"
+    const artifactRoot = "/guest-artifacts/layer-b"
+    const fake = createFakeDesktopHarness({
+        traceDir,
+        ready: false,
+        groupMember: { ignoresSIGTERM: true },
+    })
+    let spawned: any = null
+    let failure: unknown = null
+    try {
+        await launchApp(desktopLaunchOptions(fake, { keep: true }), {
+            harness: fake.harness,
+            onSpawn: (handle: any) => {
+                spawned = handle
+            },
+        })
+    } catch (error) {
+        failure = error
+    }
+    assert.ok(failure instanceof Error)
+    assert.ok(spawned)
+    assert.equal(fake.harness.processGroupAlive(spawned.child.pid), true)
+    assert.equal(spawned.child.signalCode, null)
+    await finishDesktopRun({
+        launched: spawned,
+        artifactRoot,
+        keep: true,
+        completed: false,
+        failure,
+        harness: fake.harness,
+    })
+    assert.equal(spawned.child.signalCode, "SIGTERM")
+    assert.equal(fake.harness.processGroupAlive(spawned.child.pid), false)
+    assert.deepEqual(fake.kills, [
+        { pid: -spawned.child.pid, signal: "SIGTERM" },
+        { pid: -spawned.child.pid, signal: "SIGKILL" },
+    ])
+    assert.equal(spawned.exit.signal, "SIGTERM")
+    assert.equal(spawned.exit.termination, "SIGKILL:process-group")
+})
+
 test("asynchronous spawn error aborts readiness and records the failed launch without signaling or waiting on a missing pid", async () => {
     const traceDir = "/guest-trace-spawn-error"
     const artifactRoot = "/guest-artifacts/layer-b"
@@ -1394,6 +1527,7 @@ test("asynchronous spawn error aborts readiness and records the failed launch wi
     assert.equal(failure.cause, spawnError)
     assert.equal(spawned.spawnError, spawnError)
     assert.equal(spawned.child.pid, undefined)
+    assert.equal(spawned.child.exitCode, -2)
     assert.equal(fake.spawns.length, 1)
     assert.equal(fake.spawns[0].options.detached, true)
     const handoffIndex = fake.fs.events.indexOf("handoff")
@@ -1442,6 +1576,7 @@ test("asynchronous spawn error aborts readiness and records the failed launch wi
     )
     assert.equal(traceRecord.error, "spawn /missing/opencode ENOENT")
     assert.equal(traceRecord.pid, null)
+    assert.equal(traceRecord.exitCode, null)
     assert.equal(traceRecord.signal, null)
     assert.equal(traceRecord.stdoutFile, "output/desktop-process.stdout")
     assert.equal(traceRecord.stderrFile, "output/desktop-process.stderr")
