@@ -8,6 +8,8 @@ import {
     createMemoryOobActiveRunRegistry,
     type OobSessionLock,
 } from "../lib/compress/oob-lock"
+import { DCP_NOTICE_PREFIX } from "../lib/compress/oob"
+import { formatStatsMessage } from "../lib/commands/stats"
 import type { LoggerDependencies } from "../lib/logger"
 import type { PromptStoreOptions } from "../lib/prompts/store"
 import type { StorageIo, StorageOptions } from "../lib/state"
@@ -150,7 +152,14 @@ interface ToolEntry {
     execute?: (input: unknown, context: unknown) => Promise<unknown>
 }
 
-function runtimeHarness(options: { directory?: string; sessionID?: string } = {}) {
+function runtimeHarness(
+    options: {
+        directory?: string
+        sessionID?: string
+        storage?: StorageOptions
+        entries?: (sessionID: string) => unknown[]
+    } = {},
+) {
     const directory = options.directory ?? DIRECTORY
     const sessionID = options.sessionID ?? SESSION_ID
     const synthetics: string[] = []
@@ -196,7 +205,7 @@ function runtimeHarness(options: { directory?: string; sessionID?: string } = {}
             context: async ({ sessionID: id }: { sessionID: string }) => {
                 if (id !== sessionID) throw new Error(`unknown session ${id}`)
                 contextReads += 1
-                return []
+                return options.entries?.(id) ?? []
             },
             create: async () => ({ id: "child-1" }),
             wait: async () => {},
@@ -256,7 +265,7 @@ function runtimeHarness(options: { directory?: string; sessionID?: string } = {}
         config: configSeam(),
         logger: loggerSeam(),
         prompts: promptSeam(),
-        storage: storageSeam(),
+        storage: options.storage ?? storageSeam(),
         lock,
         now: () => 1_000,
     }
@@ -380,6 +389,138 @@ test("the V2 command domain executes /dcp context and /dcp-compress", async () =
     assert.deepEqual(harness.lockCalls, { acquire: 1, release: 1 })
 
     await cleanup?.()
+})
+
+test("the V2 /dcp stats command defers its all-time scan outside the session serial queue", async () => {
+    const baseDir = "/mem/stats-runtime"
+    const files = new Map<string, string>()
+    const dirs = new Set<string>([baseDir])
+    const sessionFile = `${baseDir}/${SESSION_ID}.json`
+    const persisted = (totalPruneTokens: number, tools: Record<string, number>) =>
+        JSON.stringify({
+            manualMode: false,
+            prune: {
+                tools,
+                messages: {
+                    byMessageId: {},
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: [],
+            },
+            stats: { pruneTokenCounter: 0, totalPruneTokens },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        })
+    files.set(sessionFile, persisted(12, { s1: 1 }))
+    files.set(
+        `${baseDir}/other.json`,
+        JSON.stringify({
+            stats: { totalPruneTokens: 9, pruneTokenCounter: 0 },
+            prune: {
+                tools: { p1: 1, p2: 2 },
+                messages: {
+                    byMessageId: {
+                        m1: { tokenCount: 1, allBlockIds: [1], activeBlockIds: [1] },
+                    },
+                },
+            },
+        }),
+    )
+
+    let scanStarted = false
+    let releaseScan!: () => void
+    const scanGate = new Promise<void>((resolve) => {
+        releaseScan = resolve
+    })
+    const io: StorageIo = {
+        existsSync: (path) => files.has(path) || dirs.has(path),
+        mkdir: async (path) => {
+            dirs.add(path)
+        },
+        readFile: async (path) => {
+            const content = files.get(path)
+            if (content === undefined) {
+                const error = new Error("ENOENT") as NodeJS.ErrnoException
+                error.code = "ENOENT"
+                throw error
+            }
+            return content
+        },
+        writeFile: async (path, content) => {
+            files.set(path, content)
+        },
+        readdir: async (path) => {
+            scanStarted = true
+            await scanGate
+            return [...files.keys()]
+                .filter((file) => file.startsWith(`${path}/`))
+                .map((file) => file.slice(path.length + 1))
+        },
+    }
+    const storage: StorageOptions = { baseDir, io, now: () => 1 }
+    const harness = runtimeHarness({ storage, entries: () => [] })
+    const { cleanup } = await boot(harness)
+    let commandPromise: Promise<void> | undefined
+    let manualPromise: Promise<unknown> | undefined
+    try {
+        const dcp = harness.commands.get("dcp")
+        assert.ok(dcp)
+        commandPromise = dcp.execute({
+            sessionID: SESSION_ID,
+            prompt: { text: "stats" },
+            delivery: "prompt",
+        })
+        for (let tick = 0; tick < 50 && !scanStarted; tick += 1) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        assert.equal(scanStarted, true, "the stats command must start its post-serial scan")
+        assert.equal(harness.synthetics.length, 0, "output must wait for the scan to finish")
+
+        let manualDone = false
+        manualPromise = Promise.resolve(
+            harness.handlers.manual!({ sessionID: SESSION_ID, enabled: true }, {}),
+        ).finally(() => {
+            manualDone = true
+        })
+        for (let tick = 0; tick < 50 && !manualDone; tick += 1) {
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        assert.equal(
+            manualDone,
+            true,
+            "a queued serial operation must run while the post-serial scan is pending",
+        )
+        assert.equal(
+            harness.synthetics.length,
+            0,
+            "command output must still wait for the pending scan",
+        )
+
+        releaseScan()
+        await commandPromise
+        assert.equal(harness.synthetics.length, 1)
+        assert.equal(
+            harness.synthetics[0],
+            `${DCP_NOTICE_PREFIX}\n${formatStatsMessage(12, 0, 1, 0, 0, {
+                totalTokens: 21,
+                totalTools: 3,
+                totalMessages: 1,
+                sessionCount: 2,
+            })}`,
+        )
+    } finally {
+        releaseScan()
+        await commandPromise?.catch(() => {})
+        await manualPromise?.catch(() => {})
+        await cleanup?.()
+    }
 })
 
 test("cleanup is identity-conditional for the command host", async () => {

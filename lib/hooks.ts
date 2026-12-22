@@ -109,6 +109,8 @@ export interface CommandHost {
         text: string
         description?: string
     }) => Promise<void>
+    /** Defer read-only post-serial work until the session serial section settles. */
+    deferAfterSerial?: (task: () => Promise<void>) => void
 }
 
 interface CommandPromptInput {
@@ -236,7 +238,10 @@ export function createCommandExecuteHandler(
             }
 
             if (subcommand === "stats") {
-                await handleStatsCommand(commandCtx)
+                await handleStatsCommand({
+                    ...commandCtx,
+                    deferAfterSerial: host?.deferAfterSerial,
+                })
                 return
             }
 

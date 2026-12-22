@@ -41,6 +41,7 @@ import {
     checkSession,
     createSessionState,
     ensureSessionInitialized,
+    loadAllSessionStats,
     type PublicationGuardOwner,
     type SessionState,
     type StorageIo,
@@ -10037,6 +10038,364 @@ test("the snapshot report reads all-time stats through the injected storage", as
             "the report must aggregate the injected storage, not the real home",
         )
     } finally {
+        await cleanup?.()
+    }
+})
+
+test("snapshot defers the all-time scan outside serial while a queued operation mutates live state", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_snapshot_deferred_stats"
+    const storage = memoryStorage()
+    const baseDir = "/mem/dcp"
+    await storage.storage.io!.mkdir!(baseDir, { recursive: true })
+    const stateFile = join(baseDir, `${sessionID}.json`)
+    storage.files.set(
+        stateFile,
+        JSON.stringify({
+            manualMode: false,
+            prune: {
+                tools: { t1: 1 },
+                messages: {
+                    byMessageId: {
+                        "m-1": { tokenCount: 3, allBlockIds: [], activeBlockIds: [1] },
+                    },
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: [],
+            },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 30 },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        }),
+    )
+    storage.files.set(
+        join(baseDir, "other.json"),
+        JSON.stringify({
+            stats: { totalPruneTokens: 9, pruneTokenCounter: 0 },
+            prune: {
+                tools: { p1: 1, p2: 2 },
+                messages: {
+                    byMessageId: {
+                        m1: { tokenCount: 1, allBlockIds: [1], activeBlockIds: [1] },
+                    },
+                },
+            },
+        }),
+    )
+    const baseEntries = [
+        { id: "u-1", type: "user", text: "Investigate the cache", time: { created: 1 } },
+        {
+            id: "a-1",
+            type: "assistant",
+            content: [{ type: "text", text: "The cache is keyed by session id." }],
+            time: { created: 2 },
+        },
+    ]
+    let currentEntries: unknown[] = baseEntries
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) => (id === sessionID ? currentEntries : []),
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: storage.storage,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    const io = storage.storage.io!
+    const readFile = io.readFile!.bind(io)
+    const readdir = io.readdir!.bind(io)
+    let loadStarted = false
+    let releaseLoad!: () => void
+    const loadGate = new Promise<void>((resolve) => {
+        releaseLoad = resolve
+    })
+    io.readFile = async (...args: Parameters<NonNullable<StorageIo["readFile"]>>) => {
+        if (args[0] === stateFile && !loadStarted) {
+            loadStarted = true
+            await loadGate
+        }
+        return readFile(...args)
+    }
+    let scanStarted = false
+    let scanReleased = false
+    let releaseScan!: () => void
+    const scanGate = new Promise<void>((resolve) => {
+        releaseScan = resolve
+    })
+    io.readdir = async (...args: Parameters<NonNullable<StorageIo["readdir"]>>) => {
+        scanStarted = true
+        await scanGate
+        scanReleased = true
+        return readdir(...args)
+    }
+    let snapshotPromise: Promise<any> | undefined
+    let manualPromise: Promise<any> | undefined
+    try {
+        snapshotPromise = h.handlers.snapshot!({ sessionID }, rpcCallContext())
+        for (let tick = 0; tick < 50 && !loadStarted; tick += 1) {
+            await nextTick()
+        }
+        assert.equal(loadStarted, true, "the snapshot load must start")
+        for (let tick = 0; tick < 5; tick += 1) {
+            await nextTick()
+        }
+        assert.equal(
+            scanStarted,
+            false,
+            "the all-time scan must not start before the serialized load completes",
+        )
+
+        releaseLoad()
+        for (let tick = 0; tick < 50 && !scanStarted; tick += 1) {
+            await nextTick()
+        }
+        assert.equal(scanStarted, true, "the post-serial scan must start once serial work settles")
+
+        currentEntries = [
+            ...baseEntries,
+            {
+                id: "cmp-1",
+                type: "compaction",
+                status: "completed",
+                content: [{ type: "text", text: "Compacted history." }],
+                time: { created: 50 },
+            },
+        ]
+        let manualDone = false
+        manualPromise = Promise.resolve(
+            h.handlers.manual!({ sessionID, enabled: true }, rpcCallContext()),
+        ).finally(() => {
+            manualDone = true
+        })
+        for (let tick = 0; tick < 50 && !manualDone; tick += 1) {
+            await nextTick()
+        }
+        assert.equal(
+            manualDone,
+            true,
+            "a queued serial operation must run while the post-serial scan is pending",
+        )
+        assert.equal(scanReleased, false, "the scan gate must still hold the snapshot report")
+        const resetPersisted = JSON.parse(storage.files.get(stateFile)!) as {
+            prune: {
+                tools: Record<string, unknown>
+                messages: { byMessageId: Record<string, unknown> }
+            }
+            stats: { totalPruneTokens: number }
+        }
+        assert.equal(resetPersisted.stats.totalPruneTokens, 30)
+        assert.deepEqual(resetPersisted.prune.tools, {})
+        assert.deepEqual(resetPersisted.prune.messages.byMessageId, {})
+
+        releaseScan()
+        const output = await snapshotPromise
+        assert.deepEqual(Object.keys(output), ["manualMode", "canCompress", "context", "stats"])
+        assert.equal(output.manualMode, false, "snapshot values must come from inside serial")
+        assert.deepEqual(Object.keys(output.stats), [
+            "sessionTokens",
+            "sessionSummaryTokens",
+            "sessionTools",
+            "sessionMessages",
+            "sessionDurationMs",
+            "allTime",
+        ])
+        assert.equal(output.stats.sessionTokens, 30)
+        assert.equal(output.stats.sessionSummaryTokens, 0)
+        assert.equal(output.stats.sessionTools, 1)
+        assert.equal(output.stats.sessionMessages, 1)
+        assert.equal(output.stats.sessionDurationMs, 0)
+        assert.deepEqual(output.stats.allTime, {
+            totalTokens: 39,
+            totalTools: 2,
+            totalMessages: 1,
+            sessionCount: 2,
+        })
+    } finally {
+        releaseLoad()
+        releaseScan()
+        await snapshotPromise?.catch(() => {})
+        await manualPromise?.catch(() => {})
+        await cleanup?.()
+    }
+})
+
+test("cold-fork snapshot scans after the migration save persists inherited totals", async () => {
+    const directory = FIXED_RPC_PROJECT
+    const sessionID = "ses_rpc_cold_fork_stats"
+    const parentID = "ses_rpc_cold_fork_stats_parent"
+    const stateFile = join("/mem/dcp", `${sessionID}.json`)
+    const storage = memoryStorage()
+    await storage.storage.io!.mkdir!("/mem/dcp", { recursive: true })
+    storage.files.set(
+        join("/mem/dcp", `${parentID}.json`),
+        JSON.stringify({
+            manualMode: false,
+            prune: {
+                tools: { "parent-tool": 1 },
+                messages: {
+                    byMessageId: {
+                        "u-1": { tokenCount: 1, allBlockIds: [], activeBlockIds: [] },
+                    },
+                    blocksById: {},
+                    activeBlockIds: [],
+                    activeByAnchorMessageId: {},
+                    nextBlockId: 1,
+                    nextRunId: 1,
+                },
+            },
+            nudges: {
+                contextLimitAnchors: [],
+                turnNudgeAnchors: [],
+                iterationNudgeAnchors: [],
+            },
+            stats: { pruneTokenCounter: 0, totalPruneTokens: 5 },
+            lastUpdated: "2026-01-01T00:00:00.000Z",
+        }),
+    )
+    const h = pluginHarness({
+        directory,
+        workspaceID: "ws-1",
+        sessions: new Map([
+            [
+                sessionID,
+                {
+                    id: sessionID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                    fork: { sessionID: parentID },
+                } as FakeSessionInfo,
+            ],
+            [
+                parentID,
+                {
+                    id: parentID,
+                    agent: "build",
+                    model: { providerID: "provider", id: "model" },
+                    location: { directory, workspaceID: "ws-1" },
+                    permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+                },
+            ],
+        ]),
+        entries: (id) =>
+            id === sessionID || id === parentID
+                ? [
+                      { id: "u-1", type: "user", text: "hello", time: { created: 1 } },
+                      {
+                          id: "a-1",
+                          type: "assistant",
+                          agent: "build",
+                          time: { created: 2 },
+                          content: [{ type: "text", text: "done" }],
+                      },
+                  ]
+                : [],
+        permissions: [{ action: "compress", resource: "*", effect: "allow" }],
+        storage: storage.storage,
+        config: memoryConfig(),
+    })
+    const cleanup = await setup(h.ctx as any, {
+        runRegistry: h.runRegistry,
+        storage: h.storage,
+        lock: h.lock,
+        config: h.config.options,
+        prompts: h.promptStore,
+        logger: h.logger,
+    })
+    const io = storage.storage.io!
+    const statsLogger = new Logger(false, memoryLogger())
+    let snapshotPromise: Promise<any> | undefined
+    let releaseWrite: (() => void) | undefined
+    try {
+        const earlyScan = await loadAllSessionStats(statsLogger, h.storage)
+        assert.deepEqual(earlyScan, {
+            totalTokens: 5,
+            totalTools: 1,
+            totalMessages: 1,
+            sessionCount: 1,
+        })
+        assert.equal(storage.files.has(stateFile), false)
+
+        const writeFile = io.writeFile!.bind(io)
+        let writeStarted = false
+        const writeGate = new Promise<void>((resolve) => {
+            releaseWrite = resolve
+        })
+        io.writeFile = async (...args: Parameters<NonNullable<StorageIo["writeFile"]>>) => {
+            if (args[0] === stateFile && !writeStarted) {
+                writeStarted = true
+                await writeGate
+            }
+            return writeFile(...args)
+        }
+        const readdir = io.readdir!.bind(io)
+        let scanStarted = false
+        io.readdir = async (...args: Parameters<NonNullable<StorageIo["readdir"]>>) => {
+            scanStarted = true
+            return readdir(...args)
+        }
+        let snapshotDone = false
+        snapshotPromise = h.handlers.snapshot!({ sessionID }, rpcCallContext()).finally(() => {
+            snapshotDone = true
+        })
+        for (let tick = 0; tick < 50 && !writeStarted; tick += 1) {
+            await nextTick()
+        }
+        assert.equal(writeStarted, true, "fork migration must attempt its persistence write")
+        for (let tick = 0; tick < 5; tick += 1) {
+            await nextTick()
+        }
+        assert.equal(scanStarted, false, "the scan must wait for the migration save to settle")
+        assert.equal(snapshotDone, false)
+        assert.equal(storage.files.has(stateFile), false)
+
+        releaseWrite!()
+        const output = await snapshotPromise
+        assert.equal(scanStarted, true)
+        assert.equal(output.stats.sessionTokens, 5)
+        assert.deepEqual(output.stats.allTime, {
+            totalTokens: 10,
+            totalTools: 1,
+            totalMessages: 1,
+            sessionCount: 2,
+        })
+        assert.notDeepEqual(output.stats.allTime, earlyScan)
+        const correctedScan = await loadAllSessionStats(statsLogger, h.storage)
+        assert.deepEqual(output.stats.allTime, correctedScan)
+        const stored = JSON.parse(storage.files.get(stateFile)!) as {
+            stats: { totalPruneTokens: number }
+        }
+        assert.equal(stored.stats.totalPruneTokens, 5)
+    } finally {
+        releaseWrite?.()
+        await snapshotPromise?.catch(() => {})
         await cleanup?.()
     }
 })

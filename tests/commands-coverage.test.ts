@@ -20,7 +20,13 @@ import {
     handleManualTriggerCommand,
 } from "../lib/commands/manual"
 import { handleRecompressCommand } from "../lib/commands/recompress"
-import { buildStatsReport, formatStatsMessage, handleStatsCommand } from "../lib/commands/stats"
+import {
+    buildStatsReport,
+    captureSessionStats,
+    formatStatsMessage,
+    handleStatsCommand,
+    mergeStatsReport,
+} from "../lib/commands/stats"
 import { handleSweepCommand } from "../lib/commands/sweep"
 import type { PluginConfig } from "../lib/config"
 import { Logger } from "../lib/logger"
@@ -1671,6 +1677,143 @@ test("stats: handleStatsCommand renders persisted all-time totals", async () => 
     assert.match(text, /Tools pruned:\s+2/)
     assert.match(text, /Messages pruned:\s+1/)
     assert.match(text, /Sessions:\s+1/)
+})
+
+function statsFixtureState(): SessionState {
+    const state = createSessionState()
+    state.sessionId = "ses_stats"
+    state.stats.totalPruneTokens = 12
+    state.prune.tools.set("tool-a", 1)
+    addBlock(
+        state,
+        makeBlock({
+            blockId: 1,
+            active: true,
+            summaryTokens: 5,
+            durationMs: 50,
+            effectiveToolIds: ["tool-b"],
+        }),
+    )
+    state.prune.messages.activeBlockIds.clear()
+    state.prune.messages.activeBlockIds.add(1)
+    setPrunedMessage(state, "m1", [1])
+    setPrunedMessage(state, "m2", [])
+    return state
+}
+
+function seedStatsFixtureStorage(storage: MemoryStorage, baseDir: string) {
+    storage.dirs.add(baseDir)
+    storage.files.set(
+        `${baseDir}/other.json`,
+        JSON.stringify({
+            stats: { totalPruneTokens: 9, pruneTokenCounter: 0 },
+            prune: {
+                tools: { p1: 1, p2: 2 },
+                messages: {
+                    byMessageId: {
+                        m1: { tokenCount: 1, allBlockIds: [1], activeBlockIds: [1] },
+                    },
+                },
+            },
+        }),
+    )
+}
+
+test("stats: captureSessionStats and mergeStatsReport preserve buildStatsReport shape", async () => {
+    const state = statsFixtureState()
+    const storage = memoryStorage("/virtual/stats-parity")
+    seedStatsFixtureStorage(storage, "/virtual/stats-parity")
+
+    const baseline = await buildStatsReport(state, logger, storage.options)
+    const summary = captureSessionStats(state)
+    state.stats.totalPruneTokens = 999
+    state.prune.tools.clear()
+    state.prune.messages.blocksById.get(1)!.active = false
+    state.prune.messages.byMessageId.get("m1")!.activeBlockIds = []
+
+    const merged = mergeStatsReport(summary, baseline.allTime)
+
+    assert.deepEqual(merged, baseline)
+    assert.deepEqual(Object.keys(merged), [
+        "sessionTokens",
+        "sessionSummaryTokens",
+        "sessionTools",
+        "sessionMessages",
+        "sessionDurationMs",
+        "allTime",
+    ])
+    assert.equal(summary.sessionTokens, 12)
+    assert.equal(summary.sessionTools, 2)
+    assert.equal(summary.sessionMessages, 1)
+})
+
+test("stats: deferred handleStatsCommand scans after serial work with captured values and same text", async () => {
+    const state = statsFixtureState()
+    const storage = memoryStorage("/virtual/stats-deferred")
+    seedStatsFixtureStorage(storage, "/virtual/stats-deferred")
+    const io = storage.options.io!
+    const readdir = io.readdir!
+    let scanStarted = false
+    let releaseScan!: () => void
+    const scanGate = new Promise<void>((resolve) => {
+        releaseScan = resolve
+    })
+    io.readdir = async (path) => {
+        scanStarted = true
+        await scanGate
+        return readdir(path)
+    }
+    const deferredClient = fakeClient()
+    let deferredTask: (() => Promise<void>) | undefined
+
+    await handleStatsCommand({
+        client: deferredClient.client,
+        state,
+        logger,
+        sessionId: "ses_stats",
+        messages: [],
+        storage: storage.options,
+        deferAfterSerial: (task) => {
+            deferredTask = task
+        },
+    })
+
+    assert.ok(deferredTask)
+    assert.equal(scanStarted, false)
+    assert.equal(deferredClient.sent.length, 0)
+
+    // Mutating live state after capture must not alter the deferred report.
+    state.stats.totalPruneTokens = 999
+    state.prune.tools.clear()
+    state.prune.messages.blocksById.get(1)!.active = false
+    state.prune.messages.byMessageId.get("m1")!.activeBlockIds = []
+
+    const baselineState = statsFixtureState()
+    const baselineStorage = memoryStorage("/virtual/stats-baseline")
+    seedStatsFixtureStorage(baselineStorage, "/virtual/stats-baseline")
+    const baselineClient = fakeClient()
+    await handleStatsCommand({
+        client: baselineClient.client,
+        state: baselineState,
+        logger,
+        sessionId: "ses_stats",
+        messages: [],
+        storage: baselineStorage.options,
+    })
+    const baselineText = baselineClient.sent.pop() || ""
+    assert.match(baselineText, /Tokens in\|out:\s+~12 tokens \| ~5 tokens/)
+    assert.match(baselineText, /Messages:\s+1/)
+    assert.match(baselineText, /Tools:\s+2/)
+
+    const running = deferredTask()
+    assert.equal(scanStarted, true)
+    await Promise.resolve()
+    assert.equal(deferredClient.sent.length, 0)
+    releaseScan()
+    await running
+
+    assert.equal(deferredClient.sent.length, 1)
+    assert.equal(deferredClient.sent.pop(), baselineText)
 })
 
 // ---------------------------------------------------------------------------
