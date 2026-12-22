@@ -106,14 +106,17 @@ function atomicMemoryStorage(baseDir: string): MemoryStorage {
     return storage
 }
 
-function fakeClient(): { client: any; sent: string[] } {
+function fakeClient(): { client: any; sent: string[]; sentInputs: any[] } {
     const sent: string[] = []
+    const sentInputs: any[] = []
     return {
         sent,
+        sentInputs,
         client: {
             session: {
                 prompt: async (input: any) => {
                     sent.push(input?.body?.parts?.[0]?.text ?? "")
+                    sentInputs.push(input)
                 },
             },
         },
@@ -1873,13 +1876,23 @@ test("stats: deferred handleStatsCommand scans after serial work with captured v
     }
     const deferredClient = fakeClient()
     let deferredTask: (() => Promise<void>) | undefined
+    const deferredUser = userMessage("u1", "ses_stats", [
+        textPart("u1", "ses_stats", "p1", "hello"),
+    ])
+    ;(deferredUser.info as any).agent = "plan"
+    ;(deferredUser.info as any).model = {
+        providerID: "provider-original",
+        modelID: "model-original",
+        variant: "high",
+    }
+    const messages = [deferredUser]
 
     await handleStatsCommand({
         client: deferredClient.client,
         state,
         logger,
         sessionId: "ses_stats",
-        messages: [],
+        messages,
         storage: storage.options,
         deferAfterSerial: (task) => {
             deferredTask = task
@@ -1890,11 +1903,12 @@ test("stats: deferred handleStatsCommand scans after serial work with captured v
     assert.equal(scanStarted, false)
     assert.equal(deferredClient.sent.length, 0)
 
-    // Mutating live state after capture must not alter the deferred report.
+    // Mutating live state and messages after capture must not alter the deferred report.
     state.stats.totalPruneTokens = 999
     state.prune.tools.clear()
     state.prune.messages.blocksById.get(1)!.active = false
     state.prune.messages.byMessageId.get("m1")!.activeBlockIds = []
+    messages.length = 0
 
     const baselineState = statsFixtureState()
     const baselineStorage = memoryStorage("/virtual/stats-baseline")
@@ -1922,6 +1936,15 @@ test("stats: deferred handleStatsCommand scans after serial work with captured v
 
     assert.equal(deferredClient.sent.length, 1)
     assert.equal(deferredClient.sent.pop(), baselineText)
+    assert.equal(deferredClient.sentInputs.length, 1)
+    const deferredInput = deferredClient.sentInputs[0]
+    assert.equal(deferredInput.path.id, "ses_stats")
+    assert.equal(deferredInput.body.agent, "plan")
+    assert.deepEqual(deferredInput.body.model, {
+        providerID: "provider-original",
+        modelID: "model-original",
+    })
+    assert.equal(deferredInput.body.variant, "high")
 })
 
 // ---------------------------------------------------------------------------

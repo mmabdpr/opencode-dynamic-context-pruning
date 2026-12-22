@@ -111,6 +111,7 @@ function formatCompressionTime(ms: number): string {
 export async function handleStatsCommand(ctx: StatsCommandContext): Promise<void> {
     const { client, state, logger, sessionId, messages, storage, deferAfterSerial } = ctx
     const summary = captureSessionStats(state)
+    const params = getCurrentParams(state, messages, logger)
 
     const finish = async () => {
         const allTime = await loadAllSessionStats(logger, storage)
@@ -124,7 +125,6 @@ export async function handleStatsCommand(ctx: StatsCommandContext): Promise<void
             report.allTime,
         )
 
-        const params = getCurrentParams(state, messages, logger)
         await sendIgnoredMessage(client, sessionId, message, params, logger)
 
         logger.info("Stats command executed", {
