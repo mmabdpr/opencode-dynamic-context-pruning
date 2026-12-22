@@ -28,6 +28,7 @@ import {
     createSessionState,
     isEmptyPersistedState,
     stageSessionState,
+    type ManualModeBaseline,
 } from "../lib/state/state"
 import {
     checkSession,
@@ -2630,6 +2631,144 @@ test("checkSession cold initialization reads the baseline once for baseline and 
     assert.equal(state.sessionId, sessionId)
     assert.equal(state.manualMode, "active")
     assert.equal(memory.reads.length, 1, "baseline and refresh share one read")
+})
+
+test("ensureSessionInitialized declares the six-argument void overload first", async () => {
+    const memory = memoryIo()
+    const options = memOptions(memory)
+    const client = { session: { get: async () => ({ data: {} }) } }
+    const sessionId = "ses_overload_order"
+    const file = sessionFile("/mem/dcp", sessionId)
+    memory.files.set(file, JSON.stringify(seededPersisted(true)))
+
+    // A warm six-argument call stays in memory and proves the six-argument
+    // return type is exactly Promise<void>; the optional-argument baseline
+    // overload must not shadow it.
+    const warm = createSessionState()
+    warm.sessionId = sessionId
+    const sixArgResult = ensureSessionInitialized(client, warm, sessionId, logger, [], false)
+    type SixArgResult = Awaited<typeof sixArgResult>
+    const sixArgIsVoid: [SixArgResult] extends [void]
+        ? [void] extends [SixArgResult]
+            ? true
+            : false
+        : false = true
+    assert.equal(sixArgIsVoid, true)
+    assert.equal(await sixArgResult, undefined)
+    assert.equal(memory.reads.length, 0)
+
+    // The seven-argument overload keeps returning the baseline snapshot.
+    const baseline: ManualModeBaseline | undefined = await ensureSessionInitialized(
+        client,
+        createSessionState(),
+        sessionId,
+        logger,
+        [],
+        false,
+        options,
+    )
+    assert.deepEqual(baseline, { persisted: true })
+    assert.equal(memory.reads.length, 1)
+})
+
+test("ensureSessionInitialized saves pending compression durations without a fork migration", async () => {
+    const memory = memoryIo()
+    const options = { ...memOptions(memory), throwOnError: true }
+    const sessionId = "ses_pending_duration_apply"
+    const targetFile = sessionFile("/mem/dcp", sessionId)
+    memory.files.set(
+        targetFile,
+        JSON.stringify(
+            validPersisted({
+                manualMode: true,
+                prune: {
+                    tools: {},
+                    messages: {
+                        byMessageId: {},
+                        blocksById: {
+                            "1": blockFixture(1, "m1", "m2", {
+                                compressCallId: "call-1",
+                                durationMs: 0,
+                            }),
+                        },
+                        activeBlockIds: [1],
+                        activeByAnchorMessageId: { m1: 1 },
+                        nextBlockId: 2,
+                        nextRunId: 2,
+                    },
+                },
+            }),
+        ),
+    )
+    const guardedTargetReads: string[] = []
+    memory.hooks.beforeRead = (path) => {
+        if (path === targetFile && memory.guards.size > 0) {
+            guardedTargetReads.push(path)
+        }
+    }
+    const client = { session: { get: async () => ({ data: {} }) } }
+    const state = createSessionState()
+    state.compressionTiming.pendingByCallId.set("m2:call-1", {
+        messageId: "m2",
+        callId: "call-1",
+        durationMs: 37,
+    })
+
+    const baseline = await ensureSessionInitialized(
+        client,
+        state,
+        sessionId,
+        logger,
+        [],
+        false,
+        options,
+    )
+
+    assert.deepEqual(baseline, { persisted: true })
+    assert.equal(state.manualMode, "active")
+    assert.equal(state.prune.messages.blocksById.get(1)?.durationMs, 37)
+    assert.equal(state.compressionTiming.pendingByCallId.size, 0)
+    assert.equal(memory.reads.length, 2, "baseline + guarded revalidation only")
+    assert.equal(
+        memory.reads.filter((path) => path === targetFile).length,
+        2,
+        "a non-migrated fixture never reads a parent record",
+    )
+    assert.equal(guardedTargetReads.length, 1)
+    assert.equal(memory.writes.length, 1)
+    assert.equal(memory.renames.filter((entry) => entry.to === targetFile).length, 1)
+    assert.equal(memory.guards.size, 0)
+    const stored = JSON.parse(memory.files.get(targetFile)!) as PersistedSessionState
+    assert.equal(stored.prune.messages!.blocksById["1"].durationMs, 37)
+
+    // A pending duration with no matching block is present but ineligible, so
+    // the non-migrated initialization does not enter the guarded save.
+    const skipMemory = memoryIo()
+    const skipOptions = { ...memOptions(skipMemory), throwOnError: true }
+    const skipId = "ses_pending_duration_skip"
+    const skipFile = sessionFile("/mem/dcp", skipId)
+    skipMemory.files.set(skipFile, JSON.stringify(seededPersisted(false)))
+    const skipState = createSessionState()
+    skipState.compressionTiming.pendingByCallId.set("m9:call-9", {
+        messageId: "m9",
+        callId: "call-9",
+        durationMs: 11,
+    })
+    const skipBaseline = await ensureSessionInitialized(
+        client,
+        skipState,
+        skipId,
+        logger,
+        [],
+        false,
+        skipOptions,
+    )
+    assert.deepEqual(skipBaseline, { persisted: false })
+    assert.equal(skipState.compressionTiming.pendingByCallId.size, 1)
+    assert.equal(skipMemory.reads.length, 1, "only the baseline read runs")
+    assert.equal(skipMemory.writes.length, 0, "ineligible pending durations write nothing")
+    assert.equal(skipMemory.renames.length, 0)
+    assert.equal(skipMemory.guards.size, 0)
 })
 
 test("checkSession skips the refresh read when there is no user message", async () => {

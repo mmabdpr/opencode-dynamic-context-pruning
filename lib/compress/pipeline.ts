@@ -35,28 +35,48 @@ export interface PreparedSession {
     searchContext: SearchContext
 }
 
+function assertManualModeAllowsCompression(
+    state: SessionState,
+    manualModeBypass: boolean | undefined,
+): void {
+    if (state.manualMode && state.manualMode !== "compress-pending" && !manualModeBypass) {
+        throw new Error(
+            "Manual mode: compress blocked. Do not retry until `<compress triggered manually>` appears in user context.",
+        )
+    }
+}
+
 export async function prepareSession(
     ctx: ToolContext,
     toolCtx: RunContext,
     title: string,
 ): Promise<PreparedSession> {
+    assertManualModeAllowsCompression(ctx.state, ctx.manualModeBypass)
+
+    const rawMessages = ctx.fetchSessionMessages
+        ? await ctx.fetchSessionMessages(toolCtx.sessionID)
+        : await fetchSessionMessages(ctx.client, toolCtx.sessionID)
+
+    const baseline = await ensureSessionInitialized(
+        ctx.client,
+        ctx.state,
+        toolCtx.sessionID,
+        ctx.logger,
+        rawMessages,
+        ctx.config.manualMode.enabled,
+        ctx.storage,
+    )
+
     await refreshManualMode(
         ctx.state,
         toolCtx.sessionID,
         ctx.logger,
         ctx.config.manualMode.enabled,
         ctx.storage,
+        baseline,
     )
 
-    if (
-        ctx.state.manualMode &&
-        ctx.state.manualMode !== "compress-pending" &&
-        !ctx.manualModeBypass
-    ) {
-        throw new Error(
-            "Manual mode: compress blocked. Do not retry until `<compress triggered manually>` appears in user context.",
-        )
-    }
+    assertManualModeAllowsCompression(ctx.state, ctx.manualModeBypass)
 
     await toolCtx.ask({
         permission: "compress",
@@ -66,20 +86,6 @@ export async function prepareSession(
     })
 
     toolCtx.metadata({ title })
-
-    const rawMessages = ctx.fetchSessionMessages
-        ? await ctx.fetchSessionMessages(toolCtx.sessionID)
-        : await fetchSessionMessages(ctx.client, toolCtx.sessionID)
-
-    await ensureSessionInitialized(
-        ctx.client,
-        ctx.state,
-        toolCtx.sessionID,
-        ctx.logger,
-        rawMessages,
-        ctx.config.manualMode.enabled,
-        ctx.storage,
-    )
 
     assignMessageRefs(ctx.state, rawMessages)
 

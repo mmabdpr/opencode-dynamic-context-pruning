@@ -252,9 +252,18 @@ function manualModeBaseline(persisted: PersistedSessionState | null): ManualMode
 }
 
 /**
- * A void-returning overload keeps initializer-role callers that ignore the
- * projection snapshot assignable to their existing Promise<void> contract.
+ * Declare the six-argument overload first so initializer-role callers that
+ * ignore the projection snapshot keep their Promise<void> contract instead of
+ * being shadowed by the optional-argument baseline overload.
  */
+export function ensureSessionInitialized(
+    client: any,
+    state: SessionState,
+    sessionId: string,
+    logger: Logger,
+    messages: WithParts[],
+    manualModeEnabled: boolean,
+): Promise<void>
 export function ensureSessionInitialized(
     client: any,
     state: SessionState,
@@ -265,14 +274,6 @@ export function ensureSessionInitialized(
     options?: StorageOptions,
     reload?: boolean,
 ): Promise<ManualModeBaseline | undefined>
-export function ensureSessionInitialized(
-    client: any,
-    state: SessionState,
-    sessionId: string,
-    logger: Logger,
-    messages: WithParts[],
-    manualModeEnabled: boolean,
-): Promise<void>
 export async function ensureSessionInitialized(
     client: any,
     state: SessionState,
